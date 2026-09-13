@@ -2,7 +2,7 @@
 
 用户已批准 Agent-only 改版并授权直接开发，不委派实现或评审 Agent。
 
-**唯一当前实施计划：[Agent-only 实施计划](remove-task-plan.md)。** 本页取代旧 Task 版 P0–P5 方案，避免同时维护两份互相冲突的接口合同。
+**已完成基线：[Agent-only 实施计划](remove-task-plan.md)。下一阶段：[Agent TUI 可观察性计划](tui-plan.md)，用户已批准，尚未实现。** TUI 仅补展示层，不改变现有 Agent-only 接口合同。本页取代旧 Task 版 P0–P5 方案。
 
 ## 当前进展
 
@@ -14,7 +14,8 @@
 
 ## 入口
 
-- [批准范围与步骤](remove-task-plan.md)
+- [已完成基线范围与步骤](remove-task-plan.md)
+- [已批准 TUI 设计与实施步骤](tui-plan.md)
 - [设计和代码导航](design.md)
 - [验证路线与硬停止条件](roadmap.md)
 - [新版验证与自审](validation/agent-only.md)

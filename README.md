@@ -64,7 +64,7 @@ pi --extension . \
 本地验证证据、原生会话和运行日志保留在 Git 忽略的 `.local/` 下，不随仓库分发。文档中的路径使用仓库相对路径或明确的占位符，不记录个人主目录、设备挂载路径、凭证或其它项目的本机配置。
 
 - [需求](docs/requirements.md) · [设计](docs/design.md) · [实施计划](docs/remove-task-plan.md) · [验证路线](docs/roadmap.md)
-- [当前实施索引](docs/implementation-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
+- [当前实施索引](docs/implementation-plan.md) · [TUI 计划（已批准，未实现）](docs/tui-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
 - [新版验证与自审](docs/validation/agent-only.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
 
 本项目真实模型测试只允许 **`openai-codex/gpt-5.6-luna` / `high`**，核对原生实际元数据，最多同时 R/A/C 三个主体，不回退其它模型。该约束仅用于项目验证，不硬编码最终用户模型默认。
