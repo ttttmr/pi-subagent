@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { Socket } from "node:net";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import childExtension from "../src/child-extension.ts";
+import { BridgeServer } from "../src/bridge/server.ts";
+import type { BridgeMessage } from "../src/bridge/protocol.ts";
+import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
+
+test("child tools release local bridge waits on native turn interruption", async () => {
+  const dir = await mkdtemp("/tmp/pi-subagent-child-cancel-");
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const env = {
+    PI_SUBAGENT_AGENT_ID: "a", PI_SUBAGENT_PARENT_AGENT_ID: "r", PI_SUBAGENT_AGENT_NAME: "a", PI_SUBAGENT_PARENT_PID: String(process.pid),
+    PI_SUBAGENT_PARENT_IDENTITY: getProcessIdentity(process.pid)!,
+    PI_SUBAGENT_BRIDGE_PATH: server.path, PI_SUBAGENT_CONNECTION_ID: "a-1",
+    PI_SUBAGENT_BRIDGE_SECRET: server.authorizeAgentConnection("a", "a-1"),
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>();
+  const tools = new Map<string, { execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }>();
+  childExtension({
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
+    registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }) { tools.set(tool.name, tool); },
+    registerCommand() {},
+    getSessionName() { return "a"; },
+    setSessionName() {},
+  } as unknown as ExtensionAPI);
+  try {
+    await server.listen();
+    await handlers.get("session_start")!({}, {} as ExtensionContext);
+    for (const name of ["agent_read", "agent_send"]) {
+      let reply: { message: BridgeMessage; socket: Socket } | undefined;
+      let received!: () => void;
+      const sent = new Promise<void>((resolve) => { received = resolve; });
+      const unsubscribe = server.onMessage((message, socket) => {
+        if (message.type === "child_action" || message.type === "message") { reply = { message, socket }; received(); }
+      });
+      const controller = new AbortController();
+      const pending = tools.get(name)!.execute("cancel-test", name === "agent_read" ? { agentId: "a" } : { agentId: "r", text: "hello" }, controller.signal);
+      const outcome = pending.then(() => "resolved", () => "rejected");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await sent;
+        controller.abort(new Error("test cancellation"));
+        assert.equal(await Promise.race([outcome, new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still waiting"), 100); })]), "rejected");
+      } finally {
+        clearTimeout(timer);
+        if (reply?.message.type === "child_action") server.send(reply.socket, { type: "child_result", requestId: reply.message.requestId, ok: true, data: {} });
+        if (reply?.message.type === "message") server.send(reply.socket, { type: "message_result", messageId: reply.message.messageId, status: "accepted" });
+        await outcome;
+        unsubscribe();
+      }
+    }
+  } finally {
+    await handlers.get("session_shutdown")!({}, {} as ExtensionContext);
+    await server.close(); await rm(dir, { recursive: true, force: true });
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+});

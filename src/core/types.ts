@@ -1,0 +1,122 @@
+export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
+export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
+export type StopReason = "parent_exit" | "normal" | "spawn_failed" | "close" | "unknown";
+export type MessageDelivery = "steer" | "followUp";
+export type MessageStatus = "accepted" | "delivered" | "failed" | "unknown";
+export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
+
+/** Persistent identity/configuration; activity is observation, never business success. */
+export interface AgentRecord {
+  agentId: string;
+  name: string;
+  parentAgentId: string | null;
+  rootSessionId: string;
+  childSessionFile: string;
+  cwd: string;
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+  state: AgentState;
+  activity: AgentActivity;
+  stopReason?: StopReason;
+  createdAt: string;
+  updatedAt: string;
+  lastObservation?: RuntimeObservation;
+  closedAt?: string;
+}
+
+/** Acceptance and context delivery are separate; neither implies execution success. */
+export interface MessageRecord {
+  messageId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  text: string;
+  delivery: MessageDelivery;
+  status: MessageStatus;
+  createdAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
+export interface RuntimeObservation {
+  pid?: number;
+  connectionId?: string;
+  sessionFile?: string;
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+  observedAt: string;
+}
+
+export type RuntimeLifecycleEvent =
+  | { type: "exit"; reason: StopReason; observation: RuntimeObservation }
+  | { type: "delivered"; messageId: string; observation: RuntimeObservation }
+  | { type: "activity"; activity: AgentActivity; observation: RuntimeObservation }
+  | { type: "settled"; observation: RuntimeObservation };
+
+export interface RuntimeAbortResult {
+  accepted: boolean;
+  observedAt: string;
+  error?: string;
+}
+
+/** New records use v2; legacy v1 records are decoded only by the native reader. */
+export interface StateEnvelope<T = unknown> {
+  version: 2;
+  kind: "pi-subagent-state";
+  rootSessionId: string;
+  sequence: number;
+  recordType: "agent" | "message" | "receipt" | "diagnostic";
+  data: T;
+}
+
+export interface NativeEntry {
+  type: string;
+  customType?: string;
+  data?: unknown;
+  message?: unknown;
+  id?: string;
+  parentId?: string | null;
+  timestamp?: string;
+}
+
+export interface PersistenceStatus {
+  ready: boolean;
+  reason: "ready" | "not_persisted" | "missing_session_file" | "native_buffer_gate" | "unknown";
+}
+
+export interface NativeStatePort {
+  readonly rootSessionId: string;
+  readEntries(): readonly NativeEntry[];
+  append<T>(recordType: StateEnvelope<T>["recordType"], data: T, sequence: number): { accepted: true; entryId?: string };
+  persistenceStatus(): PersistenceStatus;
+}
+
+export interface IdFactory { next(prefix: string): string }
+export interface Clock { now(): string }
+
+export interface AgentCreateInput {
+  agentId?: string;
+  name: string;
+  parentAgentId: string | null;
+  childSessionFile: string;
+  cwd: string;
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+}
+
+export interface SendInput {
+  messageId?: string;
+  fromAgentId: string;
+  toAgentId: string;
+  text: string;
+  delivery?: MessageDelivery;
+}
+
+export interface AgentRuntime {
+  start(agent: AgentRecord): Promise<RuntimeObservation>;
+  send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }>;
+  abort(agent: AgentRecord): Promise<RuntimeAbortResult>;
+  close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }>;
+  onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void;
+}
+
+export interface RuntimeFactory { create(agent: AgentRecord): AgentRuntime }

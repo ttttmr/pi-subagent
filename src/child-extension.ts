@@ -1,0 +1,168 @@
+import { randomUUID } from "node:crypto";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentIdParameters, parseModel, agentIdentityText, agentMessageText } from "./tool-contract.ts";
+import { BridgeClient } from "./bridge/server.ts";
+import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
+import { ParentWatchdog } from "./lifecycle/watchdog.ts";
+
+async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  if (!signal) return result;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error("PI_SUBAGENT_REQUEST_CANCELLED: inspect state before retrying"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try { return await Promise.race([result, aborted]); }
+  finally { signal.removeEventListener("abort", onAbort); }
+}
+
+/** Loads only inside an explicitly launched child Pi RPC process. */
+export default function childExtension(pi: ExtensionAPI): void {
+  const agentId = process.env.PI_SUBAGENT_AGENT_ID;
+  const parentAgentId = process.env.PI_SUBAGENT_PARENT_AGENT_ID;
+  const name = process.env.PI_SUBAGENT_AGENT_NAME;
+  const parentPid = Number(process.env.PI_SUBAGENT_PARENT_PID);
+  const bridgePath = process.env.PI_SUBAGENT_BRIDGE_PATH;
+  const bridgeSecret = process.env.PI_SUBAGENT_BRIDGE_SECRET;
+  const parentIdentity = process.env.PI_SUBAGENT_PARENT_IDENTITY;
+  if (!agentId || !parentAgentId || !name || !Number.isInteger(parentPid) || !bridgePath || !bridgeSecret || !parentIdentity) {
+    throw new Error("PI_SUBAGENT_CHILD_CONFIG_MISSING: child extension requires bound agent, parent, bridge, and identity");
+  }
+
+  let bridge: BridgeClient | undefined;
+  let watchdog: ParentWatchdog | undefined;
+  let forceExitTimer: ReturnType<typeof setTimeout> | undefined;
+  let shuttingDown = false;
+  const requests = new Map<string, (message: Extract<BridgeMessage, { type: "child_result" }>) => void>();
+  async function request(message: Extract<BridgeMessage, { type: "child_action" | "child_create" }>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!bridge) throw new Error("PI_SUBAGENT_BRIDGE_UNAVAILABLE");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = new Promise<Extract<BridgeMessage, { type: "child_result" }>>((resolve, reject) => {
+        requests.set(message.requestId, resolve);
+        timer = setTimeout(() => reject(new Error("PI_SUBAGENT_REQUEST_UNKNOWN: request timed out; inspect state before retrying")), 30_000);
+      });
+      bridge.send(message);
+      const result = await waitForBridgeResult(response, signal);
+      if (!result.ok) throw new Error(result.error ?? "PI_SUBAGENT_REQUEST_FAILED");
+      return { content: [{ type: "text" as const, text: JSON.stringify(result.data) }], details: result.data };
+    } finally { clearTimeout(timer); requests.delete(message.requestId); }
+  }
+  const messageResults = new Map<string, (message: Extract<BridgeMessage, { type: "message_result" }>) => void>();
+
+  pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(agentId, parentAgentId)}` }));
+  pi.on("session_start", async (_event, ctx) => {
+    if (pi.getSessionName() !== name) pi.setSessionName(name);
+    const parentLost = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      // Shutdown can be deferred by an active tool; the in-process bound survives
+      // session_shutdown and needs no guardian or external cleanup process.
+      forceExitTimer ??= setTimeout(() => process.exit(70), 1_000);
+      for (const [requestId, resolve] of requests) resolve({ type: "child_result", requestId, ok: false, error: "PI_SUBAGENT_PARENT_DISCONNECTED" });
+      for (const [messageId, resolve] of messageResults) resolve({ type: "message_result", messageId, status: "unknown", error: "PI_SUBAGENT_PARENT_DISCONNECTED" });
+      ctx.abort();
+      ctx.shutdown();
+    };
+    watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
+    watchdog.start();
+    bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID);
+    bridge.onDisconnect(parentLost);
+    bridge.onMessage((message) => {
+      if (message.type === "message_result") messageResults.get(message.messageId)?.(message);
+      if (message.type === "child_result") requests.get(message.requestId)?.(message);
+    });
+    await bridge.connect();
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    const message = event.message;
+    if (message.role !== "custom" || message.customType !== "pi-subagent-message") return;
+    const details = message.details as { messageId?: string } | undefined;
+    const messageId = details?.messageId;
+    if (!messageId || !bridge) return;
+    bridge.send({
+      type: "delivered",
+      messageId,
+      agentId,
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      observedAt: new Date().toISOString(),
+    });
+  });
+
+  pi.registerCommand("pi_subagent_receive", {
+    description: "Receive a correlated pi-subagent message from the authenticated parent bridge",
+    handler: async (args) => {
+      if (args.length > 100_000) throw new Error("PI_SUBAGENT_MESSAGE_INVALID: encoded envelope too large");
+      const decoded: unknown = JSON.parse(Buffer.from(args.trim(), "base64url").toString("utf8"));
+      if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) throw new Error("PI_SUBAGENT_MESSAGE_INVALID: expected object");
+      const payload = { ...decoded, type: "message" };
+      if (!isBridgeMessage(payload) || payload.type !== "message" || payload.toAgentId !== agentId) {
+        throw new Error("PI_SUBAGENT_MESSAGE_INVALID: invalid correlated message envelope or target");
+      }
+      pi.sendMessage({
+        customType: "pi-subagent-message",
+        content: agentMessageText(payload.fromAgentId, payload.text),
+        display: false,
+        details: { messageId: payload.messageId, fromAgentId: payload.fromAgentId, toAgentId: payload.toAgentId, delivery: payload.delivery },
+      }, { triggerTurn: true, deliverAs: payload.delivery });
+    },
+  });
+
+  pi.registerTool({
+    name: "agent_send",
+    label: "Send Agent Message",
+    description: "Send text to an ancestor or descendant. followUp queues after the recipient's current turn; steer uses a safe boundary.",
+    parameters: AgentSendParameters,
+    execute: async (_toolCallId, params, signal) => {
+      signal?.throwIfAborted();
+      if (!bridge) throw new Error("PI_SUBAGENT_BRIDGE_UNAVAILABLE: child bridge is not connected");
+      const messageId = randomUUID();
+      const result = new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => messageResults.set(messageId, resolve));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        bridge.send({ type: "message", messageId, fromAgentId: agentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery ?? "followUp" });
+        const outcome = await waitForBridgeResult(Promise.race([
+          result,
+          new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => { timer = setTimeout(() => resolve({ type: "message_result", messageId, status: "unknown", error: "PI_SUBAGENT_MESSAGE_RESULT_TIMEOUT: message result timed out" }), 30_000); }),
+        ]), signal);
+        return { content: [{ type: "text", text: JSON.stringify(outcome) }], details: outcome };
+      } finally {
+        clearTimeout(timer);
+        messageResults.delete(messageId);
+      }
+    },
+  });
+
+  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle; model and thinking inherit and remain fixed.",
+    parameters: AgentCreateParameters,
+    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
+  pi.registerTool({ name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog.", parameters: AgentReadParameters,
+    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
+  for (const action of ["status", "interrupt", "close", "resume"] as const) {
+    const descriptions = { status: "Observe execution, not work success. Parent status is compact metadata only.", interrupt: "Clear queued input and abort a descendant turn; keep its session and children.", close: "Close a descendant subtree, retaining all history.", resume: "Explicitly reopen a closed descendant without a model turn. Reopen closed ancestors first." };
+    pi.registerTool({ name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: AgentIdParameters,
+      execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...params }, signal) });
+  }
+  pi.registerTool({ name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. Children are paged.", parameters: AgentListParameters,
+    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...params }, signal) });
+
+  pi.registerCommand("pi_subagent_close", {
+    description: "Close this child Pi session on parent request",
+    handler: async (_args, ctx) => {
+      shuttingDown = true;
+      watchdog?.stop();
+      bridge?.send({ type: "close", agentId, reason: "normal" });
+      bridge?.close();
+      ctx.shutdown();
+    },
+  });
+
+  pi.on("session_shutdown", () => {
+    shuttingDown = true;
+    watchdog?.stop();
+    bridge?.close();
+  });
+}

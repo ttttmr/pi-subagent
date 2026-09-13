@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { AgentManager } from "../src/core/manager.ts";
+import { StateError } from "../src/core/state.ts";
+import type { AgentRecord, AgentRuntime, RuntimeLifecycleEvent } from "../src/core/types.ts";
+import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+
+class FakeRuntime implements AgentRuntime {
+  starts: string[] = [];
+  sends: string[] = [];
+  deliver = true;
+  async start(agent: AgentRecord) {
+    this.starts.push(agent.agentId);
+    return { sessionFile: agent.childSessionFile, observedAt: new Date().toISOString() };
+  }
+  async send(_agent: AgentRecord, message: { messageId: string }) {
+    this.sends.push(message.messageId);
+    return { delivered: this.deliver };
+  }
+  onLifecycleEvent(_listener: (event: RuntimeLifecycleEvent) => void) { return () => {}; }
+  async abort() { return { accepted: true, observedAt: new Date().toISOString() }; }
+  async close() { return { exited: true, observedAt: new Date().toISOString() }; }
+}
+function setup() {
+  const port = new FakeNativeStatePort({ rootSessionId: "root-session" });
+  const runtimes = new Map<string, FakeRuntime>();
+  const manager = new AgentManager(port, { create(agent) {
+    const runtime = runtimes.get(agent.agentId) ?? new FakeRuntime();
+    runtimes.set(agent.agentId, runtime);
+    return runtime;
+  } });
+  manager.registerRoot({ name: "Root", agentId: "r", childSessionFile: "root.jsonl", cwd: "/tmp" });
+  const create = (agentId: string, parentAgentId = "r") => manager.create({ name: agentId, agentId, parentAgentId, childSessionFile: `${agentId}.jsonl`, cwd: "/tmp" });
+  return { manager, port, runtimes, create };
+}
+
+test("three-level lazy message wakes the same stopped Agent and ancestor chain without ancestor input", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  manager.stop("a", "parent_exit"); manager.stop("c", "parent_exit");
+  const message = await manager.send({ fromAgentId: "r", toAgentId: "c", text: "resume" });
+  assert.equal(message.status, "delivered");
+  for (const id of ["a", "c"]) {
+    assert.equal(manager.state.getAgent(id)?.state, "open");
+    assert.equal(runtimes.get(id)?.starts.at(-1), id);
+  }
+  assert.equal(runtimes.get("a")?.sends.length, 0);
+  assert.equal(runtimes.get("c")?.sends.length, 1);
+});
+
+test("restore reconstructs all relations without starting runtimes", async () => {
+  const { create, port } = setup();
+  await create("a");
+  const restored = new AgentManager(port, { create() { throw new Error("restore must not spawn"); } });
+  assert.equal(restored.state.getAgent("a")?.state, "stopped");
+  assert.equal(restored.state.getAgent("a")?.parentAgentId, "r");
+});
+
+test("interrupt keeps the Agent and closed Agent needs explicit resume", async () => {
+  const { manager, create, runtimes } = setup();
+  await create("a");
+  assert.equal((await manager.interrupt("a")).accepted, true);
+  assert.notEqual(manager.state.getAgent("a")?.state, "closed");
+  await manager.close("a");
+  await assert.rejects(manager.send({ fromAgentId: "r", toAgentId: "a", text: "ordinary" }), (error: unknown) => error instanceof StateError && error.code === "AGENT_CLOSED");
+  const resumed = await manager.resume("a");
+  assert.equal(resumed.state, "open");
+  assert.equal(resumed.activity, "idle");
+  assert.equal(runtimes.get("a")?.sends.length, 0);
+});
+
+test("delivery failure is retained and is not automatically replayed", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); runtimes.get("a")!.deliver = false;
+  const input = { messageId: "m", fromAgentId: "r", toAgentId: "a", text: "uncertain" };
+  assert.equal((await manager.send(input)).status, "unknown");
+  await assert.rejects(manager.send(input), /DUPLICATE_MESSAGE/);
+});
+
+test("persistence precondition fails before create side effects", async () => {
+  const port = new FakeNativeStatePort({ ready: false });
+  const manager = new AgentManager(port, { create() { throw new Error("must not spawn"); } });
+  await assert.rejects(manager.create({ name: "Root", parentAgentId: null, agentId: "r", childSessionFile: "root.jsonl", cwd: "/tmp" }), /PERSISTENCE_UNAVAILABLE/);
+  assert.equal(port.entries.length, 0);
+});
+
+test("same root owner is rejected without stale-owner takeover", async () => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { RootOwnerLock } = await import("../src/native/root-owner.ts");
+  const dir = await mkdtemp(join("/tmp", "pi-subagent-owner-"));
+  const path = join(dir, "root.owner");
+  const one = new RootOwnerLock(path, { pid: process.pid, rootSessionId: "root", connectionId: "one" });
+  const two = new RootOwnerLock(path, { pid: process.pid, rootSessionId: "root", connectionId: "two" });
+  one.acquire();
+  assert.throws(() => two.acquire(), /ROOT_OWNER_CONFLICT/);
+  one.release();
+  const invalid = new RootOwnerLock(path, { pid: process.pid, rootSessionId: "root", get connectionId(): string { throw new Error("marker serialization failed"); } });
+  assert.throws(() => invalid.acquire(), /ROOT_OWNER_WRITE_FAILED/);
+  two.acquire(); two.release();
+  await rm(dir, { recursive: true, force: true });
+});

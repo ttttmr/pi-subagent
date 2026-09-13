@@ -1,0 +1,195 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BridgeServer } from "./bridge/server.ts";
+import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
+import { AgentManager } from "./core/manager.ts";
+import { StateError } from "./core/state.ts";
+import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, RuntimeLifecycleEvent, RuntimeObservation } from "./core/types.ts";
+import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
+import { readAgentHistory } from "./native/agent-history.ts";
+import { RootOwnerLock } from "./native/root-owner.ts";
+import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
+import { getProcessIdentity } from "./lifecycle/process-identity.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+
+function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
+
+class RootRuntime implements AgentRuntime {
+  private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
+  private readonly pending = new Map<string, (result: { delivered: boolean; observation?: RuntimeObservation; error?: string }) => void>();
+  private readonly submitted = new Set<string>();
+  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation) {}
+  onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  async start(): Promise<RuntimeObservation> { return this.observation; }
+  async send(_agent: AgentRecord, message: MessageRecord) {
+    this.submitted.add(message.messageId);
+    const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery };
+    const result = new Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }>((resolve) => this.pending.set(message.messageId, resolve));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: false, details }, { triggerTurn: true, deliverAs: message.delivery });
+      return await Promise.race([result, new Promise<{ delivered: false; error: string }>((resolve) => { timer = setTimeout(() => resolve({ delivered: false, error: "PI_SUBAGENT_ROOT_DELIVERY_UNKNOWN" }), 30_000); })]);
+    } finally { clearTimeout(timer); this.pending.delete(message.messageId); }
+  }
+  async abort() { return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_INTERRUPT_SCOPE: root uses native Esc" }; }
+  async close() {
+    for (const resolve of this.pending.values()) resolve({ delivered: false, error: "PI_SUBAGENT_ROOT_STOPPED" });
+    this.pending.clear(); this.submitted.clear();
+    return { exited: true, observedAt: new Date().toISOString() };
+  }
+  recordDelivery(messageId: string, observation: RuntimeObservation): void {
+    if (!this.submitted.delete(messageId)) return;
+    this.pending.get(messageId)?.({ delivered: true, observation });
+    this.emit({ type: "delivered", messageId, observation });
+  }
+  recordActivity(activity: import("./core/types.ts").AgentActivity): void { this.emit({ type: "activity", activity, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
+  private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
+}
+
+/** Root owns registry/bridge; native forks expose history but cannot own the tree. */
+export default function rootExtension(pi: ExtensionAPI): void {
+  let context: ExtensionContext | undefined;
+  let manager: AgentManager | undefined;
+  let bridge: BridgeServer | undefined;
+  let owner: RootOwnerLock | undefined;
+  let rootRuntime: RootRuntime | undefined;
+  let rootAgentId = "";
+  let readOnlyFork = false;
+  const requireRuntime = (readOnly = false) => {
+    if (readOnlyFork && !readOnly) throw new Error("PI_SUBAGENT_FORK_READ_ONLY: fork is historical and cannot own a tree");
+    if (!context || !manager) throw new Error("PI_SUBAGENT_SESSION_NOT_STARTED");
+    manager.assertHealthy(); return { ctx: context, manager };
+  };
+  const ensureRoot = (ctx: ExtensionContext, current: AgentManager): AgentRecord => {
+    if (readOnlyFork) throw new Error("PI_SUBAGENT_FORK_READ_ONLY");
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (!sessionFile) throw new Error("PI_SUBAGENT_ROOT_NOT_PERSISTED");
+    if (!current.state.getAgent(rootAgentId)) current.registerRoot({ agentId: rootAgentId, name: pi.getSessionName() ?? "Root", childSessionFile: sessionFile, cwd: ctx.cwd, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel });
+    if (!rootRuntime) {
+      const observation = { pid: process.pid, sessionFile, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() };
+      rootRuntime = new RootRuntime(pi, observation); current.setRuntime(rootAgentId, rootRuntime); current.state.markStarted(rootAgentId, observation);
+    }
+    return current.state.getAgent(rootAgentId)!;
+  };
+  const shutdown = async () => {
+    let cleanupError: unknown;
+    if (!readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
+    try { await bridge?.close(); }
+    finally { owner?.release(); bridge = undefined; owner = undefined; manager = undefined; context = undefined; rootRuntime = undefined; }
+    if (cleanupError) throw cleanupError;
+  };
+  pi.on("session_start", async (event, ctx) => {
+    if (context || owner || bridge) await shutdown();
+    context = ctx;
+    const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
+    const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
+    readOnlyFork = event.reason === "fork" || (recordedRoot !== undefined && recordedRoot !== sessionView.getSessionId());
+    rootAgentId = `root_${recordedRoot ?? sessionView.getSessionId()}`;
+    if (readOnlyFork) {
+      manager = new AgentManager(new ExtensionStatePort(pi, sessionView, recordedRoot ?? sessionView.getSessionId()), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } }); return;
+    }
+    const rootSessionFile = ctx.sessionManager.getSessionFile();
+    if (!rootSessionFile) return;
+    owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
+    try {
+      owner.acquire();
+      bridge = new BridgeServer({ path: join(tmpdir(), "pi-subagent", `${ctx.sessionManager.getSessionId()}.sock`) }); await bridge.listen();
+      const statePort = new ExtensionStatePort(pi, sessionView);
+      const childExtensionPath = fileURLToPath(new URL("./child-extension.ts", import.meta.url));
+      if (!getProcessIdentity(process.pid)) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
+      manager = new AgentManager(statePort, { create: (agent) => {
+        if (agent.agentId === rootAgentId) {
+          rootRuntime = new RootRuntime(pi, { pid: process.pid, sessionFile: rootSessionFile, model: agent.model, thinkingLevel: agent.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() }); return rootRuntime;
+        }
+        const parent = agent.parentAgentId ? manager?.state.getAgent(agent.parentAgentId) : undefined;
+        const parentPid = parent?.agentId === rootAgentId ? process.pid : parent?.lastObservation?.pid;
+        const parentIdentity = parentPid ? getProcessIdentity(parentPid) : undefined;
+        if (!parentPid || !parentIdentity) throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE: direct parent must be alive before child startup");
+        return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, parentPid, parentIdentity });
+      } });
+      try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
+      const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId;
+      bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot).catch(() => { /* peer may exit during request */ }); });
+    } catch (error) { await shutdown().catch(() => {}); throw error; }
+  });
+  pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }));
+  pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
+  pi.on("tool_execution_start", () => rootRuntime?.recordActivity("tool"));
+  pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
+  pi.on("agent_settled", () => rootRuntime?.recordActivity("idle"));
+  pi.on("message_end", (event, ctx) => {
+    const message = event.message;
+    if (message.role !== "custom" || message.customType !== "pi-subagent-message") return;
+    const details = message.details as { messageId?: string } | undefined;
+    if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
+  });
+  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle. Model/thinking snapshot caller defaults and remain fixed.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+    const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
+    return textResult(await createChild(current, ctx, rootAgentId, { name: params.name, cwd: params.cwd, model: params.model ? parseModel(params.model) : modelConfig(ctx.model), thinkingLevel: params.thinking ?? ctx.thinkingLevel }, params.message));
+  } });
+  pi.registerTool({ name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary.", parameters: AgentSendParameters, execute: async (_id, params) => {
+    const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
+    return textResult(current.accept({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
+  } });
+  pi.registerTool({ name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
+    const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
+  } });
+  pi.registerTool({ name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants.", parameters: AgentListParameters, execute: async (_id, params) => {
+    const { ctx, manager: current } = requireRuntime(true); if (!readOnlyFork) ensureRoot(ctx, current); return textResult(current.state.listAgents(rootAgentId, params));
+  } });
+  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not business success.", interrupt: "Clear queued input and abort a descendant turn, keeping its session and children.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
+    const { ctx, manager: current } = requireRuntime(action === "status");
+    if (action !== "status") ensureRoot(ctx, current);
+    return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action, ...params }));
+  } });
+  pi.on("session_shutdown", shutdown);
+}
+
+async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string) {
+  const parent = current.state.getAgent(parentAgentId);
+  const created = await current.create({ ...config, parentAgentId, childSessionFile: join(ctx.sessionManager.getSessionDir(), "pi-subagent", `${parentAgentId}-${randomUUID()}.jsonl`), model: config.model ?? parent?.model, thinkingLevel: config.thinkingLevel ?? parent?.thinkingLevel });
+  const message = messageText === undefined ? undefined : current.accept({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText });
+  return { agent: created.agent, message };
+}
+
+async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>) {
+  manager.assertHealthy();
+  if (message.action === "list") return manager.state.listAgents(callerId, message);
+  const targetId = message.agentId!;
+  const target = manager.state.getAgent(targetId);
+  if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
+  if (message.action === "status" && manager.state.getAgent(callerId)?.parentAgentId === targetId) return manager.state.agentSummary(target);
+  if (callerId !== targetId && !manager.state.isAncestor(callerId, targetId)) throw new StateError("ACTION_FORBIDDEN", "target must be self or descendant");
+  switch (message.action) {
+    case "read": return readAgentHistory(manager.state, callerId, targetId, message);
+    case "status": return manager.state.agentStatus(targetId);
+    default:
+      if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
+      if (message.action === "interrupt") return manager.interrupt(targetId);
+      if (message.action === "resume") return manager.resume(targetId);
+      return { agents: await manager.close(targetId) };
+  }
+}
+
+export async function handleBridgeMessage(message: BridgeMessage, socket: import("node:net").Socket, bridge: BridgeServer, manager: AgentManager, ctx: ExtensionContext, _rootAgentId: string): Promise<void> {
+  const peer = bridge.getAgentId(socket);
+  if (!peer) return;
+  if (message.type === "message") {
+    if (peer !== message.fromAgentId) return;
+    try {
+      const result = manager.accept({ ...message, fromAgentId: peer });
+      bridge.send(socket, { type: "message_result", messageId: result.messageId, status: result.status, error: result.error });
+    } catch (error) { bridge.send(socket, { type: "message_result", messageId: message.messageId, status: "failed", error: String(error) }); }
+  } else if (message.type === "child_create" || message.type === "child_action") {
+    if (message.type === "child_create" && peer !== message.parentAgentId) return;
+    try {
+      const data = message.type === "child_create" ? await createChild(manager, ctx, peer, message.config, message.message) : await agentAction(manager, peer, message);
+      bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: true, data });
+    } catch (error) { bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: false, error: String(error) }); }
+  }
+  // Delivered frames are consumed by the generation-bound runtime listener.
+  // A close intent is not process exit evidence; the RPC exit event owns that transition.
+}

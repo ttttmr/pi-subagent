@@ -1,0 +1,197 @@
+import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import { createServer, connect, type Server, type Socket } from "node:net";
+import { createBridgeDecoder, encodeBridgeMessage } from "./protocol.ts";
+import type { BridgeMessage } from "./protocol.ts";
+
+export interface BridgeServerOptions {
+  path: string;
+  token?: string;
+  maxConnections?: number;
+}
+
+/** Authenticates one expected Agent connection generation per socket. */
+export class BridgeServer {
+  readonly token: string;
+  readonly connectionId = randomUUID();
+  private readonly server: Server;
+  private readonly sockets = new Set<Socket>();
+  private readonly expectedConnections = new Map<string, { connectionId: string; secret: string }>();
+  private readonly activeConnections = new Map<string, Socket>();
+  private readonly socketAgents = new WeakMap<Socket, string>();
+  private readonly socketGenerations = new WeakMap<Socket, string>();
+  private readonly handlers = new Set<(message: BridgeMessage, socket: Socket) => void>();
+  private listening = false;
+
+  constructor(private readonly options: BridgeServerOptions) {
+    this.token = options.token ?? randomBytes(24).toString("hex");
+    this.server = createServer((socket) => this.handleConnection(socket));
+  }
+
+  get path(): string { return this.options.path; }
+
+  /** Reserves a launch-bound connection generation before a child is spawned. */
+  authorizeAgentConnection(agentId: string, connectionId: string): string {
+    const active = this.activeConnections.get(agentId);
+    if (active && !active.destroyed) throw new Error(`BRIDGE_AGENT_ALREADY_CONNECTED: ${agentId}`);
+    const secret = randomBytes(32).toString("hex");
+    this.expectedConnections.set(agentId, { connectionId, secret });
+    return secret;
+  }
+
+  getAgentId(socket: Socket): string | undefined { return this.socketAgents.get(socket); }
+
+  isAgentConnected(agentId: string, connectionId: string): boolean {
+    const socket = this.activeConnections.get(agentId);
+    return !!socket && !socket.destroyed && this.socketGenerations.get(socket) === connectionId;
+  }
+
+  onAgentMessage(agentId: string, connectionId: string, handler: (message: BridgeMessage) => void): () => void {
+    return this.onMessage((message, socket) => {
+      if (this.getAgentId(socket) === agentId && this.socketGenerations.get(socket) === connectionId) handler(message);
+    });
+  }
+
+  send(socket: Socket, message: BridgeMessage): boolean {
+    if (!this.socketAgents.has(socket)) throw new Error("BRIDGE_SOCKET_UNAUTHENTICATED: bridge socket is not authenticated");
+    // A request may finish after its authenticated caller exits. Never turn
+    // that ordinary lifecycle race into a rejected root request handler.
+    if (socket.destroyed || !socket.writable || socket.writableEnded) return false;
+    socket.write(encodeBridgeMessage(message));
+    return true;
+  }
+
+  onMessage(handler: (message: BridgeMessage, socket: Socket) => void): () => void {
+    this.handlers.add(handler);
+    return () => this.handlers.delete(handler);
+  }
+
+  async listen(): Promise<void> {
+    if (this.listening) return;
+    mkdirSync(dirname(this.options.path), { recursive: true, mode: 0o700 });
+    try { rmSync(this.options.path, { force: true }); } catch { /* listen reports an unusable stale path */ }
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => { this.server.off("listening", onListening); reject(error); };
+      const onListening = () => { this.server.off("error", onError); resolve(); };
+      this.server.once("error", onError);
+      this.server.once("listening", onListening);
+      this.server.listen(this.options.path);
+    });
+    chmodSync(this.options.path, 0o600);
+    this.listening = true;
+  }
+
+  async close(): Promise<void> {
+    for (const socket of this.sockets) socket.destroy();
+    this.sockets.clear();
+    this.activeConnections.clear();
+    if (!this.listening) return;
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    this.listening = false;
+    try { rmSync(this.options.path, { force: true }); } catch { /* caller retains cleanup evidence */ }
+  }
+
+  private handleConnection(socket: Socket): void {
+    if (this.sockets.size >= (this.options.maxConnections ?? 16)) {
+      socket.end(encodeBridgeMessage({ type: "error", code: "BRIDGE_CONNECTION_LIMIT", message: "bridge connection limit reached" }));
+      return;
+    }
+    this.sockets.add(socket);
+    let authenticated = false;
+    const decoder = createBridgeDecoder((message) => {
+      if (socket.destroyed || socket.writableEnded) return;
+      if (!authenticated) {
+        const expected = message.type === "hello" ? this.expectedConnections.get(message.agentId) : undefined;
+        if (message.type !== "hello" || !expected || expected.connectionId !== message.connectionId || expected.secret !== message.token || this.activeConnections.has(message.agentId)) {
+          socket.end(encodeBridgeMessage({ type: "error", code: "BRIDGE_AUTH_FAILED", message: "invalid agent connection generation" }));
+          return;
+        }
+        authenticated = true;
+        this.expectedConnections.delete(message.agentId);
+        this.activeConnections.set(message.agentId, socket);
+        this.socketAgents.set(socket, message.agentId);
+        this.socketGenerations.set(socket, message.connectionId);
+        socket.write(encodeBridgeMessage({ type: "hello_ack", connectionId: message.connectionId }));
+      }
+      for (const handler of this.handlers) handler(message, socket);
+
+    }, () => socket.destroy());
+    socket.on("data", (chunk) => decoder.push(chunk));
+    socket.on("end", () => decoder.end());
+    socket.on("close", () => this.removeSocket(socket));
+    socket.on("error", () => this.removeSocket(socket));
+  }
+
+  private removeSocket(socket: Socket): void {
+    this.sockets.delete(socket);
+    const agentId = this.socketAgents.get(socket);
+    if (agentId && this.activeConnections.get(agentId) === socket) this.activeConnections.delete(agentId);
+  }
+}
+
+/** Connects one child Agent to its launch-authorized bridge generation. */
+export class BridgeClient {
+  private socket?: Socket;
+  private readonly handlers = new Set<(message: BridgeMessage) => void>();
+  private readonly pendingHello = new Map<string, (error?: Error) => void>();
+  private readonly disconnectHandlers = new Set<() => void>();
+
+  constructor(private readonly path: string, private readonly agentId: string, private readonly token: string, private readonly connectionId: string = randomUUID()) {}
+
+  onMessage(handler: (message: BridgeMessage) => void): () => void {
+    this.handlers.add(handler);
+    return () => this.handlers.delete(handler);
+  }
+
+  onDisconnect(handler: () => void): () => void {
+    this.disconnectHandlers.add(handler);
+    return () => this.disconnectHandlers.delete(handler);
+  }
+
+  async connect(timeoutMs = 5_000): Promise<void> {
+    if (this.socket) return;
+    const socket = connect(this.path);
+    this.socket = socket;
+    const decoder = createBridgeDecoder((message) => {
+      if (message.type === "error") this.failHello(new Error(`${message.code}: ${message.message}`));
+      if (message.type === "hello_ack") {
+        if (message.connectionId !== this.connectionId) { this.failHello(new Error("BRIDGE_GENERATION_MISMATCH")); socket.destroy(); return; }
+        const finish = this.pendingHello.get("hello");
+        if (finish) { this.pendingHello.delete("hello"); finish(); }
+      }
+      for (const handler of this.handlers) handler(message);
+    }, (_line, error) => { this.failHello(error); socket.destroy(); });
+    socket.on("data", (chunk) => decoder.push(chunk));
+    socket.on("end", () => decoder.end());
+    socket.on("error", (error) => this.failHello(error));
+    socket.on("close", () => {
+      this.failHello(new Error("BRIDGE_CLOSED: connection closed before handshake"));
+      if (this.socket === socket) this.socket = undefined;
+      for (const handler of this.disconnectHandlers) handler();
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => this.failHello(new Error("BRIDGE_HELLO_TIMEOUT: bridge hello timeout")), timeoutMs);
+      this.pendingHello.set("hello", (error) => {
+        clearTimeout(timer);
+        if (error) { socket.destroy(); this.socket = undefined; reject(error); } else resolve();
+      });
+      socket.write(encodeBridgeMessage({ type: "hello", agentId: this.agentId, token: this.token, connectionId: this.connectionId }));
+    });
+  }
+
+  send(message: BridgeMessage): void {
+    if (!this.socket || this.socket.destroyed) throw new Error("BRIDGE_DISCONNECTED: bridge is not connected");
+    this.socket.write(encodeBridgeMessage(message));
+  }
+
+  close(): void {
+    this.socket?.end();
+    this.socket = undefined;
+  }
+
+  private failHello(error: Error): void {
+    const finish = this.pendingHello.get("hello");
+    if (finish) { this.pendingHello.delete("hello"); finish(error); }
+  }
+}

@@ -1,0 +1,20 @@
+import { Type, type Static } from "typebox";
+
+const id = Type.String({ minLength: 1 });
+const query = { cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) };
+export const AgentCreateParameters = Type.Object({ name: id, cwd: id, model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id) });
+export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
+export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])) });
+export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...query });
+export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), ...query });
+export const AgentIdParameters = Type.Object({ agentId: id });
+export function parseModel(value: string): { provider: string; id: string } {
+  const slash = value.indexOf("/");
+  if (slash <= 0 || slash === value.length - 1) throw new Error("PI_SUBAGENT_MODEL_INVALID: model must be provider/id");
+  return { provider: value.slice(0, slash), id: value.slice(slash + 1) };
+}
+export function agentMessageText(senderId: string, text: string): string { return `[From Agent ${senderId}]\n${text}`; }
+export function agentIdentityText(agentId: string, parentAgentId: string | null): string { return `Your Agent ID: ${agentId}\nParent Agent ID: ${parentAgentId ?? "null"}`; }
+export function textResult<T>(value: T): { content: [{ type: "text"; text: string }]; details: T } {
+  return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+}

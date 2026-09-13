@@ -1,0 +1,59 @@
+# Agent-only 设计
+
+状态：批准范围已实现，验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。公共接口以 [README](../README.md#八个工具) 和[批准计划](remove-task-plan.md)为准。
+
+## 架构和原生事实
+
+一个 root Pi extension 中的 `AgentManager` 管理整棵逻辑树。每个 child 是独立 `pi --mode rpc` 与原生 session，嵌套请求仍回到同一个 root core，不复制 manager。
+
+- `core/state.ts`：Agent/Message projection、树权限、恢复校验、列表与状态。
+- `core/manager.ts`：异步投递、逐层唤醒、代次隔离、interrupt/close/resume/退出清理。
+- `native/state-store.ts`：仅经 `pi.appendEntry` 写注册表、完整 `getEntries` 恢复；不使用 active branch 回滚外部事实。
+- `native/agent-history.ts`：root 注册表 + child 原生物理历史的有界投影。
+- `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/thinking/name 验证、队列控制、事件观察与退出确认。
+- `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。
+- `tool-contract.ts`、`skills/agent-coordination/`：共享八工具合同与轻量工作流说明。
+
+root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。
+
+## 身份和上下文
+
+运行时每回合追加英文两行 `Your Agent ID: <id>` / `Parent Agent ID: <id or null>`（根 parent 为 null），不追加 name/cwd/工作流。name 设置原生 session 名，恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
+
+子进程禁止自动加载扩展/skills/context files，再显式加载受控 child 扩展和 bundled Skill。父对话不复制。允许宿主工具不等于安全沙箱；鉴权仍由原生 Pi 负责，不把凭证写入注册表或查询。
+
+## 状态与投递
+
+Agent `state`：starting/open/closing/stopped/closed/unknown。
+`activity`：idle/generating/tool/compacting/retrying/unknown。
+Message `status`：accepted/delivered/failed/unknown。
+
+创建记录先写入，再启动并验证实际配置。无初始 message 不触发模型；有初始消息按普通 send 投递。配置在创建时快照，不存在后续 configure/assign。
+
+send 先追加 accepted，再异步唤醒/投递，不持有跨原生 I/O 的全局锁。Pi 接受命令不等于 delivered；目标上下文 message hook 用 Message ID 提供相关证据。代次隔离避免旧连接回执污染新 runtime；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
+
+followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
+
+## 生命周期
+
+interrupt 对一个后代执行 clear_queue + abort，并使尚未提交的旧输入失效；保留身份、会话、进程及后代。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
+
+close 先标记整棵后代树 closing，等待启动边界，逐进程确认退出后标记 closed；退出不能证明则 unknown。即使 beginClose 写入失败，也必须按先前持有的后代快照尝试 teardown，随后报告持久化失败。
+
+父退出触发停止整树，不把关系 deliberate-close。core 活着时主动 close 下游；root 死亡靠 RPC disconnect 和 child 直接父 watchdog，不增加 reaper。停止中的唤醒等待旧退出；停止发生在原生启动途中则不能把已退出 runtime 标成 open。
+
+恢复只做 projection，原 live state 归 stopped，未确认消息归 unknown，不 spawn/重放。send 懒唤醒 stopped 祖先和目标，同 ID/session/config，祖先不收输入。closed 只能显式 resume，closed 祖先先恢复；unknown 不可重复启动。
+
+## 读取与兼容
+
+read 即时返回六类记录：user、assistant 可见文本、agent_message 追加状态、tool_call、tool_result、event。调用和结果用原生 toolCallId 关联，assistant 文本不重复工具调用；跳过 hidden reasoning、原始传输和重复来信 custom message。
+
+游标绑定 Agent/类型过滤器，并分别记住 root/native 追加流位置。分页保留晚到状态更新，不能仅用可变 Message ID 去重。页内按时间归并；晚追加记录时间早于此前页也不会丢失，不保证跨两个文件的全局因果排序。输出有单字段/数组/深度截断，并限制每项遍历 512 节点、字符串/键总预算 32768 字符；原生文件当前仍整文件读取，不是超大历史流式索引。常见敏感结构键脱敏，不保证识别用户写在可见文本中的秘密。
+
+新 envelope version 2 沿用 custom type `pi-subagent.state.v1`，使旧 reader 明确拒绝新版。新 reader 校验 v1/v2 root/sequence/图关系，v1 仅投影 Agent/Message，缺 name 用稳定 ID 派生名，忽略过时工具与任务字段。历史 Task envelope 校验后跳过，不执行、不转换成消息、不迁移回写旧文件。旧 child 模型对话不会被擦除，因此必须单独验证旧上下文中的新消息行为。
+
+## 权威、错误与验证边界
+
+原 root ID/path 决定权威，fork 只读不接管。独占 owner 冲突拒绝启动；崩溃残留标记不自动抢占。持久化生命周期错误 sticky fail-closed，但退出仍尽力处理所有拥有进程。
+
+资源上限为每树 128 个 Agent 和 2048 条 Message（包括历史记录）；达到上限拒绝新增，不做自动淘汰。UDS/stdio 无跨进程事务，原生 append 无 fsync；不保证掉电耐久、exactly-once 或模型业务正确性。严格退出 oracle <=3 秒，不允许观察者补杀后代制造通过。四进程与 Linux 缺口保留，验证见[路线](roadmap.md)。

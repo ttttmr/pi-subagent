@@ -1,0 +1,18 @@
+node_modules/
+dist/
+coverage/
+.tmp/
+.local/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
+
+# Local sessions, ownership markers, and credentials must not enter Git.
+.pi/
+*.jsonl
+*.pi-subagent-owner
+*.sock
+*.pem
+*.key

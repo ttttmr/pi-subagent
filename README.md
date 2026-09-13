@@ -1,0 +1,70 @@
+# pi-subagent
+
+为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、角色框架或项目审批规则。
+
+Agent-only 改版已实现：类型检查及 76 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容和生命周期控制，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
+
+## 使用
+
+要求 Node.js ≥ 22.19、Pi 和可用模型认证。验证基线为 Pi 0.85.1、macOS。尚未发布到 npm。以下命令从仓库根目录执行：
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```
+
+可用 `pi install .` 安装当前源码，新开或重新加载 Pi 会话后生效；也可显式加载扩展和随包 Skill：
+
+```bash
+pi --extension . \
+  --skill ./skills/agent-coordination/SKILL.md
+```
+
+不要单独加载 `src/child-extension.ts`，它只供受控子进程启动。新 root session **先完成一轮正常对话**，再创建 Agent：Pi 首个 assistant 前可能只缓冲会话记录，此时插件返回 `PERSISTENCE_UNAVAILABLE`，不会启动子进程。不通过伪造 assistant、手写 session 或 `--no-session` 绕过此门槛。
+
+示例请求：
+
+> 用 agent_create 创建名为“README 检查”的子 Agent，cwd 指向目标目录，message 请它只读检查 README，并用 agent_send 向父 Agent 报告结果。保存返回的 agentId。
+
+## 八个工具
+
+| 工具 | 行为 |
+| --- | --- |
+| `agent_create({name,cwd,model?,thinking?,message?})` | name 必填，不要求唯一，同时设置原生 session 名；省略 message 创建空闲 Agent、不调用模型。模型/思考强度在创建时继承调用者快照，之后不可修改 |
+| `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。默认 `followUp` 等接收方当前回合结束；`steer` 在 Pi 安全边界插入，不中止正在执行的工具 |
+| `agent_read({agentId,types?,cursor?,limit?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数 |
+| `agent_list({recursive?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；保留已退出记录 |
+| `agent_status({agentId})` | 执行观察，不是工作成功或业务结果 |
+| `agent_interrupt({agentId})` | 指定后代执行 `clear_queue` + `abort`，保留进程、会话和后代；不撤销已发生副作用 |
+| `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
+| `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
+
+生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent报告结果或阻塞。
+
+身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`，只包含自己的 Agent ID 和 parent ID；消息正文保持原样。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
+
+## 恢复与边界
+
+用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
+
+- accepted 只是原生记录路径接受，delivered 是目标上下文的相关投递证据；均不代表模型处理或工作完成。未确认消息保持 unknown，不自动重放。
+- 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
+- 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。
+- 不复制父对话、不默认加载任意项目上下文/全局扩展；只显式加载受控 child 扩展与 bundled Skill。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
+- 读取排除 hidden reasoning、原始 RPC/认证数据与 token stream；可见工具输出仍可能包含使用者自己打印的敏感文本，不能当作通用脱敏器。单页最多 100 条并截断内容；目前仍整文件读取原生历史。
+- 每棵树最多 128 个 Agent、2048 条 Message（包括保留历史）；达到上限拒绝新增，不自动删除历史。
+- child 工具的 AbortSignal 只取消本地桥接等待，不撤销 root 已接受的操作。先查询收据/历史，不盲目重试。
+- 生命周期持久化失败后 manager 拒绝继续协调，但仍尝试清理全部已拥有进程；不能宣称状态记录已经更新。
+- 同 root 的 owner 标记独占创建，正常关闭释放。崩溃后可能残留 `<root-session-file>.pi-subagent-owner`；遇到 `ROOT_OWNER_CONFLICT`，须确认原 owner/全部后代退出且无其它 owner，再由用户明确处理该单个标记。不要批量删除标记或 native sessions。
+- 原生 append 无 fsync/跨文件事务；不承诺掉电耐久、exactly-once 或模型必定遵循消息。
+
+## 文档与验证
+
+本地验证证据、原生会话和运行日志保留在 Git 忽略的 `.local/` 下，不随仓库分发。文档中的路径使用仓库相对路径或明确的占位符，不记录个人主目录、设备挂载路径、凭证或其它项目的本机配置。
+
+- [需求](docs/requirements.md) · [设计](docs/design.md) · [实施计划](docs/remove-task-plan.md) · [验证路线](docs/roadmap.md)
+- [当前实施索引](docs/implementation-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
+- [新版验证与自审](docs/validation/agent-only.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
+
+本项目真实模型测试只允许 **`openai-codex/gpt-5.6-luna` / `high`**，核对原生实际元数据，最多同时 R/A/C 三个主体，不回退其它模型。该约束仅用于项目验证，不硬编码最终用户模型默认。

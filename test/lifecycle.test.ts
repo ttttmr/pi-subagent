@@ -1,0 +1,254 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { AgentManager } from "../src/core/manager.ts";
+import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+import type { AgentRuntime, RuntimeLifecycleEvent, RuntimeObservation } from "../src/core/types.ts";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+const observation = (): RuntimeObservation => ({ observedAt: new Date().toISOString() });
+class ControlledRuntime implements AgentRuntime {
+  startGate?: Promise<RuntimeObservation>;
+  sendGate?: Promise<{ delivered: boolean }>;
+  closeConfirmed = true;
+  closeGate?: Promise<void>;
+  readonly startEntered = deferred<void>();
+  readonly sendEntered = deferred<void>();
+  sends = 0;
+  aborts = 0;
+  closes = 0;
+  listener?: (event: RuntimeLifecycleEvent) => void;
+  async start() { this.startEntered.resolve(); return this.startGate ?? observation(); }
+  async send() { this.sends++; this.sendEntered.resolve(); return this.sendGate ?? { delivered: true }; }
+  async abort() { this.aborts++; return { accepted: true, observedAt: observation().observedAt }; }
+  async close() { this.closes++; if (this.closeGate) await this.closeGate; return { exited: this.closeConfirmed, observedAt: observation().observedAt }; }
+  onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void) { this.listener = listener; return () => {}; }
+}
+function setup() {
+  const runtimes = new Map<string, ControlledRuntime>();
+  const port = new FakeNativeStatePort({ rootSessionId: "root" });
+  const manager = new AgentManager(port, { create(agent) {
+    const runtime = runtimes.get(agent.agentId) ?? new ControlledRuntime();
+    runtimes.set(agent.agentId, runtime);
+    return runtime;
+  } });
+  manager.registerRoot({ name: "Root", agentId: "r", cwd: "/tmp", childSessionFile: "r.jsonl" });
+  const create = (agentId: string, parentAgentId = "r") => manager.create({ name: agentId, agentId, parentAgentId, cwd: "/tmp", childSessionFile: `${agentId}.jsonl` });
+  const send = (text = "work") => manager.send({ fromAgentId: "r", toAgentId: "a", text });
+  return { manager, runtimes, port, create, send };
+}
+
+test("confirmed close after its exit event remains stopped and can restore", async () => {
+  const { manager, runtimes, create, port } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  runtime.close = async () => {
+    runtime.listener?.({ type: "exit", reason: "normal", observation: observation() });
+    return { exited: true, observedAt: observation().observedAt };
+  };
+  await manager.suspend("a");
+  assert.equal(manager.state.getAgent("a")?.state, "stopped");
+  const restored = new AgentManager(port, { create: () => new ControlledRuntime() });
+  assert.equal((await restored.send({ fromAgentId: "r", toAgentId: "a", text: "wake" })).status, "delivered");
+});
+
+test("acceptance returns before delivery and persists before lazy startup", async () => {
+  const { manager, runtimes, create, port } = setup();
+  await create("a"); manager.stop("a", "normal");
+  const gate = deferred<RuntimeObservation>();
+  runtimes.get("a")!.startGate = gate.promise;
+  const receipt = manager.accept({ messageId: "accepted-before-wake", fromAgentId: "r", toAgentId: "a", text: "hello" });
+  assert.equal(receipt.status, "accepted");
+  assert.equal(manager.state.getMessage(receipt.messageId)?.status, "accepted");
+  const restored = new AgentManager(port, { create() { throw new Error("restore must not spawn"); } });
+  assert.equal(restored.state.getMessage(receipt.messageId)?.status, "unknown");
+  gate.resolve(observation());
+});
+
+test("interrupt before native dispatch rejects pending input without closing Agent", async () => {
+  const { manager, runtimes, create, send } = setup();
+  await create("a");
+  const sending = send();
+  await manager.interrupt("a");
+  assert.equal((await sending).status, "failed");
+  assert.equal(runtimes.get("a")!.sends, 0);
+  assert.equal(runtimes.get("a")!.aborts, 1);
+  assert.equal(manager.state.getAgent("a")?.state, "open");
+  assert.equal((await send("later")).status, "delivered");
+});
+
+test("closed ancestors prevent resume and failed resume preserves closed state", async () => {
+  const { manager, create } = setup();
+  await create("a"); await create("c", "a");
+  await manager.close("a");
+  await assert.rejects(manager.resume("c"), /AGENT_CLOSED: a/);
+  assert.equal(manager.state.getAgent("c")?.state, "closed");
+});
+
+test("creation configuration remains fixed across messages, close, resume and restore", async () => {
+  const { manager, port, send } = setup();
+  const model = { provider: "fixture", id: "fake-model" };
+  await manager.create({ name: "configured", agentId: "a", parentAgentId: "r", cwd: "/tmp", childSessionFile: "a.jsonl", model, thinkingLevel: "high" });
+  await send(); await manager.interrupt("a"); await manager.close("a"); await manager.resume("a");
+  const restored = new AgentManager(port, { create() { throw new Error("must not spawn"); } });
+  for (const state of [manager.state, restored.state]) {
+    assert.deepEqual(state.getAgent("a")?.model, model);
+    assert.equal(state.getAgent("a")?.thinkingLevel, "high");
+    assert.equal(state.getAgent("a")?.name, "configured");
+  }
+});
+
+test("busy input does not configure, close or interrupt the recipient or its descendants", async () => {
+  const { manager, runtimes, create, send } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("a")!.listener?.({ type: "activity", activity: "tool", observation: observation() });
+  await send("follow up");
+  for (const id of ["a", "c"]) {
+    assert.equal(runtimes.get(id)!.closes, 0);
+    assert.equal(runtimes.get(id)!.aborts, 0);
+  }
+  assert.equal(manager.state.getAgent("a")?.activity, "tool");
+});
+
+test("suspend preserves relations and concurrent wake waits for old process exit", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  const gate = deferred<void>(); runtimes.get("c")!.closeGate = gate.promise;
+  const suspending = manager.suspend("a");
+  let delivered = false;
+  const sending = manager.send({ fromAgentId: "r", toAgentId: "c", text: "wake" }).then((result) => { delivered = true; return result; });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(delivered, false);
+  assert.equal(manager.state.getAgent("c")?.state, "stopped");
+  gate.resolve(); await suspending;
+  assert.equal((await sending).status, "delivered");
+  assert.notEqual(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(manager.state.getAgent("c")?.parentAgentId, "a");
+});
+
+test("suspend during restored startup cannot report open after confirmed process exit", async () => {
+  const { manager, port, create } = setup();
+  await create("a");
+  const gate = deferred<RuntimeObservation>();
+  const runtime = new ControlledRuntime(); runtime.startGate = gate.promise;
+  const restored = new AgentManager(port, { create: (agent) => agent.agentId === "a" ? runtime : new ControlledRuntime() });
+  const sending = restored.send({ fromAgentId: "r", toAgentId: "a", text: "wake" });
+  await runtime.startEntered.promise;
+  const suspending = restored.suspend("a");
+  gate.resolve(observation());
+  assert.equal((await sending).status, "unknown");
+  await suspending;
+  assert.equal(restored.state.getAgent("a")?.state, "stopped");
+  assert.equal(runtime.sends, 0);
+  assert.equal(runtime.closes, 1);
+});
+
+test("create-close race cannot revive a closed Agent", async () => {
+  const { manager, runtimes, create } = setup();
+  const gate = deferred<RuntimeObservation>(); const runtime = new ControlledRuntime();
+  runtime.startGate = gate.promise; runtimes.set("a", runtime);
+  const creating = create("a");
+  const rejected = assert.rejects(creating, /AGENT_CLOSED/);
+  await runtime.startEntered.promise;
+  const closing = manager.close("a");
+  assert.equal(manager.state.getAgent("a")?.state, "closing");
+  gate.resolve(observation()); await rejected; await closing;
+  assert.equal(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(runtime.closes, 1);
+});
+
+test("close before child startup rejects create rather than reporting successful creation", async () => {
+  const { manager, runtimes, create } = setup();
+  const creating = create("a");
+  const rejected = assert.rejects(creating, /AGENT_CLOSED/);
+  await manager.close("a");
+  await rejected;
+  assert.equal(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(runtimes.has("a"), false);
+});
+
+test("interrupt is not blocked behind pending delivery and leaves descendants untouched", async () => {
+  const { manager, runtimes, create, send } = setup();
+  await create("a"); await create("c", "a");
+  const gate = deferred<{ delivered: boolean }>(); runtimes.get("a")!.sendGate = gate.promise;
+  const sending = send(); await runtimes.get("a")!.sendEntered.promise;
+  try {
+    assert.equal((await manager.interrupt("a")).accepted, true);
+    assert.equal(runtimes.get("a")!.aborts, 1);
+    assert.equal(runtimes.get("c")!.aborts, 0);
+    assert.equal(runtimes.get("c")!.closes, 0);
+  } finally { gate.resolve({ delivered: true }); await sending; }
+});
+
+test("parent close cannot overwrite unconfirmed child exit", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.closeConfirmed = false;
+  await assert.rejects(manager.close("a"), /CLOSE_NOT_CONFIRMED/);
+  assert.equal(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(manager.state.getAgent("c")?.state, "unknown");
+});
+
+test("late delivery evidence cannot be downgraded by timeout result", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const gate = deferred<{ delivered: boolean }>(); const runtime = runtimes.get("a")!;
+  runtime.sendGate = gate.promise;
+  const sending = manager.send({ messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello" });
+  await runtime.sendEntered.promise;
+  runtime.listener?.({ type: "delivered", messageId: "m", observation: observation() });
+  gate.resolve({ delivered: false });
+  assert.equal((await sending).status, "delivered");
+});
+
+test("restored accepted messages are unknown and never replayed", async () => {
+  const { manager, runtimes, port, create } = setup();
+  await create("a"); const gate = deferred<{ delivered: boolean }>();
+  runtimes.get("a")!.sendGate = gate.promise;
+  const sending = manager.send({ messageId: "m", fromAgentId: "r", toAgentId: "a", text: "work" });
+  await runtimes.get("a")!.sendEntered.promise;
+  let spawns = 0;
+  const restored = new AgentManager(port, { create() { spawns++; return new ControlledRuntime(); } });
+  assert.equal(restored.state.getAgent("a")?.state, "stopped");
+  assert.equal(restored.state.getMessage("m")?.status, "unknown");
+  assert.equal(spawns, 0);
+  gate.resolve({ delivered: false }); await sending;
+});
+
+test("native settlement records idle but no business outcome or outgoing report", async () => {
+  const { manager, runtimes, create, send } = setup();
+  await create("a"); await send();
+  const before = manager.state.getMessages().length;
+  runtimes.get("a")!.listener?.({ type: "settled", observation: observation() });
+  assert.equal(manager.state.getAgent("a")?.state, "open");
+  assert.equal(manager.state.getAgent("a")?.activity, "idle");
+  assert.equal(manager.state.getMessages().length, before);
+  assert.equal("outcome" in manager.state.agentStatus("a"), false);
+});
+
+test("a later message has its own receipt and does not mutate earlier conversation status", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  await manager.send({ messageId: "q", fromAgentId: "a", toAgentId: "r", text: "question" });
+  runtimes.get("a")!.sendGate = Promise.resolve({ delivered: false });
+  const reply = await manager.send({ messageId: "reply", fromAgentId: "r", toAgentId: "a", text: "answer" });
+  assert.equal(reply.status, "unknown");
+  runtimes.get("a")!.listener?.({ type: "delivered", messageId: "reply", observation: observation() });
+  assert.equal(manager.state.getMessage("reply")?.status, "delivered");
+  assert.equal(manager.state.getMessage("q")?.status, "delivered");
+});
+
+test("new native activity supersedes earlier settlement without a task correlation protocol", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); const runtime = runtimes.get("a")!;
+  runtime.listener?.({ type: "settled", observation: observation() });
+  runtime.listener?.({ type: "activity", activity: "generating", observation: observation() });
+  assert.equal(manager.state.getAgent("a")?.activity, "generating");
+  runtime.listener?.({ type: "activity", activity: "compacting", observation: observation() });
+  assert.equal(manager.state.getAgent("a")?.activity, "compacting");
+  runtime.listener?.({ type: "settled", observation: observation() });
+  assert.equal(manager.state.getAgent("a")?.activity, "idle");
+});

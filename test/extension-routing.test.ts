@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Socket } from "node:net";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { handleBridgeMessage } from "../src/extension.ts";
+import type { BridgeServer } from "../src/bridge/server.ts";
+import type { BridgeMessage } from "../src/bridge/protocol.ts";
+import { AgentManager } from "../src/core/manager.ts";
+import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+
+async function setup() {
+  const manager = new AgentManager(new FakeNativeStatePort({ rootSessionId: "root" }), { create: () => ({
+    async start() { return { observedAt: new Date().toISOString() }; },
+    async send() { return { delivered: true }; },
+    async abort() { return { accepted: true, observedAt: new Date().toISOString() }; },
+    async close() { return { exited: true, observedAt: new Date().toISOString() }; },
+    onLifecycleEvent() { return () => {}; },
+  }) });
+  manager.registerRoot({ name: "Root", agentId: "r", cwd: "/tmp", childSessionFile: "r.jsonl" });
+  for (const [agentId, parentAgentId] of [["a", "r"], ["c", "a"], ["s", "r"]]) {
+    await manager.create({ name: agentId!, agentId: agentId!, parentAgentId: parentAgentId!, cwd: "/tmp", childSessionFile: `${agentId}.jsonl` });
+  }
+  const responses: BridgeMessage[] = [];
+  const bridge = { getAgentId: () => "a", send: (_socket: Socket, message: BridgeMessage) => responses.push(message) } as unknown as BridgeServer;
+  const request = async (message: BridgeMessage) => {
+    await handleBridgeMessage(message, {} as Socket, bridge, manager, {} as ExtensionContext, "r");
+    const response = responses.pop();
+    assert.equal(response?.type, "child_result");
+    if (response?.type !== "child_result") throw new Error("missing response");
+    return response;
+  };
+  return { manager, request };
+}
+
+test("child lifecycle controls cannot target self, parent or sibling", async () => {
+  const { manager, request } = await setup();
+  for (const agentId of ["a", "r", "s"]) for (const action of ["interrupt", "resume", "close"] as const) {
+    const response = await request({ type: "child_action", requestId: `${action}-${agentId}`, action, agentId });
+    assert.equal(response.ok, false);
+    assert.match(response.error!, /ACTION_FORBIDDEN/);
+    assert.equal(manager.state.getAgent(agentId)?.state, "open");
+  }
+});
+
+test("child routes enforce descendants and correlate request receipts", async () => {
+  const { manager, request } = await setup();
+  for (const action of ["read", "status", "close"] as const) {
+    const response = await request({ type: "child_action", requestId: action, action, agentId: "s" });
+    assert.equal(response.requestId, action);
+    assert.equal(response.ok, false);
+    assert.match(response.error!, /ACTION_FORBIDDEN/);
+  }
+  assert.equal((await request({ type: "child_action", requestId: "parent-status", action: "status", agentId: "r" })).ok, true);
+  assert.equal((await request({ type: "child_action", requestId: "parent-read", action: "read", agentId: "r" })).ok, false);
+  assert.equal((await request({ type: "child_action", requestId: "own-status", action: "status", agentId: "a" })).ok, true);
+  assert.equal((await request({ type: "child_action", requestId: "interrupt-child", action: "interrupt", agentId: "c" })).ok, true);
+  assert.equal(manager.state.getAgent("c")?.state, "open");
+  assert.equal((await request({ type: "child_action", requestId: "close-child", action: "close", agentId: "c" })).ok, true);
+  assert.equal(manager.state.getAgent("c")?.state, "closed");
+});

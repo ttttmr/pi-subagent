@@ -1,0 +1,238 @@
+import { randomIds, systemClock } from "./ids.ts";
+import { StateCore, StateError } from "./state.ts";
+import type {
+  AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
+  RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, NativeStatePort,
+} from "./types.ts";
+
+/** Synchronous state transitions never hold a global lock across native runtime I/O. */
+export class AgentManager {
+  readonly state: StateCore;
+  private readonly runtimes = new Map<string, AgentRuntime>();
+  private readonly starts = new Map<string, Promise<RuntimeObservation>>();
+  private readonly stops = new Map<string, Promise<void>>();
+  private readonly interrupts = new Set<string>();
+  private readonly inputEpoch = new Map<string, number>();
+  private lifecycleFailure?: Error;
+
+  assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
+  private recordLifecycleFailure(error: unknown): void {
+    this.lifecycleFailure ??= new StateError("LIFECYCLE_PERSISTENCE_FAILED", String(error));
+  }
+  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, clock: Clock = systemClock) {
+    this.state = new StateCore(port, ids, clock);
+  }
+  registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord { return this.state.registerRoot(input); }
+  setRuntime(agentId: string, runtime: AgentRuntime): void {
+    this.runtimes.set(agentId, runtime);
+    runtime.onLifecycleEvent((event) => {
+      if (this.runtimes.get(agentId) !== runtime) return;
+      try { this.handleRuntimeEvent(agentId, event); } catch (error) { this.recordLifecycleFailure(error); }
+    });
+  }
+
+  async create(input: AgentCreateInput): Promise<{ agent: AgentRecord; observation: RuntimeObservation }> {
+    this.assertHealthy();
+    const agent = this.state.createAgent(input);
+    await this.wakeChain(agent.agentId);
+    return { agent: this.requireAgent(agent.agentId), observation: this.requireAgent(agent.agentId).lastObservation! };
+  }
+
+  /** Persist acceptance before any delivery; callers never await the recipient's model turn. */
+  accept(input: SendInput): MessageRecord {
+    this.assertHealthy();
+    if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
+    const message = this.state.acceptMessage(input);
+    const epoch = this.inputEpoch.get(input.toAgentId) ?? 0;
+    void this.deliver(message, epoch).catch((error: unknown) => { this.recordLifecycleFailure(error); });
+    return message;
+  }
+  async send(input: SendInput): Promise<MessageRecord> {
+    this.assertHealthy();
+    if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
+    const message = this.state.acceptMessage(input);
+    return this.deliver(message, this.inputEpoch.get(input.toAgentId) ?? 0);
+  }
+  private async deliver(message: MessageRecord, epoch: number): Promise<MessageRecord> {
+    let result: { delivered: boolean; observation?: RuntimeObservation; error?: string };
+    try {
+      await this.wakeChain(message.toAgentId);
+      this.state.assertOpenChain(message.toAgentId);
+      if (epoch !== (this.inputEpoch.get(message.toAgentId) ?? 0)) return this.state.markMessageDelivery(message.messageId, "failed", "AGENT_INTERRUPTED: message not submitted to native queue");
+      const agent = this.requireAgent(message.toAgentId);
+      result = await this.runtimeFor(agent).send(agent, message);
+    } catch (error) { result = { delivered: false, error: String(error) }; }
+    const rejected = result.error?.includes("AGENT_CLOSED") || result.error?.startsWith("target rejected");
+    return this.state.markMessageDelivery(message.messageId, result.delivered ? "delivered" : rejected ? "failed" : "unknown", result.error);
+  }
+
+  /** Esc semantics apply to this process, not its descendants or prior side effects. */
+  async interrupt(agentId: string) {
+    this.assertHealthy();
+    this.state.assertOpenChain(agentId);
+    if (this.interrupts.has(agentId)) throw new StateError("AGENT_INTERRUPTING", agentId);
+    this.interrupts.add(agentId);
+    this.inputEpoch.set(agentId, (this.inputEpoch.get(agentId) ?? 0) + 1);
+    try {
+      await this.starts.get(agentId)?.catch(() => {});
+      this.state.assertOpenChain(agentId);
+      const runtime = this.runtimes.get(agentId);
+      const result = runtime ? await runtime.abort(this.requireAgent(agentId)) : { accepted: true, observedAt: new Date().toISOString() };
+      if (result.accepted) this.state.markActivity(agentId, "idle");
+      return { agent: this.requireAgent(agentId), ...result };
+    } finally { this.interrupts.delete(agentId); }
+  }
+
+  async resume(agentId: string): Promise<AgentRecord> {
+    this.assertHealthy();
+    this.state.reopenAgent(agentId);
+    await this.wakeChain(agentId);
+    return this.requireAgent(agentId);
+  }
+
+  async close(agentId: string): Promise<AgentRecord[]> {
+    const pending = this.state.descendants(agentId);
+    for (const agent of pending) if (agent.state === "unknown" && !this.runtimes.has(agent.agentId)) throw new StateError("CLOSE_NOT_CONFIRMED", agent.agentId);
+    // Persistence failure must never prevent best-effort process teardown.
+    const failures: unknown[] = [];
+    let agents = pending;
+    try { agents = this.state.beginClose(agentId); }
+    catch (error) { failures.push(error); this.recordLifecycleFailure(error); }
+    const unconfirmed: string[] = [];
+    for (const agent of agents) {
+      await this.starts.get(agent.agentId)?.catch(() => {});
+      const runtime = this.runtimes.get(agent.agentId);
+      let result;
+      try { result = runtime ? await runtime.close(agent) : { exited: true, observedAt: new Date().toISOString() }; }
+      catch { result = { exited: false, observedAt: new Date().toISOString() }; }
+      try {
+        if (!result.exited) {
+          this.state.markCloseUnconfirmed(agent.agentId, { ...agent.lastObservation, observedAt: result.observedAt });
+          unconfirmed.push(agent.agentId);
+        } else this.state.markClosed(agent.agentId, { ...agent.lastObservation, observedAt: result.observedAt });
+      } catch (error) { failures.push(error); }
+      finally { if (result.exited && this.runtimes.get(agent.agentId) === runtime) this.runtimes.delete(agent.agentId); }
+    }
+    if (failures.length) {
+      const error = new AggregateError(failures, "CLOSE_PERSISTENCE_FAILED: all owned exits attempted");
+      this.recordLifecycleFailure(error); throw error;
+    }
+    if (unconfirmed.length) throw new StateError("CLOSE_NOT_CONFIRMED", unconfirmed.join(","));
+    return agents.map((agent) => this.requireAgent(agent.agentId));
+  }
+
+  stop(agentId: string, reason: Parameters<StateCore["markStopped"]>[1], observation?: RuntimeObservation): void {
+    if (this.state.getAgent(agentId)) this.state.markStopped(agentId, reason, observation);
+  }
+  private handleRuntimeEvent(agentId: string, event: RuntimeLifecycleEvent): void {
+    const agent = this.requireAgent(agentId);
+    if (event.type === "delivered") {
+      if (this.state.getMessage(event.messageId)?.toAgentId === agentId) this.state.markMessageDelivery(event.messageId, "delivered");
+    } else if (event.type === "settled") {
+      this.state.markActivity(agentId, "idle", event.observation);
+    } else if (event.type === "activity") {
+      this.state.markActivity(agentId, event.activity, event.observation);
+    } else {
+      if (agent.state === "closing" || agent.state === "closed") return;
+      try { this.state.markStopped(agentId, event.reason, event.observation); }
+      finally {
+        this.runtimes.delete(agentId);
+        for (const child of this.state.getAgents(agentId)) void this.stopDescendants(child.agentId).catch((error: unknown) => { this.recordLifecycleFailure(error); });
+      }
+    }
+  }
+
+  /** Parent exit stops processes without deliberately closing persistent relationships. */
+  async suspend(agentId: string): Promise<void> { await this.stopDescendants(agentId); }
+  private stopDescendants(agentId: string): Promise<void> {
+    const pending = this.stops.get(agentId);
+    if (pending) return pending;
+    const stopping = this.stopSubtree(agentId);
+    this.stops.set(agentId, stopping);
+    void stopping.finally(() => { if (this.stops.get(agentId) === stopping) this.stops.delete(agentId); }).catch(() => {});
+    return stopping;
+  }
+  private async stopSubtree(agentId: string): Promise<void> {
+    const agent = this.requireAgent(agentId);
+    if (agent.state === "closed" || agent.state === "closing") return;
+    const failures: unknown[] = [];
+    try {
+      if (agent.state !== "unknown" || this.runtimes.has(agentId)) this.state.markStopped(agentId, "parent_exit", agent.lastObservation);
+    } catch (error) { failures.push(error); }
+    const children = await Promise.allSettled(this.state.getAgents(agentId).map((child) => this.stopDescendants(child.agentId)));
+    for (const child of children) if (child.status === "rejected") failures.push(child.reason);
+    await this.starts.get(agentId)?.catch(() => {});
+    const runtime = this.runtimes.get(agentId);
+    if (runtime) {
+      let result;
+      try { result = await runtime.close(agent); } catch (error) { failures.push(error); }
+      if (result?.exited) {
+        if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
+      } else {
+        try { this.state.markCloseUnconfirmed(agentId, { ...agent.lastObservation, observedAt: result?.observedAt ?? new Date().toISOString() }); }
+        catch (error) { failures.push(error); }
+      }
+    }
+    if (failures.length) {
+      const error = new AggregateError(failures, "SUBTREE_CLEANUP_INCOMPLETE: process cleanup attempted; native state may be stale");
+      this.recordLifecycleFailure(error); throw error;
+    }
+  }
+
+  private async wakeChain(agentId: string): Promise<void> {
+    this.assertHealthy();
+    this.state.assertOpenChain(agentId);
+    const agent = this.requireAgent(agentId);
+    if (agent.parentAgentId) await this.wakeChain(agent.parentAgentId);
+    this.assertHealthy();
+    this.state.assertOpenChain(agentId);
+    if (["stopped", "starting"].includes(this.requireAgent(agentId).state)) await this.startAgent(this.requireAgent(agentId));
+  }
+  private async startAgent(agent: AgentRecord): Promise<RuntimeObservation> {
+    const stopping = this.stops.get(agent.agentId);
+    if (stopping) await stopping;
+    this.state.assertOpenChain(agent.agentId);
+    agent = this.requireAgent(agent.agentId);
+    const pending = this.starts.get(agent.agentId);
+    if (pending) return pending;
+    const runtime = this.runtimeFor(agent);
+    const start = (async () => {
+      try {
+        const observation = await runtime.start(agent);
+        this.assertHealthy();
+        this.state.assertOpenChain(agent.agentId);
+        const current = this.requireAgent(agent.agentId);
+        if (this.stops.has(agent.agentId) || (current.state === "stopped" && current.stopReason === "parent_exit" && agent.state !== "stopped")) throw new StateError("CREATE_STATE_CHANGED", agent.agentId);
+        if (this.runtimes.get(agent.agentId) !== runtime) throw new StateError("CREATE_STATE_CHANGED", agent.agentId);
+        this.state.markStarted(agent.agentId, observation);
+        return observation;
+      } catch (error) {
+        const current = this.requireAgent(agent.agentId);
+        if (current.state !== "closing" && current.state !== "closed") {
+          try {
+            const result = await runtime.close(current);
+            if (result.exited) {
+              if (this.runtimes.get(agent.agentId) === runtime) this.runtimes.delete(agent.agentId);
+              this.state.markStopped(agent.agentId, "spawn_failed");
+            } else this.state.markCloseUnconfirmed(agent.agentId);
+          } catch { this.state.markCloseUnconfirmed(agent.agentId); }
+        }
+        throw error;
+      }
+    })();
+    this.starts.set(agent.agentId, start);
+    void start.finally(() => { if (this.starts.get(agent.agentId) === start) this.starts.delete(agent.agentId); }).catch(() => {});
+    return start;
+  }
+  private requireAgent(agentId: string): AgentRecord {
+    const agent = this.state.getAgent(agentId);
+    if (!agent) throw new StateError("AGENT_NOT_FOUND", agentId);
+    return agent;
+  }
+  private runtimeFor(agent: AgentRecord): AgentRuntime {
+    const existing = this.runtimes.get(agent.agentId);
+    if (existing) return existing;
+    const runtime = this.runtimeFactory.create(agent);
+    this.setRuntime(agent.agentId, runtime); return runtime;
+  }
+}

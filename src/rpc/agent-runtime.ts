@@ -1,0 +1,125 @@
+import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { BridgeServer } from "../bridge/server.ts";
+import type { BridgeMessage } from "../bridge/protocol.ts";
+import { RpcClient } from "./client.ts";
+import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
+
+export interface NativeProcessRuntimeOptions {
+  piCommand: string;
+  childExtensionPath: string;
+  bridge: BridgeServer;
+  parentPid: number;
+  parentIdentity: string;
+  controlTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Owns one RPC process. Delivery acknowledges context, never model/business success. */
+export class NativeProcessRuntime implements AgentRuntime {
+  private rpc?: RpcClient;
+  private unsubscribeBridge?: () => void;
+  private connectionId?: string;
+  private expectedClose = false;
+  private configuration?: Pick<AgentRecord, "model" | "thinkingLevel">;
+  private readonly submitted = new Set<string>();
+  private readonly delivered = new Map<string, (message: BridgeMessage) => void>();
+  private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
+  constructor(private readonly options: NativeProcessRuntimeOptions) {}
+  onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void {
+    this.listeners.add(listener); return () => this.listeners.delete(listener);
+  }
+  async start(agent: AgentRecord): Promise<RuntimeObservation> {
+    if (!this.rpc || this.rpc.exited) {
+      mkdirSync(dirname(agent.childSessionFile), { recursive: true });
+      this.connectionId = randomUUID();
+      const secret = this.options.bridge.authorizeAgentConnection(agent.agentId, this.connectionId);
+      this.unsubscribeBridge?.();
+      this.unsubscribeBridge = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
+        if (message.type !== "delivered" || !this.submitted.delete(message.messageId)) return;
+        this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
+        this.delivered.get(message.messageId)?.(message);
+      });
+      this.expectedClose = false;
+      const args = [
+        "--mode", "rpc", "--session", agent.childSessionFile,
+        "--no-extensions", "--extension", this.options.childExtensionPath,
+        "--no-skills", "--skill", fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)),
+        "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve",
+      ];
+      if (agent.model) args.push("--model", `${agent.model.provider}/${agent.model.id}`);
+      if (agent.thinkingLevel) args.push("--thinking", agent.thinkingLevel);
+      this.rpc = RpcClient.spawn({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
+        ...process.env, ...this.options.env,
+        PI_SUBAGENT_AGENT_ID: agent.agentId, PI_SUBAGENT_PARENT_AGENT_ID: agent.parentAgentId ?? "",
+        PI_SUBAGENT_AGENT_NAME: agent.name,
+        PI_SUBAGENT_PARENT_PID: String(this.options.parentPid), PI_SUBAGENT_PARENT_IDENTITY: this.options.parentIdentity,
+        PI_SUBAGENT_BRIDGE_PATH: this.options.bridge.path, PI_SUBAGENT_BRIDGE_SECRET: secret,
+        PI_SUBAGENT_CHILD_SESSION: agent.childSessionFile, PI_SUBAGENT_CONNECTION_ID: this.connectionId,
+      }, timeoutMs: this.options.controlTimeoutMs ?? 30_000 });
+      this.rpc.onEvent((event) => {
+        const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
+        if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, observation: this.observation(agent) });
+        if (event.type === "agent_settled") this.emit({ type: "settled", observation: this.observation(agent) });
+        if (event.type === "rpc_exit") {
+          this.submitted.clear();
+          for (const callback of this.delivered.values()) callback({ type: "error", code: "RPC_EXIT", message: "child RPC exited before delivery" });
+          this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
+        }
+      });
+    }
+    const response = await this.rpc.request({ type: "get_state" });
+    if (!response.success) throw new Error(response.error ?? "PI_SUBAGENT_GET_STATE_FAILED");
+    if (!this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: child extension did not authenticate");
+    const data = response.data as { model?: { provider?: string; id?: string }; thinkingLevel?: string; sessionFile?: string; sessionName?: string } | undefined;
+    const observation: RuntimeObservation = {
+      pid: this.rpc.pid, connectionId: this.connectionId, sessionFile: data?.sessionFile ?? agent.childSessionFile,
+      model: data?.model?.provider && data.model.id ? { provider: data.model.provider, id: data.model.id } : undefined,
+      thinkingLevel: data?.thinkingLevel, observedAt: new Date().toISOString(),
+    };
+    if (agent.model && (observation.model?.provider !== agent.model.provider || observation.model.id !== agent.model.id)) throw new Error(`PI_SUBAGENT_MODEL_METADATA_MISMATCH: ${agent.agentId}`);
+    if (agent.thinkingLevel && observation.thinkingLevel !== agent.thinkingLevel) throw new Error(`PI_SUBAGENT_THINKING_METADATA_MISMATCH: ${agent.agentId}`);
+    if (data?.sessionName !== agent.name) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
+    this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
+    return observation;
+  }
+  async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }> {
+    if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" };
+    this.submitted.add(message.messageId);
+    const payload = Buffer.from(JSON.stringify({ messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery }), "utf8").toString("base64url");
+    const delivered = new Promise<BridgeMessage>((resolve) => this.delivered.set(message.messageId, resolve));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const accepted = await this.rpc.request({ type: "prompt", message: `/pi_subagent_receive ${payload}` });
+      if (!accepted.success) { this.submitted.delete(message.messageId); return { delivered: false, error: `target rejected: ${accepted.error ?? "message rejected"}` }; }
+      const result = await Promise.race([delivered, new Promise<BridgeMessage>((resolve) => {
+        timer = setTimeout(() => resolve({ type: "error", code: "PI_SUBAGENT_DELIVERY_UNKNOWN", message: "correlated delivery evidence timed out" }), this.options.controlTimeoutMs ?? 30_000);
+      })]);
+      if (result.type !== "delivered") return { delivered: false, error: result.type === "error" ? result.message : "PI_SUBAGENT_DELIVERY_UNKNOWN" };
+      return { delivered: true, observation: this.observation(agent, result.observedAt, result.sessionFile) };
+    } finally { clearTimeout(timer); this.delivered.delete(message.messageId); }
+  }
+  async abort(_agent: AgentRecord): Promise<RuntimeAbortResult> {
+    if (!this.rpc || this.rpc.exited) return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" };
+    try {
+      const queue = await this.rpc.request({ type: "clear_queue" });
+      const abort = await this.rpc.request({ type: "abort" });
+      if (queue.success && abort.success) for (const callback of this.delivered.values()) callback({ type: "error", code: "PI_SUBAGENT_DELIVERY_INTERRUPTED", message: "delivery unknown: native input interrupted before acknowledgement" });
+      return { accepted: queue.success && abort.success, observedAt: new Date().toISOString(), error: queue.success && abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
+    } catch (error) { return { accepted: false, observedAt: new Date().toISOString(), error: String(error) }; }
+  }
+  async close(_agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
+    if (!this.rpc) return { exited: true, observedAt: new Date().toISOString() };
+    this.expectedClose = true;
+    const result = await this.rpc.close(this.options.controlTimeoutMs ?? 5_000);
+    const exited = result.code !== null || result.signal !== null || this.rpc.exited;
+    if (exited) this.unsubscribeBridge?.();
+    return { exited, code: result.code ?? undefined, signal: result.signal ?? undefined, observedAt: new Date().toISOString() };
+  }
+  private observation(agent: AgentRecord, observedAt = new Date().toISOString(), sessionFile = agent.childSessionFile): RuntimeObservation {
+    return { pid: this.rpc?.pid, connectionId: this.connectionId, sessionFile, model: this.configuration?.model ?? agent.model, thinkingLevel: this.configuration?.thinkingLevel ?? agent.thinkingLevel, observedAt };
+  }
+  private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
+}

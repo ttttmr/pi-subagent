@@ -1,0 +1,283 @@
+import { randomIds, systemClock } from "./ids.ts";
+import { isStateEnvelope, STATE_CUSTOM_TYPE } from "../native/state-store.ts";
+import type {
+  AgentActivity, AgentCreateInput, AgentRecord, Clock, IdFactory, MessageRecord,
+  NativeStatePort, RuntimeObservation, SendInput, StateEnvelope, StopReason,
+} from "./types.ts";
+
+export class StateError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(`${code}: ${message}`);
+    this.name = "StateError";
+  }
+}
+
+export interface QueryOptions { cursor?: string; limit?: number }
+export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
+
+export function agentQueryLimit(options: QueryOptions): number {
+  const limit = options.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new StateError("QUERY_LIMIT_INVALID", "limit must be 1..100");
+  return limit;
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+function validText(value: unknown, max = 4096): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= max;
+}
+function clone<T>(value: T): T { return structuredClone(value); }
+
+/** Project legacy Agent fields without writing a migration or restoring live observations. */
+export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord | undefined {
+  const item = objectRecord(value);
+  if (!item || !validText(item.agentId, 256) || !(item.parentAgentId === null || validText(item.parentAgentId, 256)) ||
+    !validText(item.rootSessionId, 256) || !validText(item.childSessionFile) || !validText(item.cwd) ||
+    !validText(item.createdAt) || !validText(item.updatedAt)) return;
+  const model = objectRecord(item.model);
+  if (item.model !== undefined && (!model || !validText(model.provider, 256) || !validText(model.id, 256))) return;
+  if (item.thinkingLevel !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(item.thinkingLevel))) return;
+  const state = version === 1 ? (["idle", "running"].includes(String(item.status)) ? "open" : item.status) : item.state;
+  const activity = version === 1 ? (item.status === "running" ? "generating" : "idle") : item.activity;
+  if (!["starting", "open", "closing", "stopped", "closed", "unknown"].includes(String(state)) ||
+    !["idle", "generating", "tool", "compacting", "retrying", "unknown"].includes(String(activity))) return;
+  const name = version === 1 && item.name === undefined ? `Agent ${item.agentId}` : item.name;
+  if (!validText(name, 256) || !name.trim()) return;
+  if (item.stopReason !== undefined && !["parent_exit", "normal", "spawn_failed", "close", "unknown"].includes(String(item.stopReason))) return;
+  const observation = objectRecord(item.lastObservation);
+  if (item.lastObservation !== undefined && (!observation || !validText(observation.observedAt))) return;
+  if (item.closedAt !== undefined && !validText(item.closedAt)) return;
+  return {
+    agentId: item.agentId, name, parentAgentId: item.parentAgentId, rootSessionId: item.rootSessionId,
+    childSessionFile: item.childSessionFile, cwd: item.cwd,
+    model: model ? { provider: model.provider as string, id: model.id as string } : undefined,
+    thinkingLevel: item.thinkingLevel as string | undefined,
+    state: state as AgentRecord["state"], activity: activity as AgentActivity,
+    stopReason: item.stopReason as StopReason | undefined,
+    createdAt: item.createdAt, updatedAt: item.updatedAt,
+    lastObservation: observation ? clone(observation) as unknown as RuntimeObservation : undefined,
+    closedAt: item.closedAt as string | undefined,
+  };
+}
+
+/** Legacy reply semantics remain history only; no task IDs or automatic replay. */
+export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageRecord | undefined {
+  const item = objectRecord(value);
+  if (!item || !validText(item.messageId, 256) || !validText(item.fromAgentId, 256) || !validText(item.toAgentId, 256) ||
+    !validText(item.text, 65_536) || !validText(item.createdAt) || !validText(item.updatedAt)) return;
+  if (version === 1 && !["message", "question", "reply"].includes(String(item.kind))) return;
+  const status = version === 1 && item.status === "responded" ? "delivered" : item.status;
+  const delivery = version === 1 ? "followUp" : item.delivery;
+  if (!["accepted", "delivered", "failed", "unknown"].includes(String(status)) || !["steer", "followUp"].includes(String(delivery))) return;
+  if (item.error !== undefined && typeof item.error !== "string") return;
+  return {
+    messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
+    delivery: delivery as MessageRecord["delivery"], status: status as MessageRecord["status"],
+    createdAt: item.createdAt, updatedAt: item.updatedAt, error: item.error as string | undefined,
+  };
+}
+
+/** Native append-only entries are the sole tree registry; maps are rebuildable views. */
+export class StateCore {
+  private sequence = 0;
+  private readonly agents = new Map<string, AgentRecord>();
+  private readonly messages = new Map<string, MessageRecord>();
+  private diagnostics: RestoreDiagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
+
+  constructor(private readonly port: NativeStatePort, private readonly ids: IdFactory = randomIds, private readonly clock: Clock = systemClock) { this.restore(); }
+
+  nativeEntries() { return this.port.readEntries(); }
+
+  restore(): RestoreDiagnostics {
+    this.agents.clear(); this.messages.clear(); this.sequence = 0;
+    this.diagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
+    const seenSequences = new Set<number>();
+    for (const entry of this.port.readEntries()) {
+      if (entry.customType !== STATE_CUSTOM_TYPE) continue;
+      if (!isStateEnvelope(entry.data, this.port.rootSessionId)) { this.diagnostics.malformed++; continue; }
+      const envelope = entry.data;
+      if (seenSequences.has(envelope.sequence)) this.diagnostics.duplicateSequence++;
+      seenSequences.add(envelope.sequence);
+      this.sequence = Math.max(this.sequence, envelope.sequence);
+      if (envelope.recordType === "agent") {
+        const agent = decodeAgentRecord(envelope.data, envelope.version);
+        if (agent) this.agents.set(agent.agentId, agent); else this.diagnostics.malformed++;
+      } else if (envelope.recordType === "message") {
+        const message = decodeMessageRecord(envelope.data, envelope.version);
+        if (message) this.messages.set(message.messageId, message); else this.diagnostics.malformed++;
+      }
+      // A validated v1 task envelope is historical: never reconstruct or execute it.
+    }
+    if (this.diagnostics.malformed || this.diagnostics.duplicateSequence) throw new StateError("STATE_CORRUPT", "invalid or duplicate native state record; automatic recovery refused");
+    if (this.agents.size > 128 || this.messages.size > 2048) throw new StateError("STATE_CORRUPT", "restored tree exceeds resource limits");
+    if (this.agents.size && this.getAgents().filter((agent) => agent.parentAgentId === null).length !== 1) throw new StateError("STATE_CORRUPT", "tree must have exactly one root");
+    for (const agent of this.agents.values()) {
+      if (agent.rootSessionId !== this.port.rootSessionId) throw new StateError("STATE_CORRUPT", "agent authority mismatch");
+      const visited = new Set<string>();
+      let current: AgentRecord | undefined = agent;
+      while (current) {
+        if (visited.has(current.agentId)) throw new StateError("STATE_CORRUPT", "cyclic agent ancestry");
+        visited.add(current.agentId);
+        if (current.parentAgentId === null) break;
+        current = this.agents.get(current.parentAgentId);
+        if (!current) throw new StateError("STATE_CORRUPT", "missing parent agent");
+      }
+    }
+    for (const message of this.messages.values()) {
+      if (!this.agents.has(message.fromAgentId) || !this.agents.has(message.toAgentId)) throw new StateError("STATE_CORRUPT", "missing message endpoint");
+    }
+    for (const agent of this.agents.values()) {
+      if (["starting", "open", "closing"].includes(agent.state)) { agent.state = "stopped"; agent.stopReason = "unknown"; }
+      agent.activity = agent.state === "unknown" ? "unknown" : "idle";
+    }
+    for (const message of this.messages.values()) if (message.status === "accepted") message.status = "unknown";
+    return { ...this.diagnostics };
+  }
+
+  getDiagnostics(): RestoreDiagnostics { return { ...this.diagnostics }; }
+  getAgent(agentId: string): AgentRecord | undefined { const agent = this.agents.get(agentId); return agent ? clone(agent) : undefined; }
+  getAgents(parentAgentId?: string | null): AgentRecord[] {
+    return [...this.agents.values()].filter((agent) => parentAgentId === undefined || agent.parentAgentId === parentAgentId).map(clone);
+  }
+  getMessage(messageId: string): MessageRecord | undefined { const message = this.messages.get(messageId); return message ? clone(message) : undefined; }
+  getMessages(agentId?: string): MessageRecord[] {
+    return [...this.messages.values()].filter((message) => agentId === undefined || message.fromAgentId === agentId || message.toAgentId === agentId).map(clone);
+  }
+
+  /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
+  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean } = {}) {
+    const self = this.requireAgent(callerId);
+    const parent = self.parentAgentId ? this.requireAgent(self.parentAgentId) : undefined;
+    const candidates = this.getAgents().filter((agent) => agent.parentAgentId === callerId || (options.recursive && this.isAncestor(callerId, agent.agentId)));
+    const limit = agentQueryLimit(options);
+    const position = options.cursor === undefined ? -1 : candidates.findIndex((agent) => agent.agentId === options.cursor);
+    if (options.cursor !== undefined && position < 0) throw new StateError("QUERY_CURSOR_INVALID", options.cursor);
+    const agents = candidates.slice(position + 1, position + 1 + limit).map((agent) => ({ ...this.agentSummary(agent), relation: agent.parentAgentId === callerId ? "child" as const : "descendant" as const }));
+    return {
+      self: { ...this.agentSummary(self), relation: "self" as const },
+      parent: parent ? { ...this.agentSummary(parent), relation: "parent" as const } : null,
+      agents, nextCursor: agents.at(-1)?.agentId ?? options.cursor, hasMore: position + 1 + agents.length < candidates.length,
+    };
+  }
+
+  agentSummary(agent: AgentRecord) {
+    return { agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId, state: agent.state, activity: agent.activity };
+  }
+  agentStatus(agentId: string) {
+    const agent = this.requireAgent(agentId);
+    return { agent, messageCount: this.getMessages(agentId).length };
+  }
+
+  registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord {
+    this.ensureWritable();
+    if (this.agents.has(input.agentId)) return this.markStarted(input.agentId, { sessionFile: input.childSessionFile, observedAt: this.clock.now() });
+    return this.createRecord({ ...input, parentAgentId: null }, "open");
+  }
+  createAgent(input: AgentCreateInput): AgentRecord {
+    this.ensureWritable();
+    if (!input.parentAgentId) throw new StateError("PARENT_REQUIRED", "use registerRoot for the root");
+    this.assertOpenChain(input.parentAgentId);
+    return this.createRecord(input, "starting");
+  }
+  private createRecord(input: AgentCreateInput, state: AgentRecord["state"]): AgentRecord {
+    if (this.agents.size >= 128) throw new StateError("AGENT_LIMIT", "tree retains at most 128 agents");
+    const now = this.clock.now();
+    const agent = decodeAgentRecord({ ...input, name: input.name?.trim(), agentId: input.agentId ?? this.ids.next("agent"), rootSessionId: this.port.rootSessionId, state, activity: "idle", createdAt: now, updatedAt: now }, 2);
+    if (!agent) throw new StateError("AGENT_INPUT_INVALID", "name, cwd, session path, model and thinking must be valid");
+    if (this.agents.has(agent.agentId)) throw new StateError("DUPLICATE_AGENT", agent.agentId);
+    this.write("agent", agent); this.agents.set(agent.agentId, clone(agent)); return clone(agent);
+  }
+
+  acceptMessage(input: SendInput): MessageRecord {
+    this.ensureWritable();
+    if (this.messages.size >= 2048) throw new StateError("MESSAGE_LIMIT", "tree retains at most 2048 messages");
+    this.requireAgent(input.fromAgentId); this.requireAgent(input.toAgentId);
+    if (input.fromAgentId !== input.toAgentId && !this.isAncestor(input.fromAgentId, input.toAgentId) && !this.isAncestor(input.toAgentId, input.fromAgentId)) throw new StateError("MESSAGE_FORBIDDEN", "messages require an ancestor/descendant relationship");
+    this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);
+    const now = this.clock.now();
+    const message = decodeMessageRecord({ ...input, messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now }, 2);
+    if (!message) throw new StateError("MESSAGE_INPUT_INVALID", "text must be 1..65536 bytes and delivery steer or followUp");
+    if (this.messages.has(message.messageId)) throw new StateError("DUPLICATE_MESSAGE", message.messageId);
+    this.write("message", message); this.messages.set(message.messageId, clone(message)); return clone(message);
+  }
+
+  markMessageDelivery(messageId: string, status: MessageRecord["status"], error?: string): MessageRecord {
+    const message = this.messages.get(messageId);
+    if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
+    // An acknowledgement is stronger than a timeout or interrupted pending request.
+    if (message.status === "delivered") return clone(message);
+    const updated = { ...message, status, error, updatedAt: this.clock.now() };
+    this.write("message", updated); this.messages.set(messageId, clone(updated)); return clone(updated);
+  }
+
+  markStarted(agentId: string, observation: RuntimeObservation): AgentRecord {
+    return this.updateAgent(agentId, { state: "open", activity: "idle", stopReason: undefined, lastObservation: observation, closedAt: undefined });
+  }
+  markActivity(agentId: string, activity: AgentActivity, observation?: RuntimeObservation): AgentRecord {
+    const agent = this.requireAgent(agentId);
+    if (agent.state !== "open") return agent;
+    return this.updateAgent(agentId, { activity, lastObservation: observation ?? agent.lastObservation });
+  }
+  markStopped(agentId: string, reason: StopReason, observation?: RuntimeObservation): AgentRecord {
+    return this.updateAgent(agentId, { state: "stopped", activity: "idle", stopReason: reason, lastObservation: observation });
+  }
+  markCloseUnconfirmed(agentId: string, observation?: RuntimeObservation): AgentRecord {
+    return this.updateAgent(agentId, { state: "unknown", activity: "unknown", stopReason: "unknown", lastObservation: observation });
+  }
+  markClosed(agentId: string, observation?: RuntimeObservation): AgentRecord {
+    return this.updateAgent(agentId, { state: "closed", activity: "idle", stopReason: "close", closedAt: this.clock.now(), lastObservation: observation });
+  }
+  reopenAgent(agentId: string): AgentRecord {
+    const agent = this.requireAgent(agentId);
+    if (agent.parentAgentId) this.assertOpenChain(agent.parentAgentId);
+    if (agent.state === "unknown") throw new StateError("STOP_NOT_CONFIRMED", agentId);
+    if (agent.state === "closing") throw new StateError("AGENT_CLOSED", "close is still in progress");
+    if (agent.state !== "closed") return agent;
+    return this.updateAgent(agentId, { state: "stopped", activity: "idle", stopReason: "normal", closedAt: undefined });
+  }
+  beginClose(agentId: string): AgentRecord[] { return this.descendants(agentId).map((agent) => this.updateAgent(agent.agentId, { state: "closing" })); }
+
+  /** Post-order subtree, including the target, for per-process exit confirmation. */
+  descendants(agentId: string): AgentRecord[] {
+    const agent = this.requireAgent(agentId);
+    return [...this.getAgents(agentId).flatMap((child) => this.descendants(child.agentId)), agent];
+  }
+  isAncestor(ancestorId: string, childId: string): boolean {
+    let current = this.agents.get(childId);
+    while (current?.parentAgentId) {
+      if (current.parentAgentId === ancestorId) return true;
+      current = this.agents.get(current.parentAgentId);
+    }
+    return false;
+  }
+  assertOpenChain(agentId: string): void {
+    let agent = this.requireAgent(agentId);
+    while (true) {
+      if (agent.state === "unknown") throw new StateError("STOP_NOT_CONFIRMED", agent.agentId);
+      if (agent.state === "closed" || agent.state === "closing") throw new StateError("AGENT_CLOSED", agent.agentId);
+      if (!agent.parentAgentId) return;
+      agent = this.requireAgent(agent.parentAgentId);
+    }
+  }
+  private ensureWritable(): void {
+    const status = this.port.persistenceStatus();
+    if (!status.ready) throw new StateError("PERSISTENCE_UNAVAILABLE", status.reason);
+  }
+  private write<T>(recordType: StateEnvelope<T>["recordType"], data: T): void {
+    this.ensureWritable();
+    const sequence = this.sequence + 1;
+    const result = this.port.append(recordType, data, sequence);
+    if (!result.accepted) throw new StateError("NATIVE_APPEND_REJECTED", recordType);
+    this.sequence = sequence;
+  }
+  private requireAgent(agentId: string): AgentRecord {
+    const agent = this.agents.get(agentId);
+    if (!agent) throw new StateError("AGENT_NOT_FOUND", agentId);
+    return clone(agent);
+  }
+  private updateAgent(agentId: string, patch: Partial<AgentRecord>): AgentRecord {
+    const updated = { ...this.requireAgent(agentId), ...patch, updatedAt: this.clock.now() };
+    this.write("agent", updated); this.agents.set(agentId, clone(updated)); return clone(updated);
+  }
+}
