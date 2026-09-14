@@ -3,18 +3,18 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { ToolExecutionComponent, initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { CustomMessageComponent, ToolExecutionComponent, initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
-import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines } from "../src/ui/agent-format.ts";
+import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines, agentWidgetCardLines } from "../src/ui/agent-format.ts";
 import { agentToolRenderers, registerAgentMessageRenderer } from "../src/ui/agent-renderers.ts";
 import { agentMessageLines } from "../src/ui/agent-messages.ts";
 import { AgentViewer } from "../src/ui/agent-viewer.ts";
 import { AgentTuiController } from "../src/ui/agent-tui.ts";
 
 initTheme("dark", false);
-const theme = { fg: (_color: string, text: string) => text } as Theme;
+const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text } as Theme;
 function fixture() {
   const port = new FakeNativeStatePort({ rootSessionId: "test" });
   const state = new StateCore(port);
@@ -184,7 +184,7 @@ test("widget stays bounded for CJK, large trees, closed versus stopped and unper
   const text = agentWidgetLines(state.getAgents(), "root_test", false, 120).join("\n");
   assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/); assert.match(text, /closed/);
   assert.doesNotMatch(text, /success|completed/);
-  child("d"); child("e"); child("f"); child("g"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*…/);
+  child("d"); child("e"); child("f"); child("g"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*\+ 1 more/);
   assert.deepEqual(agentWidgetLines([], "root_test", false, 80), []);
   assert.equal(agentDisplayText("\x1b[31m恶意\x1b[0m\r标题\x07"), "恶意标题");
 });
@@ -202,7 +202,7 @@ test("widget prioritizes active direct children, newest first, with five rows an
   const before = structuredClone(agents);
   const lines = agentWidgetLines(agents, "self", false, 100);
   assert.equal(lines.length, 8);
-  assert.deepEqual(lines.slice(2), ["   ├─ Worker 2 · tool", "   ├─ Worker 1 · tool", "   ├─ Worker 0 · tool", "   ├─ Worker 8 · idle", "   ├─ Worker 7 · idle", "   └─ …"]);
+  assert.deepEqual(lines.slice(2), ["   ├─ Worker 2 · tool", "   ├─ Worker 1 · tool", "   ├─ Worker 0 · tool", "   ├─ Worker 8 · idle", "   ├─ Worker 7 · idle", "   └─ + 4 more"]);
   assert.deepEqual(agents, before);
   for (const width of [20, 40, 120]) { const rows = agentWidgetLines(agents, "self", false, width); assert.equal(rows.length, 8); assertWidth(rows, width); }
   for (const [lifecycle, activity, expectedFirst] of [
@@ -216,6 +216,21 @@ test("widget prioritizes active direct children, newest first, with five rows an
   const five = agents.filter((agent) => !["child5", "child6", "child7", "child8"].includes(agent.agentId));
   assert.equal(agentWidgetLines(five, "self", false, 100).length, 7);
   assert.doesNotMatch(agentWidgetLines(five, "self", false, 100).join("\n"), /…/);
+});
+
+test("live widget card is framed, bounded and hidden without relationships", () => {
+  const { state, child } = fixture();
+  assert.deepEqual(agentWidgetCardLines(state.getAgents(), "root_test", false, 80, theme), []);
+  child("self");
+  for (let n = 0; n < 8; n++) child(`child${n}`, "self");
+  for (const width of [12, 20, 40, 120]) {
+    const lines = agentWidgetCardLines(state.getAgents(), "self", false, width, theme);
+    assert.equal(lines.length, 10); assertWidth(lines, width);
+    assert.match(lines[0]!, /^┌ Agents /); assert.match(lines.at(-1)!, /^└─/);
+    for (const line of lines) assert.equal(visibleWidth(line), width);
+    if (width >= 40) assert.match(lines.join("\n"), /\+ 3 more/);
+  }
+  assertWidth(agentWidgetCardLines(state.getAgents(), "self", false, 1, theme), 1);
 });
 
 test("widget hides unregistered and standalone agents, but shows either relationship", () => {
@@ -265,6 +280,28 @@ test("incoming renderer displays authenticated envelope without duplicating or c
   assert.match(lines.join("\n"), /检查 → Self · steer[\s\S]*正文中文/);
   assert.equal(lines.join("\n").split("正文中文").length, 2);
   assert.equal(message.content, "[From Agent a]\n正文中文");
+});
+
+test("native incoming host keeps a padded card around collapsed and expanded messages", () => {
+  let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+  registerAgentMessageRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
+  const message = { role: "custom" as const, customType: "pi-subagent-message", content: "[From Agent a]\n" + "回复正文\n".repeat(12), display: true, details: { fromAgentId: "a", toAgentId: "r", fromAgentName: "检查", delivery: "followUp" }, timestamp: 0 };
+  const backgrounds: string[] = [];
+  const cardTheme = { ...theme, bg: (role: string, text: string) => { backgrounds.push(role); return text; } } as Theme;
+  const card = render(message, { expanded: false, outputPad: 1 }, cardTheme)!;
+  const lines = card.render(80);
+  assert.ok(backgrounds.length > 0); assert.ok(backgrounds.every((role) => role === "customMessageBg"));
+  assert.equal(lines[0]!.trim(), ""); assert.equal(lines.at(-1)!.trim(), "");
+  assert.match(lines[1]!, /^ 检查 → Self/); assert.match(lines[2]!, /^ 回复正文/);
+  const host = new CustomMessageComponent(message, render);
+  for (const width of [20, 40, 120]) {
+    host.setExpanded(false); const collapsed = host.render(width); assertWidth(collapsed, width);
+    assert.match(agentDisplayText(collapsed.join("\n")), /lines hidden/);
+    host.setExpanded(true); const expanded = host.render(width); assertWidth(expanded, width);
+    assert.match(agentDisplayText(expanded.join("\n")), /From: a/);
+    assert.ok(expanded.length > collapsed.length);
+  }
+  assert.equal(message.content.split("回复正文").length, 13);
 });
 
 test("viewer navigates tree, narrow details, messages and missing history without mutations", () => {

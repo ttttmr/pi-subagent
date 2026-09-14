@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { StateCore } from "../core/state.ts";
-import { agentWidgetLines } from "./agent-format.ts";
+import { agentWidgetCardLines } from "./agent-format.ts";
 import { AgentViewer } from "./agent-viewer.ts";
 
 /** Own session-scoped subscriptions and redraws; RPC/print never construct TUI components. */
@@ -32,7 +32,7 @@ export class AgentTuiController {
     let redraw: (() => void) | undefined;
     ctx.ui.setWidget("pi-subagent", (tui, theme) => {
       redraw = () => tui.requestRender();
-      return { invalidate() {}, render: (width: number) => agentWidgetLines(state?.getAgents() ?? [], selfId, historical, width, theme) };
+      return { invalidate() {}, render: (width: number) => agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme) };
     });
     this.unsubscribe = state?.subscribe(() => {
       if (this.timer) return;

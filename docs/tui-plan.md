@@ -30,7 +30,7 @@ Coordinator (parent) · generating
    └─ Review · idle
 ```
 
-仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、人数、消息数或 `/agents` 提示。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `…`，含父级、Self 和溢出行最多八行，保留 historical 标记。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
+仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、消息数或 `/agents` 提示。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `+ N more` 显示剩余数量。外层使用带 Agents 标题的细边框，含父级、Self、溢出行和边框最多十行，保留 historical 标记。普通终端模式不拦截滚动和编辑器输入，完整列表通过 `/agents` 浏览。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
 
 状态只显示一个：`open` 时显示 activity，否则显示生命周期。后台状态通知合并后自动刷新，不抢输入焦点，不读取 session 文件。
 
@@ -45,7 +45,7 @@ Self → Review                              accepted
 
 默认隐藏 ID、时间和 `followUp`，非默认模式显示 `steer`。长正文有界折叠，失败原因不随正文隐藏。展开显示技术信息。`accepted` 仅表示接受，`delivered` 仅表示进入上下文，不表示已读或完成；`failed`、`unknown` 分别强调失败与不确定。
 
-实际当前会话来信通过 `pi-subagent-message` renderer 展示，不另注入一条模型消息，不重投旧消息或修改旧会话。子孙内部沟通只在查看器中读取。
+实际当前会话来信通过 `pi-subagent-message` renderer 展示，显式使用 Pi 原生 Box 消息背景及与工具相同的横纵各一格内边距。自定义消息 renderer 会替换 Pi 默认容器，而工具 renderer 仍由原生工具容器包裹，因此不为八工具重复嵌套卡片。不另注入一条模型消息，不重投旧消息或修改旧会话。子孙内部沟通只在查看器中读取。
 
 八工具使用独立模板：
 

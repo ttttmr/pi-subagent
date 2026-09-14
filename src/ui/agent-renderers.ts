@@ -1,5 +1,5 @@
 import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import { Box, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
 
@@ -123,6 +123,9 @@ export function registerAgentMessageRenderer(pi: ExtensionAPI): void {
     const prefix = `[From Agent ${String(details.fromAgentId)}]\n`;
     const view = messageView({ ...details, status: "delivered", text: content.startsWith(prefix) ? content.slice(prefix.length) : content });
     const labels = agentLabels([{ agentId: view.fromAgentId, name: String(details.fromAgentName ?? "Agent") }, { agentId: view.toAgentId, name: String(details.toAgentName ?? "Self") }], view.toAgentId);
-    return { invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) };
+    // Pi's custom renderer replaces its default box, unlike tool renderers.
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
+    return card;
   });
 }

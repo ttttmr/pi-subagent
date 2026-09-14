@@ -54,7 +54,7 @@ export function agentLabels(agents: readonly Pick<AgentRecord, "agentId" | "name
   const collisions = new Map(agents.filter((agent, index) => names.filter((name) => name === names[index]).length > 1 || names[index] === "Self").map((agent) => [agent.agentId, shorts.get(agent.agentId)!]));
   return new Map(agents.map((agent) => [agent.agentId, agent.agentId === selfId ? "Self" : agentDisplayName(agent, collisions)]));
 }
-/** Compact widget projects only immediate relations, never session files or counts. */
+/** Compact widget projects immediate relations and overflow count, never session files. */
 export function agentWidgetLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme?: Theme): string[] {
   const self = agents.find((agent) => agent.agentId === selfId);
   if (!self) return [];
@@ -75,6 +75,21 @@ export function agentWidgetLines(agents: AgentRecord[], selfId: string, historic
   if (historical) lines[0] += " · historical";
   const shown = children.slice(0, 5);
   for (const child of shown) lines.push(row(child, `${self.parentAgentId ? "   " : ""}${child === children.at(-1) ? "└─" : "├─"} `));
-  if (children.length > shown.length) lines.push(`${self.parentAgentId ? "   " : ""}└─ …`);
+  if (children.length > shown.length) lines.push(`${self.parentAgentId ? "   " : ""}└─ + ${children.length - shown.length} more`);
   return lines.map((line) => agentClipLine(line, width));
+}
+
+/** Frame the live agent overview separately from transcript cards; empty widgets stay hidden. */
+export function agentWidgetCardLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme: Theme): string[] {
+  if (width < 12) return agentWidgetLines(agents, selfId, historical, width, theme);
+  const innerWidth = width - 4;
+  const lines = agentWidgetLines(agents, selfId, historical, innerWidth, theme);
+  if (!lines.length) return [];
+  const edge = (text: string) => theme.fg("borderMuted", text);
+  const title = " Agents ";
+  return [
+    edge(`┌${title}${"─".repeat(width - 2 - title.length)}┐`),
+    ...lines.map((line) => `${edge("│")} ${line}${" ".repeat(Math.max(0, innerWidth - visibleWidth(line)))} ${edge("│")}`),
+    edge(`└${"─".repeat(width - 2)}┘`),
+  ];
 }
