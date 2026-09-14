@@ -30,7 +30,7 @@ Coordinator (parent) · generating
    └─ Review · idle
 ```
 
-仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、人数、消息数或 `/agents` 提示。最多三个子级，溢出用 `…`，保留 historical 标记。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
+仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、人数、消息数或 `/agents` 提示。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `…`，含父级、Self 和溢出行最多八行，保留 historical 标记。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
 
 状态只显示一个：`open` 时显示 activity，否则显示生命周期。后台状态通知合并后自动刷新，不抢输入焦点，不读取 session 文件。
 

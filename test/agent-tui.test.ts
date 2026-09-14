@@ -184,9 +184,38 @@ test("widget stays bounded for CJK, large trees, closed versus stopped and unper
   const text = agentWidgetLines(state.getAgents(), "root_test", false, 120).join("\n");
   assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/); assert.match(text, /closed/);
   assert.doesNotMatch(text, /success|completed/);
-  child("d"); child("e"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*…/);
+  child("d"); child("e"); child("f"); child("g"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*…/);
   assert.deepEqual(agentWidgetLines([], "root_test", false, 80), []);
   assert.equal(agentDisplayText("\x1b[31m恶意\x1b[0m\r标题\x07"), "恶意标题");
+});
+
+test("widget prioritizes active direct children, newest first, with five rows and bounded overflow", () => {
+  const { state, child } = fixture();
+  child("self"); child("sibling");
+  for (let n = 0; n < 9; n++) child(`child${n}`, "self", `Worker ${n}`);
+  child("grandchild", "child0", "Hidden grandchild");
+  const agents = state.getAgents().map((agent) => {
+    if (agent.parentAgentId !== "self") return agent;
+    const n = Number(agent.agentId.slice(5));
+    return { ...agent, createdAt: `2026-01-01T00:00:0${n}.000Z`, state: "open" as const, activity: n < 3 ? "tool" as const : "idle" as const };
+  });
+  const before = structuredClone(agents);
+  const lines = agentWidgetLines(agents, "self", false, 100);
+  assert.equal(lines.length, 8);
+  assert.deepEqual(lines.slice(2), ["   ├─ Worker 2 · tool", "   ├─ Worker 1 · tool", "   ├─ Worker 0 · tool", "   ├─ Worker 8 · idle", "   ├─ Worker 7 · idle", "   └─ …"]);
+  assert.deepEqual(agents, before);
+  for (const width of [20, 40, 120]) { const rows = agentWidgetLines(agents, "self", false, width); assert.equal(rows.length, 8); assertWidth(rows, width); }
+  for (const [lifecycle, activity, expectedFirst] of [
+    ["starting", "idle", true], ["closing", "idle", true],
+    ["open", "generating", true], ["open", "compacting", true], ["open", "retrying", true],
+    ["open", "idle", false], ["open", "unknown", false], ["stopped", "idle", false], ["closed", "idle", false], ["unknown", "unknown", false],
+  ] as const) {
+    const changed = agents.map((agent) => agent.agentId === "child8" ? { ...agent, state: lifecycle, activity } : agent);
+    assert.equal(agentWidgetLines(changed, "self", false, 100)[2]!.includes("Worker 8"), expectedFirst);
+  }
+  const five = agents.filter((agent) => !["child5", "child6", "child7", "child8"].includes(agent.agentId));
+  assert.equal(agentWidgetLines(five, "self", false, 100).length, 7);
+  assert.doesNotMatch(agentWidgetLines(five, "self", false, 100).join("\n"), /…/);
 });
 
 test("widget hides unregistered and standalone agents, but shows either relationship", () => {

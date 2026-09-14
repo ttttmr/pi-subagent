@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, role framework, or project approval policy.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and 97 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, and lifecycle controls; see the [validation record](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and 98 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, and lifecycle controls; see the [validation record](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
 ## Usage
 
@@ -48,7 +48,7 @@ Identity prompts use two English lines: `Your Agent ID: <id>` and `Parent Agent 
 
 ## TUI viewer
 
-Fixed UI labels use short English text; agent names and message bodies stay unchanged. The overview above the editor is hidden when the current agent has neither a parent nor children, or has not been registered. Otherwise it shows only the immediate parent, `Self`, and direct children, with no counts, grandchildren, or entry-point hints. Other agents use names, with short IDs only to disambiguate duplicates. Each entry shows one current state and refreshes in the background.
+Fixed UI labels use short English text; agent names and message bodies stay unchanged. The overview above the editor is hidden when the current agent has neither a parent nor children, or has not been registered. Otherwise it shows only the immediate parent, `Self`, and direct children, with no counts, grandchildren, or entry-point hints. Other agents use names, with short IDs only to disambiguate duplicates. Each entry shows one current state and refreshes in the background. Active children (starting, generating, tool, compacting, retrying, or closing) come first, followed by inactive children. Within each group, newer children come first by creation time. The overview shows up to five children, then an `…` row for overflow, using at most eight lines including the parent and Self.
 
 Incoming and outgoing messages share a direction, receipt, and body layout without duplicate call/result output. Other tools use dedicated templates such as `Create Review · idle` and `Status Review · tool`. Use Pi's expand key, `Ctrl+O` by default, to view long messages and tool results.
 

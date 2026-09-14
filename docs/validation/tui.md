@@ -2,7 +2,7 @@
 
 ## 结果
 
-[只读 TUI 计划](../tui-plan.md)已实现。`npm run typecheck` 通过，`npm test` 的 97 项测试全部通过，其中新增 21 项 TUI 测试，原有 76 项协调与原生无模型测试保留。
+[只读 TUI 计划](../tui-plan.md)已实现。`npm run typecheck` 通过，`npm test` 的 98 项测试全部通过，其中新增 22 项 TUI 测试，原有 76 项协调与原生无模型测试保留。
 
 本轮没有调用模型，没有增加生命周期控制按钮或消息发送入口。下文按验收顺序保留历史记录；早期布局和测试数量不代表当前版本，当前展示规则以 [TUI 设计](../tui-plan.md)为准。
 
@@ -92,6 +92,12 @@ Pi 0.85.1 的 reload 顺序为 `beforeSessionStart` 重建聊天记录，然后�
 用户批准后，仅调整底部概览：活动和启动/关闭中为 accent，idle 为 muted，retrying/stopped/unknown 为 warning，closed 为 dim。Self 保持 accent 且不附状态。其他 Agent 名称和树线使用正常前景，不再整行染色；不改查看器选中样式和消息回执配色。
 
 新增测试逐一验证 11 种生命周期/活动组合、着色范围及 Self 无状态，类型检查和全部 97 项测试通过。真实 Pi 检查 120/40 列及父级+Self+子级，ANSI 捕获确认仅状态被着色：`.local/minimal-tui/state-colors-wide.ansi`、`state-colors-narrow.ansi`、`state-colors-parent.ansi`。无模型调用或全局主题修改。
+
+## 子级排序与高度限制
+
+概览只显示直接关系。活跃子级优先，同组按创建时间从新到旧排序；最多五个子级，超出另加一行 `…`。父级和 Self 固定在前，整体最多八行，不改变查看器排序或持久化顺序。
+
+自动化覆盖活跃分类、组内新旧排序、五个子级时无省略、超额省略、20/40/120 列宽度、输入数组不变，以及兄弟和孙级不进入概览。类型检查和全部 98 项测试通过。
 
 ## 保留的边界
 

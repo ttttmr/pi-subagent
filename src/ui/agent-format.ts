@@ -58,7 +58,8 @@ export function agentLabels(agents: readonly Pick<AgentRecord, "agentId" | "name
 export function agentWidgetLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme?: Theme): string[] {
   const self = agents.find((agent) => agent.agentId === selfId);
   if (!self) return [];
-  const children = agents.filter((agent) => agent.parentAgentId === selfId);
+  const active = (agent: AgentRecord) => ["starting", "closing"].includes(agent.state) || (agent.state === "open" && ["generating", "tool", "compacting", "retrying"].includes(agent.activity));
+  const children = agents.filter((agent) => agent.parentAgentId === selfId).reverse().sort((a, b) => Number(active(b)) - Number(active(a)) || b.createdAt.localeCompare(a.createdAt));
   if (!self.parentAgentId && !children.length) return [];
   const parent = agents.find((agent) => agent.agentId === self.parentAgentId);
   const labels = agentLabels(agents, selfId);
@@ -72,7 +73,7 @@ export function agentWidgetLines(agents: AgentRecord[], selfId: string, historic
   const lines = parent ? [row(parent, "", " (parent)"), `└─ ${selfLabel}`] : [self.parentAgentId ? `Parent · ${color("warning", "unknown")}` : selfLabel];
   if (self.parentAgentId && !parent) lines.push(`└─ ${selfLabel}`);
   if (historical) lines[0] += " · historical";
-  const shown = children.slice(0, 3);
+  const shown = children.slice(0, 5);
   for (const child of shown) lines.push(row(child, `${self.parentAgentId ? "   " : ""}${child === children.at(-1) ? "└─" : "├─"} `));
   if (children.length > shown.length) lines.push(`${self.parentAgentId ? "   " : ""}└─ …`);
   return lines.map((line) => agentClipLine(line, width));
