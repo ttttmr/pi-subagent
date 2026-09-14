@@ -23,6 +23,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "^0.85.1",
     "typebox": "*"
   },
   "devDependencies": {

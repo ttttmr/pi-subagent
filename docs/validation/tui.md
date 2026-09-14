@@ -1,0 +1,102 @@
+# Agent TUI 验证
+
+## 结果
+
+[只读 TUI 计划](../tui-plan.md)已实现。`npm run typecheck` 通过，`npm test` 的 97 项测试全部通过，其中新增 21 项 TUI 测试，原有 76 项协调与原生无模型测试保留。
+
+本轮没有调用模型，没有增加生命周期控制按钮或消息发送入口。下文按验收顺序保留历史记录；早期布局和测试数量不代表当前版本，当前展示规则以 [TUI 设计](../tui-plan.md)为准。
+
+## 自动化覆盖
+
+`test/agent-tui.test.ts` 覆盖：
+
+- 状态提交后通知、嵌套创建、活动与收据变化、失败写入不通知、订阅释放和观察者异常隔离。
+- 同名与短 ID 冲突、中文宽度、终端控制字符过滤、有限行高和生命周期语义。
+- 八工具的部分参数、旧结果、错误、折叠与展开，以及来信正文不重复、不被 renderer 改写。
+- 关系树导航、窄屏详情、消息收据去重、新增消息提示、对话分页与刷新、返回时保留浏览位置。
+- 历史文件缺失、hidden reasoning 过滤、fork 历史标识、只读查询不写状态。
+- root 空闲时合并后台重绘、重新绑定时释放旧订阅和计时器，RPC/print 模式不访问 TUI。
+
+## 首轮真实终端验收（中文界面，历史记录）
+
+使用 Pi 0.85.1，在 tmux 内运行生产扩展与 `test/fixtures/tui-preview.ts`。后者使用合成状态和原生格式的可见对话样本，不启动 child 进程，也不绕过生产持久化门槛。
+
+| 检查 | 结果与本机证据 |
+| --- | --- |
+| 120 列宽屏 | 树与详情分栏，当前身份和正在查看的 Agent 分开显示；`tui-preview-wide.txt` |
+| 60 列窄屏 | 改为树或详情单栏，中文、完整 ID 和路径可滚动查看；`tui-preview-narrow*.txt` |
+| 缩放、焦点与退出 | 查看检查 Agent 后缩窄窗口，Esc 返回树再关闭，原编辑器仍保留 `draft-not-sent`；`tui-preview-draft.txt` |
+| 新来信 | 正文默认折叠，实际 `Ctrl+O` 展开；`tui-message-collapsed.txt`、`tui-message-expanded.txt` |
+| 后台刷新 | root 未运行模型，子级从调用工具变为生成中，概览自动更新；`tui-background-before.txt`、`tui-background-after.txt` |
+| 消息与对话 | 收据、正文、分页和刷新可用，第二页刷新不跳回首页；`tui-messages.txt`、`tui-history*.txt` |
+| 主题 | 切换到 light Theme 对象，只改变进程内主题，未写全局配置；`tui-theme-light.ansi` |
+| 生产入口 | 新会话运行 `/agents`，明确显示尚未持久化，不创建 Agent 或调用模型；`tui-production-unpersisted.txt` |
+
+上述捕获文件和完整测试输出均位于忽略的 `.local/`，可能含机器路径，不进入 Git。终端验收进程正常退出，未用强制杀进程冒充生命周期通过。
+
+可复现的合成预览入口：
+
+```bash
+pi --no-extensions --no-skills --no-prompt-templates \
+  -e ./test/fixtures/tui-preview.ts --session-dir ./.local/tui-preview/sessions
+```
+
+该命令需要持久终端。使用 `/agents` 浏览；预览专用的 `/preview_message`、`/preview_tick`、`/preview_draft`、`/preview_theme light` 分别检查来信、后台重绘、草稿和主题，不随生产扩展注册。
+
+## 英文及隐藏空概览修订
+
+按用户反馈，固定文案改为简短英文，保留 Agent 名称和消息原文。尚未注册，或当前 Agent 没有父级且没有子级时，概览渲染零行；有父级或子级时仍显示。`/agents` 空状态改为 `No agents registered yet.`，不再把注册表为空误称为未持久化。
+
+新增用例覆盖空注册表、独立 Root、仅有父级、仅有子级及固定文案语言，原有后台更新测试补充隐藏到显示的转换。类型检查及 88 项测试全部通过。
+
+使用真实 Pi 终端复查了生产扩展启动时概览隐藏、`/agents` 英文空状态、120 列分栏、60 列详情、英文来信折叠和展开。原中文名称、正文保留，两个预览进程正常退出，无模型调用。证据保存在 `.local/tui-english-*.txt`，测试日志为 `.local/tui-english-tests.log`。
+
+本次没有改为自动注册 Root，沿用协调工具的按需注册；这不影响无协作关系时隐藏概览的行为。
+
+## 极简关系与专用工具模板修订
+
+本轮概览只保留直接父级、Self 和直属子级，无人数、孙级或 `/agents` 提示；Self 隐藏真实名称和短 ID，其他节点仅在重名时消歧。状态折叠为 activity（open 时）或生命周期。查看器不重复 self/view 标题，技术字段用 `e` 展开。
+
+发送和来信共用方向、收据及正文。原生 `ToolExecutionComponent` 实测确认调用/结果共用 state 后，sending 被 accepted 替换，正文仅一份；其余工具按操作名、进行时和结果状态展示。新增自动化覆盖 Self 锚定、父子同时存在、隐藏兄弟/孙级、新建重名 Agent、快照稳定、原生容器去重、失败原因始终可见及 unknown 不误报 failed。
+
+真实 Pi 0.85.1、tmux、无模型调用的本机证据位于 `.local/minimal-tui/`：
+
+| 检查 | 捕获 |
+| --- | --- |
+| Root + 子级，以及父级 + Self + 子级 | `root.txt`、`parent-widget.txt` |
+| 120 列分栏与 60 列单栏 | `viewer-wide.txt`、`viewer-narrow.txt` |
+| 窄屏消息方向、正文及 delivered | `messages-narrow.txt` |
+| 原生工具进行中与回执，无正文重复 | `tools-progress.txt`、`tools-receipt.txt` |
+| 来信折叠与实际 Ctrl+O 展开 | `incoming.txt`、`incoming-expanded.txt` |
+| 生产扩展新会话无概览占位 | `empty.txt` |
+| 完整类型检查与 95 项测试 | `tests.log`（类型检查另由 tmux 输出确认） |
+
+`/preview_parent` 只改变合成查看身份，不切换实际 session；`/preview_tools` 使用原生工具容器，但不执行工具或写入假 assistant 会话记录。本轮没有重跑第一轮的所有主题和草稿组合，这些行为保留原有自动化和历史验收证据。
+
+## 创建配置与子级状态复查
+
+创建结果默认增加 `Model: provider/model · Thinking: high` 一行，读取实际创建结果而非调用参数中的可选值。类型检查及 95 项测试通过，创建回执测试确认配置同一行；概览测试覆盖六种 activity、30/60/120 列，并确认 Self 不附状态。
+
+真实 Pi 合成预览仍显示 `实现 · tool`、`检查 · idle`，原生创建工具容器显示模型和思考等级；证据为 `.local/minimal-tui/status-widget-current.txt`、`create-config.txt`，未调用模型。尚未复现用户当前界面中子级状态缺失，因此没有据此改动状态刷新逻辑；仍需实际界面证据定位差异。
+
+## 创建标题与 reload 名称修复
+
+初始消息不再单独显示 `Initial message` 或发送方向，收据放入创建标题，配置后直接显示正文。
+
+Pi 0.85.1 的 reload 顺序为 `beforeSessionStart` 重建聊天记录，然后发出 `session_start`。原 renderer 提前缓存空名称表，导致后续一直显示 ID。现仅补齐尚未解析的名称和 Self，已解析名称及工具回执仍保持快照。回归测试先运行得到失败，再修复并通过；完整类型检查和 96 项测试通过。该工具共享路径覆盖八工具，查看器直接查询注册表、来信使用持久化 envelope 名称，不依赖这份提前生成的缓存。
+
+真实 Pi 中以合成的恢复顺序操作原生工具容器，确认注册表恢复后 `root_preview → agent_abcd12` 变为 `Self → 检查`，accepted 与正文不变；证据为 `.local/minimal-tui/reload-label-before.txt`、`reload-label-after.txt`，不是重新执行真实模型任务。创建标题截图为 `create-title-receipt.txt`。此阶段尚未改变主题映射，后续配色验收见下一节。
+
+## 底部状态配色
+
+用户批准后，仅调整底部概览：活动和启动/关闭中为 accent，idle 为 muted，retrying/stopped/unknown 为 warning，closed 为 dim。Self 保持 accent 且不附状态。其他 Agent 名称和树线使用正常前景，不再整行染色；不改查看器选中样式和消息回执配色。
+
+新增测试逐一验证 11 种生命周期/活动组合、着色范围及 Self 无状态，类型检查和全部 97 项测试通过。真实 Pi 检查 120/40 列及父级+Self+子级，ANSI 捕获确认仅状态被着色：`.local/minimal-tui/state-colors-wide.ansi`、`state-colors-narrow.ansi`、`state-colors-parent.ansi`。无模型调用或全局主题修改。
+
+## 保留的边界
+
+- 实机渲染证据来自终端文本与 ANSI 捕获，不包含跨终端应用、Linux 或所有自定义主题的视觉验收。
+- fork 标识、异常路径、八工具分支由自动化覆盖；没有把合成预览当作真实模型协作或实际 fork 所有权恢复证据。
+- 原生历史仍整文件读取。查看器只按需读取所选 Agent，每次缓存一页正文，不轮询 session 文件；可见文本仍受原有截断与过滤边界限制。
+- 旧 `display: false` 来信不改写、不重投，通过消息页读取。工具结果是调用时快照，不随实时收据变化。
+- 当前 UI 只读，不能发送消息或执行 interrupt、close、resume；现有工具合同保持不变。空闲与投递状态都不表示业务成功。

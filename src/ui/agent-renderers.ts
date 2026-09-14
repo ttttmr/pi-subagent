@@ -1,0 +1,128 @@
+import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
+import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
+
+function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+function textParts(content: unknown): string {
+  return typeof content === "string" ? content : Array.isArray(content) ? content.map(record).filter((part) => part.type === "text").map((part) => String(part.text ?? "")).join("\n") : "";
+}
+type Identity = { selfId: string; agents: { agentId: string; name: string }[] };
+type Snapshot = { agents?: Identity["agents"]; args?: Record<string, unknown>; labels?: Map<string, string>; selfId?: string; result?: { content: unknown; details?: unknown }; error?: boolean; partial?: boolean };
+type RenderContext = { expanded?: boolean; isError?: boolean; state?: Record<string, unknown> };
+function messageView(data: Record<string, unknown>): AgentMessageView {
+  return { fromAgentId: String(data.fromAgentId ?? "unknown sender"), toAgentId: String(data.toAgentId ?? "unknown recipient"), text: String(data.text ?? ""), status: String(data.status ?? "unknown"), delivery: data.delivery as string | undefined, messageId: data.messageId as string | undefined, createdAt: data.createdAt as string | undefined, error: data.error as string | undefined };
+}
+
+/** Render only visible history; technical tool payloads require explicit expansion. */
+export function agentHistoryText(items: readonly Record<string, unknown>[], expanded: boolean, labels: ReadonlyMap<string, string> = new Map(), width = 100): string {
+  return items.map((item) => {
+    if (item.type === "agent_message") return agentMessageLines(messageView(item), labels, expanded, width).join("\n");
+    const header = `${agentDisplayText(item.type)}${item.name ? ` · ${agentDisplayText(item.name)}` : ""}${expanded && item.timestamp ? ` · ${agentDisplayText(item.timestamp)}` : ""}`;
+    if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}`;
+    if ((item.type === "tool_call" || item.type === "tool_result") && !expanded && !item.isError) return `${header}\n[tool details hidden]`;
+    return `${header}${item.isError ? " · failed" : ""}\n${agentDisplayText(item.text ?? item.arguments ?? item.event ?? item)}`;
+  }).join("\n\n");
+}
+
+/** Calls and results share one component so the transcript contains one immutable receipt. */
+export function agentToolRenderers(name: string, identity: () => Identity = () => ({ selfId: "", agents: [] })) {
+  const action = name.replace("agent_", "");
+  const title = action[0]!.toUpperCase() + action.slice(1);
+  const snapshot = (context: RenderContext): Snapshot => {
+    if (context.state?.agentSnapshot) return context.state.agentSnapshot as Snapshot;
+    const current = identity();
+    const labels = agentLabels(current.agents, current.selfId);
+    if (current.selfId) labels.set(current.selfId, "Self");
+    const value: Snapshot = { selfId: current.selfId, agents: current.agents.map(({ agentId, name }) => ({ agentId, name })), labels };
+    if (context.state) context.state.agentSnapshot = value;
+    return value;
+  };
+  const component = (value: Snapshot, expanded: boolean, theme: Theme): Component => ({ invalidate() {}, render(width) {
+    const args = value.args ?? {}, data = record(value.result?.details), agent = record(data.agent ?? data);
+    // Reload rebuilds tool components before session_start hydrates the registry.
+    // Fill unresolved identities on render; never overwrite a known label or receipt.
+    const unresolved = [args.agentId, data.fromAgentId, data.toAgentId].some((id) => typeof id === "string" && !value.labels?.has(id));
+    if (!value.selfId || unresolved) {
+      const current = identity();
+      if (!value.selfId) value.selfId = current.selfId;
+      const recovered = agentLabels(current.agents, value.selfId ?? "");
+      value.labels ??= new Map();
+      for (const [id, label] of recovered) if (!value.labels.has(id)) value.labels.set(id, label);
+      if (value.selfId) value.labels.set(value.selfId, "Self");
+    }
+    const labels = new Map(value.labels);
+    const label = (id: unknown, fallback?: unknown) => labels.get(String(id)) ?? agentDisplayText(fallback ?? id ?? "Agent");
+    const closedAgent = action === "close" && Array.isArray(data.agents) && data.agents.length === 1 ? record(data.agents[0]) : {};
+    const target = label(agent.agentId ?? args.agentId ?? closedAgent.agentId, agent.name ?? args.name ?? closedAgent.name);
+    if (action === "send") {
+      const message = messageView({ fromAgentId: value.selfId || "Self", toAgentId: args.agentId, text: args.text, delivery: args.delivery, status: value.result ? "unknown" : "sending", ...data });
+      if (value.selfId) labels.set(value.selfId, "Self");
+      if (value.error) { message.status = "failed"; message.error = textParts(value.result?.content); }
+      const lines = agentMessageLines(message, labels, expanded, width, theme);
+      if (value.result && !Object.keys(data).length && !value.error) lines.push(...agentContentLines(agentDisplayText(textParts(value.result.content)), width));
+      if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
+      return lines;
+    }
+    let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", read: "reading", list: "loading", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
+    let body = "";
+    if (value.error) { status = "failed"; body = textParts(value.result?.content) || agentDisplayText(data.error ?? data); }
+    else if (value.result) {
+      if (!Object.keys(data).length) body = textParts(value.result.content) || "No output";
+      else if (["create", "status", "resume"].includes(action)) {
+        status = agentStateLabel(agent.state, agent.activity);
+        const model = record(agent.model);
+        const config = action === "create" ? [
+          ...(model.id ? [`Model: ${model.provider ? `${agentDisplayText(model.provider)}/` : ""}${agentDisplayText(model.id)}`] : []),
+          ...(agent.thinkingLevel ? [`Thinking: ${agentDisplayText(agent.thinkingLevel)}`] : []),
+        ].join(" · ") : "";
+        body = [config, ...(agent.stopReason ? [agentDisplayText(agent.stopReason)] : []), ...(data.message ? [agentMessageLines(messageView(record(data.message)), new Map([...labels, [String(agent.agentId), target]]), expanded, width, undefined, action === "create").join("\n")] : [])].filter(Boolean).join("\n");
+      }
+      else if (action === "interrupt") { status = data.accepted ? "accepted" : "not accepted"; body = data.error ? agentDisplayText(data.error) : ""; }
+      else if (action === "close") {
+        const closed = Array.isArray(data.agents) ? data.agents.map(record) : [];
+        status = closed.length === 1 ? agentStateLabel(closed[0]!.state, closed[0]!.activity) : "";
+        body = closed.length === 1 ? "" : closed.map((item) => `${label(item.agentId, item.name)} · ${agentStateLabel(item.state, item.activity)}`).join("\n");
+      } else if (action === "list") {
+        const self = record(data.self), parent = record(data.parent), children = Array.isArray(data.agents) ? data.agents.map(record) : [];
+        const all = [self, ...(data.parent ? [parent] : []), ...children];
+        const listLabels = agentLabels(all.map((item) => ({ agentId: String(item.agentId), name: String(item.name ?? "Agent") })), String(self.agentId));
+        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
+      } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
+      else body = agentDisplayText(data);
+    }
+    const initial = action === "create" ? record(data.message) : {};
+    const heading = `${title}${action === "list" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
+    const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
+    if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with cursor"), width));
+    if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));
+    return lines;
+  } });
+  return {
+    renderCall(args: Record<string, unknown>, theme: Theme, context: RenderContext): Component {
+      const value = snapshot(context); value.args = args;
+      return component(value, !!context.expanded, theme);
+    },
+    renderResult(result: { content: unknown; details?: unknown }, options: { expanded: boolean; isPartial: boolean }, theme: Theme, context: RenderContext): Component {
+      const value = snapshot(context); value.result = result; value.error = !!context.isError; value.partial = options.isPartial;
+      const created = record(record(result.details).agent);
+      if (action === "create" && typeof created.agentId === "string" && typeof created.name === "string") {
+        const agents = [...(value.agents ?? []).filter((agent) => agent.agentId !== created.agentId), { agentId: created.agentId, name: created.name }];
+        value.labels = agentLabels(agents, value.selfId ?? "");
+        if (value.selfId) value.labels.set(value.selfId, "Self");
+      }
+      return context.state && value.args ? { invalidate() {}, render: () => [] } : component(value, options.expanded, theme);
+    },
+  };
+}
+
+/** Actual arrivals only; display changes never inject an additional model message. */
+export function registerAgentMessageRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer("pi-subagent-message", (message, options, theme) => {
+    const details = record(message.details), content = textParts(message.content);
+    const prefix = `[From Agent ${String(details.fromAgentId)}]\n`;
+    const view = messageView({ ...details, status: "delivered", text: content.startsWith(prefix) ? content.slice(prefix.length) : content });
+    const labels = agentLabels([{ agentId: view.fromAgentId, name: String(details.fromAgentName ?? "Agent") }, { agentId: view.toAgentId, name: String(details.toAgentName ?? "Self") }], view.toAgentId);
+    return { invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) };
+  });
+}

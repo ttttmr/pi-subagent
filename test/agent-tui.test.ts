@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { ToolExecutionComponent, initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { StateCore } from "../src/core/state.ts";
+import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines } from "../src/ui/agent-format.ts";
+import { agentToolRenderers, registerAgentMessageRenderer } from "../src/ui/agent-renderers.ts";
+import { agentMessageLines } from "../src/ui/agent-messages.ts";
+import { AgentViewer } from "../src/ui/agent-viewer.ts";
+import { AgentTuiController } from "../src/ui/agent-tui.ts";
+
+initTheme("dark", false);
+const theme = { fg: (_color: string, text: string) => text } as Theme;
+function fixture() {
+  const port = new FakeNativeStatePort({ rootSessionId: "test" });
+  const state = new StateCore(port);
+  state.registerRoot({ agentId: "root_test", name: "Root", cwd: "/project", childSessionFile: "/missing/root.jsonl" });
+  const child = (id: string, parentAgentId = "root_test", name = "检查中文") => state.createAgent({ agentId: id, name, parentAgentId, cwd: "/project", childSessionFile: `/missing/${id}.jsonl` });
+  return { state, port, child };
+}
+function assertWidth(lines: string[], width: number) { for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}: ${line}`); }
+
+test("state observers see committed creation, activity and deduplicated receipts; failures and disposal are isolated", () => {
+  const { state, port, child } = fixture();
+  let updates = 0;
+  const committedSnapshots: boolean[] = [];
+  const unsubscribe = state.subscribe(() => { updates++; committedSnapshots.push(Boolean(state.getAgent("a"))); });
+  state.subscribe(() => { throw new Error("UI observer failure"); });
+  child("a"); child("b", "a"); state.markStarted("a", { observedAt: "now" }); state.markActivity("a", "tool");
+  const message = state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: "hello" });
+  state.markMessageDelivery(message.messageId, "delivered");
+  assert.equal(updates, 6); assert.ok(committedSnapshots.every(Boolean)); assert.equal(state.getMessages().length, 1);
+  assert.equal(state.getMessages()[0]?.status, "delivered");
+  unsubscribe(); state.markActivity("a", "idle"); assert.equal(updates, 6);
+  const before = port.readEntries().length;
+  assert.throws(() => child("a"), /DUPLICATE_AGENT/);
+  assert.equal(port.readEntries().length, before);
+  let failedWriteUpdates = 0; state.subscribe(() => failedWriteUpdates++);
+  port.setPersistenceReady(false);
+  assert.throws(() => state.markActivity("a", "tool"), /PERSISTENCE_UNAVAILABLE/);
+  assert.equal(failedWriteUpdates, 0); assert.equal(state.getAgent("a")?.activity, "idle");
+});
+
+test("short IDs disambiguate same-name agents including prefix collisions", () => {
+  const ids = ["agent_abcd11", "agent_abcd12", "root_abcd11", "agent_abcd"];
+  const shorts = agentShortIds(ids.map((agentId) => ({ agentId })));
+  assert.equal(new Set(shorts.values()).size, ids.length);
+});
+
+test("minimal labels anchor Self and disambiguate only duplicate names", () => {
+  const labels = agentLabels([{ agentId: "root_id", name: "Private root" }, { agentId: "a", name: "Review" }, { agentId: "b", name: "Review" }, { agentId: "c", name: "Implement" }], "root_id");
+  assert.equal(labels.get("root_id"), "Self"); assert.equal(labels.get("c"), "Implement");
+  assert.equal(labels.get("a"), "Review a"); assert.equal(labels.get("b"), "Review b");
+  assert.equal(agentStateLabel("open", "tool"), "tool"); assert.equal(agentStateLabel("closed", "idle"), "closed");
+});
+
+test("widget shows parent, Self and direct children only", () => {
+  const { state, child } = fixture();
+  child("self", "root_test", "Hidden self"); child("sibling", "root_test", "Hidden sibling");
+  child("child", "self", "Review"); state.markStarted("child", { observedAt: "now" }); child("grandchild", "child", "Hidden grandchild");
+  const lines = agentWidgetLines(state.getAgents(), "self", false, 100);
+  assert.deepEqual(lines, ["Root (parent) · idle", "└─ Self", "   └─ Review · idle"]);
+  assert.doesNotMatch(lines.join("\n"), /Hidden|accepted|\/agents|root_test/);
+  for (const activity of ["idle", "generating", "tool", "compacting", "retrying", "unknown"] as const) {
+    state.markActivity("child", activity);
+    for (const width of [30, 60, 120]) {
+      const rendered = agentWidgetLines(state.getAgents(), "self", false, width);
+      assert.equal(rendered[1], "└─ Self");
+      assert.equal(rendered[2], `   └─ Review · ${activity}`);
+    }
+  }
+});
+
+test("tool calls share one receipt and freeze identity across later state changes", () => {
+  let name = "Review";
+  const renderer = agentToolRenderers("agent_send", () => ({ selfId: "root_id", agents: [{ agentId: "root_id", name: "Private root" }, { agentId: "child_id", name }] }));
+  const state = {};
+  const call = renderer.renderCall({ agentId: "child_id", text: "Original body" }, theme, { expanded: false, state });
+  assert.match(call.render(80).join("\n"), /Self → Review\s+sending/);
+  const result = renderer.renderResult({ content: [], details: { fromAgentId: "root_id", toAgentId: "child_id", text: "Original body", status: "accepted", delivery: "followUp" } }, { expanded: false, isPartial: false }, theme, { state });
+  name = "Changed";
+  const text = [...call.render(80), ...result.render(80)].join("\n");
+  assert.match(text, /Self → Review\s+accepted/); assert.equal(text.split("Original body").length, 2);
+  assert.doesNotMatch(text, /Private root|root_id|child_id|Changed|followUp/); assert.deepEqual(result.render(80), []);
+});
+
+test("create receipts resolve duplicate names and omit redundant initial-message direction", () => {
+  const renderer = agentToolRenderers("agent_create", () => ({ selfId: "root", agents: [{ agentId: "a", name: "Review" }] })), state = {};
+  const call = renderer.renderCall({ name: "Review" }, theme, { state });
+  renderer.renderResult({ content: [], details: { agent: { agentId: "b", name: "Review", state: "open", activity: "idle", model: { provider: "openai-codex", id: "gpt-5.6-luna" }, thinkingLevel: "high" }, message: { fromAgentId: "root", toAgentId: "b", text: "Initial body", status: "accepted" } } }, { expanded: false, isPartial: false }, theme, { state });
+  const text = call.render(80).join("\n");
+  assert.match(text, /Create Review b · idle · accepted/); assert.doesNotMatch(text, /Initial message|root|Self|→/);
+  assert.equal(text.split("Initial body").length, 2);
+  assert.equal(call.render(100)[1], "Model: openai-codex/gpt-5.6-luna · Thinking: high");
+});
+
+test("reload tool history resolves names after session_start without rewriting receipts", () => {
+  let current = { selfId: "", agents: [] as { agentId: string; name: string }[] };
+  const renderer = agentToolRenderers("agent_send", () => current);
+  const host = new ToolExecutionComponent("agent_send", "reload-test", { agentId: "a", text: "Persisted body" }, {}, renderer, { requestRender() {} } as unknown as TUI, "/project");
+  host.updateResult({ content: [], details: { fromAgentId: "root_reload", toAgentId: "a", text: "Persisted body", status: "accepted" }, isError: false });
+  host.render(100); // Pi rebuilds chat before emitting session_start on reload.
+  current = { selfId: "root_reload", agents: [{ agentId: "root_reload", name: "Root" }, { agentId: "a", name: "Review" }] };
+  const text = agentDisplayText(host.render(100).join("\n"));
+  assert.match(text, /Self → Review\s+accepted/); assert.doesNotMatch(text, /root_reload/);
+  current.agents[1]!.name = "Later rename";
+  assert.equal(agentDisplayText(host.render(100).join("\n")), text);
+});
+
+test("native tool host replaces progress with one receipt and expands technical details", () => {
+  const renderer = agentToolRenderers("agent_send", () => ({ selfId: "root", agents: [{ agentId: "root", name: "Private root" }, { agentId: "a", name: "Review" }] }));
+  const host = new ToolExecutionComponent("agent_send", "native-test", { agentId: "a", text: "One body" }, {}, renderer, { requestRender() {} } as unknown as TUI, "/project");
+  assert.match(agentDisplayText(host.render(80).join("\n")), /sending/);
+  host.updateResult({ content: [], details: { fromAgentId: "root", toAgentId: "a", text: "One body", status: "accepted" }, isError: false });
+  const text = agentDisplayText(host.render(80).join("\n"));
+  assert.match(text, /Self → Review\s+accepted/); assert.doesNotMatch(text, /sending|Private root/);
+  assert.equal(text.split("One body").length, 2);
+  host.setExpanded(true); assert.match(agentDisplayText(host.render(80).join("\n")), /From: root/);
+});
+
+test("shared message failure reasons survive collapsed bodies and unknown is not called failed", () => {
+  const labels = new Map([["a", "Review"], ["r", "Self"]]);
+  for (const status of ["failed", "unknown"]) {
+    const message = { fromAgentId: "a", toAgentId: "r", text: "Long body\n".repeat(40), status, error: "Connection lost", delivery: "followUp", createdAt: "PRIVATE_TIME" };
+    const text = agentMessageLines(message, labels, false, 80).join("\n");
+    assert.match(text, /lines hidden[\s\S]*Connection lost/); assert.doesNotMatch(text, /PRIVATE_TIME|followUp/);
+    if (status === "unknown") assert.doesNotMatch(text, /failed/);
+    assert.match(agentMessageLines(message, labels, true, 80).join("\n"), /PRIVATE_TIME/);
+  }
+});
+
+test("operation templates use progress verbs and observed states, not a generic receipt", () => {
+  const agent = { agentId: "a", name: "Review", state: "open", activity: "tool" };
+  const cases = [
+    ["create", "creating", { agent: { ...agent, activity: "idle" } }, "idle"],
+    ["status", "checking", agent, "tool"],
+    ["interrupt", "interrupting", { agent, accepted: true }, "accepted"],
+    ["close", "closing", { agents: [{ ...agent, state: "closed" }] }, "closed"],
+    ["resume", "resuming", { ...agent, activity: "idle" }, "idle"],
+    ["read", "reading", { agentId: "a", name: "Review", items: [{ type: "assistant", text: "Visible reply" }] }, "Visible reply"],
+    ["list", "loading", { self: agent, agents: [] }, "Self"],
+  ] as const;
+  for (const [action, progress, details, expected] of cases) {
+    const renderer = agentToolRenderers(`agent_${action}`, () => ({ selfId: "root", agents: [{ agentId: "a", name: "Review" }] })), state = {};
+    const call = renderer.renderCall({ agentId: "a", name: "Review" }, theme, { state });
+    assert.match(call.render(80).join("\n"), new RegExp(progress));
+    const result = renderer.renderResult({ content: [], details }, { expanded: false, isPartial: false }, theme, { state });
+    const text = [...call.render(80), ...result.render(80)].join("\n");
+    assert.match(text, new RegExp(expected)); assert.doesNotMatch(text, /Agent · snapshot|Parent: none|open \/|Config:/);
+    if (["create", "status", "interrupt", "close", "resume"].includes(action)) assert.equal(call.render(80).length, 1);
+  }
+});
+
+test("widget colors only Self and status text according to execution semantics", () => {
+  const { state, child } = fixture(); child("a", "root_test", "Review");
+  const colors: [string, string][] = [];
+  const coloredTheme = { fg: (role: string, text: string) => { colors.push([role, text]); return text; } } as Theme;
+  for (const [lifecycle, activity, role] of [
+    ["starting", "idle", "accent"], ["closing", "idle", "accent"],
+    ["open", "generating", "accent"], ["open", "tool", "accent"], ["open", "compacting", "accent"],
+    ["open", "idle", "muted"], ["open", "retrying", "warning"], ["open", "unknown", "warning"],
+    ["stopped", "idle", "warning"], ["unknown", "unknown", "warning"], ["closed", "idle", "dim"],
+  ] as const) {
+    colors.length = 0;
+    const agents = state.getAgents().map((agent) => agent.agentId === "a" ? { ...agent, state: lifecycle, activity } : agent);
+    const status = agentStateLabel(lifecycle, activity);
+    assert.deepEqual(agentWidgetLines(agents, "root_test", false, 80, coloredTheme), ["Self", `└─ Review · ${status}`]);
+    assert.deepEqual(colors, [["accent", "Self"], [role, status]]);
+  }
+});
+
+test("widget stays bounded for CJK, large trees, closed versus stopped and unpersisted states", () => {
+  const { state, child } = fixture();
+  child("a"); child("b", "a"); child("c");
+  state.markStopped("a", "parent_exit"); state.markClosed("c");
+  for (const width of [1, 20, 40, 80, 120]) {
+    const lines = agentWidgetLines(state.getAgents(), "root_test", false, width);
+    assertWidth(lines, width); assert.ok(lines.length <= 4);
+  }
+  const text = agentWidgetLines(state.getAgents(), "root_test", false, 120).join("\n");
+  assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/); assert.match(text, /closed/);
+  assert.doesNotMatch(text, /success|completed/);
+  child("d"); child("e"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*…/);
+  assert.deepEqual(agentWidgetLines([], "root_test", false, 80), []);
+  assert.equal(agentDisplayText("\x1b[31m恶意\x1b[0m\r标题\x07"), "恶意标题");
+});
+
+test("widget hides unregistered and standalone agents, but shows either relationship", () => {
+  const { state, port, child } = fixture();
+  for (const historical of [false, true]) {
+    assert.deepEqual(agentWidgetLines([], "root_test", historical, 80), []);
+    assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", historical, 80), []);
+  }
+  port.setPersistenceReady(false);
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 80), []);
+  port.setPersistenceReady(true);
+  child("a", "root_test", "Worker");
+  assert.match(agentWidgetLines(state.getAgents(), "root_test", false, 100).join("\n"), /Self\n└─ Worker ·/);
+  const childWidget = agentWidgetLines(state.getAgents(), "a", false, 100).join("\n");
+  assert.match(childWidget, /Root \(parent\)/);
+  assert.doesNotMatch(childWidget, /\p{Script=Han}/u);
+  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
+  for (const tab of ["1", "2", "3"]) { view.handleInput(tab); assert.doesNotMatch(view.render(120).join("\n"), /\p{Script=Han}/u); }
+  view.dispose();
+});
+
+test("all eight tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
+  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume"]) {
+    const renderer = agentToolRenderers(name);
+    for (const width of [20, 80]) {
+      assertWidth(renderer.renderCall({}, theme, { expanded: false }).render(width), width);
+      const fallback = renderer.renderResult({ content: [{ type: "text", text: "旧版结果" }] }, { expanded: false, isPartial: false }, theme, { isError: false }).render(width);
+      assert.match(fallback.join("\n"), /旧版结果/); assertWidth(fallback, width);
+      const error = renderer.renderResult({ content: [{ type: "text", text: "失败原因" }], details: { agent: {} } }, { expanded: false, isPartial: false }, theme, { isError: true }).render(width);
+      assert.match(error.join(""), /failed[\s\S]*失败原因/);
+      const expanded = renderer.renderResult({ content: [], details: { legacy: "保留字段" } }, { expanded: true, isPartial: false }, theme, { isError: false }).render(width);
+      assert.match(expanded.join(""), /保留字段/); assertWidth(expanded, width);
+    }
+  }
+  const renderer = agentToolRenderers("agent_send");
+  const long = renderer.renderCall({ text: "中文".repeat(200) }, theme, { expanded: false }).render(40);
+  assert.ok(long.length < 14); assert.match(long.join("\n"), /lines hidden/);
+  const receipt = renderer.renderResult({ content: [], details: { fromAgentId: "a", toAgentId: "r", delivery: "followUp", status: "delivered" } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
+  assert.match(receipt, /delivered/); assert.doesNotMatch(receipt, /read|success/);
+});
+
+test("incoming renderer displays authenticated envelope without duplicating or changing content", () => {
+  let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+  registerAgentMessageRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
+  const message = { role: "custom" as const, customType: "pi-subagent-message", content: "[From Agent a]\n正文中文", display: true, details: { fromAgentId: "a", toAgentId: "r", fromAgentName: "检查", delivery: "steer" }, timestamp: 0 };
+  const lines = render(message, { expanded: false, outputPad: 0 }, theme)!.render(100);
+  assert.match(lines.join("\n"), /检查 → Self · steer[\s\S]*正文中文/);
+  assert.equal(lines.join("\n").split("正文中文").length, 2);
+  assert.equal(message.content, "[From Agent a]\n正文中文");
+});
+
+test("viewer navigates tree, narrow details, messages and missing history without mutations", () => {
+  const { state, port, child } = fixture(); child("a"); child("b", "a");
+  let closed = 0, redraws = 0;
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": "j" });
+  const view = new AgentViewer(state, "root_test", true, theme, keys, () => redraws++, () => 30, () => closed++);
+  const before = port.readEntries().length;
+  assert.match(view.render(120).join("\n"), /Historical/);
+  view.handleInput("j"); view.handleInput("\r");
+  assert.match(view.render(60).join("\n"), /Agents · 检查中文 a/);
+  assertWidth(view.render(30), 30);
+  view.handleInput("2"); assert.match(view.render(100).join("\n"), /No messages/);
+  view.handleInput("3"); assert.match(view.render(100).join("\n"), /History file missing/);
+  view.handleInput("\x1b"); assert.equal(closed, 0);
+  view.handleInput("\x1b"); assert.equal(closed, 1);
+  assert.equal(port.readEntries().length, before);
+  const count = redraws; state.markStarted("a", { observedAt: "now" }); assert.equal(redraws, count);
+});
+
+test("viewer merges delivery updates and shows new messages without stealing selection or scroll", () => {
+  const { state, child } = fixture(); child("a");
+  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
+  view.handleInput("2");
+  const msg = state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: "第一条" });
+  state.markMessageDelivery(msg.messageId, "delivered");
+  const text = view.render(100).join("\n");
+  assert.match(text, /Messages: 1/); assert.match(text, /1 new/); assert.match(text, /delivered/);
+  assert.equal(text.split("第一条").length, 2);
+  view.handleInput("r"); assert.doesNotMatch(view.render(100).join("\n"), /new \(r to clear\)/);
+  view.dispose();
+});
+
+test("viewer loads paginated visible native history only on demand, filters reasoning, preserves page on refresh", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-viewer-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "history", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    const entries = Array.from({ length: 40 }, (_, index) => ({ type: "message", id: `m${index}`, message: { role: "assistant", content: [{ type: "thinking", thinking: "HIDDEN_REASONING" }, { type: "text", text: `答案${index}` }] } }));
+    writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40, () => {});
+    view.handleInput("\x1b[B"); view.handleInput("3");
+    const first = view.render(120).join("\n"); assert.match(first, /答案0/); assert.doesNotMatch(first, /HIDDEN_REASONING/);
+    view.handleInput("n"); assert.match(view.render(120).join("\n"), /page 2/);
+    view.handleInput("r"); assert.match(view.render(120).join("\n"), /page 2/);
+    view.handleInput("\t"); view.handleInput("\x1b[A"); view.handleInput("\x1b[B"); view.handleInput("\t");
+    assert.match(view.render(120).join("\n"), /page 2/);
+    view.handleInput("p"); assert.match(view.render(120).join("\n"), /page 1/);
+    view.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("controller is a no-op in RPC and print even when hasUI is true", async () => {
+  let handler!: (args: string, ctx: ExtensionContext) => Promise<void>;
+  const controller = new AgentTuiController({ registerCommand(_name: string, command: { handler: typeof handler }) { handler = command.handler; } } as ExtensionAPI);
+  const { state } = fixture();
+  for (const mode of ["rpc", "print"]) {
+    const ctx = { mode, hasUI: true, ui: new Proxy({}, { get() { throw new Error("RPC UI must not be accessed"); } }) } as ExtensionContext;
+    controller.attach(ctx, state, "root_test", false);
+    await handler("", ctx); controller.dispose();
+  }
+});
+
+test("controller coalesces idle-root background redraws and releases subscriptions on reattach", async () => {
+  const { state, child } = fixture();
+  let factory!: (tui: unknown, theme: Theme) => { render(width: number): string[] };
+  let cleared = 0, renders = 0;
+  const ctx = { mode: "tui", ui: { setWidget(_key: string, component: typeof factory | undefined) { if (component) factory = component; else cleared++; } } } as unknown as ExtensionContext;
+  const controller = new AgentTuiController({ registerCommand() {} } as unknown as ExtensionAPI);
+  controller.attach(ctx, state, "root_test", false);
+  const widget = factory({ requestRender() { renders++; } }, theme);
+  assert.deepEqual(widget.render(100), []);
+  child("a"); state.markStarted("a", { observedAt: "now" }); state.markActivity("a", "tool");
+  await new Promise((resolve) => setTimeout(resolve, 65));
+  assert.equal(renders, 1); assert.match(widget.render(100).join("\n"), /· tool/);
+  controller.attach(ctx, state, "root_test", true);
+  factory({ requestRender() { renders++; } }, theme);
+  state.markActivity("a", "idle"); controller.dispose();
+  await new Promise((resolve) => setTimeout(resolve, 65));
+  assert.equal(renders, 1); assert.equal(cleared, 2);
+});
+
+test("viewer retains detail scroll across background updates and tree navigation", () => {
+  const { state, child } = fixture(); child("a"); state.markStarted("a", { observedAt: "now" });
+  state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: Array.from({ length: 40 }, (_, n) => `行号 ${n}`).join("\n") });
+  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 18, () => {});
+  view.handleInput("2"); view.render(100); view.handleInput("\x1b[6~");
+  const before = view.render(100).join("\n"); assert.match(before, /行号 5/);
+  state.markActivity("a", "tool");
+  const after = view.render(100).join("\n");
+  assert.equal(after.replace("· tool", "· idle"), before);
+  view.handleInput("\t"); view.handleInput("\x1b[B"); view.handleInput("\x1b[A"); view.handleInput("\t");
+  assert.equal(view.render(100).join("\n"), after);
+  view.dispose();
+});

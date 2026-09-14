@@ -17,6 +17,8 @@ for (const reason of ["fork", "startup"]) {
     const tools = new Map<string, { execute(id: string, params: Record<string, unknown>): Promise<{ details: unknown }> }>();
     let appends = 0;
     rootExtension({
+      registerCommand() {},
+      registerMessageRenderer() {},
       on(name: string, handler: (event: { reason: string }, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
       registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>): Promise<{ details: unknown }> }) { tools.set(tool.name, tool); },
       appendEntry() { appends++; },

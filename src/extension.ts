@@ -13,6 +13,8 @@ import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
+import { AgentTuiController } from "./ui/agent-tui.ts";
+import { agentToolRenderers, registerAgentMessageRenderer } from "./ui/agent-renderers.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
@@ -21,16 +23,16 @@ class RootRuntime implements AgentRuntime {
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   private readonly pending = new Map<string, (result: { delivered: boolean; observation?: RuntimeObservation; error?: string }) => void>();
   private readonly submitted = new Set<string>();
-  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation) {}
+  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined) {}
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   async start(): Promise<RuntimeObservation> { return this.observation; }
   async send(_agent: AgentRecord, message: MessageRecord) {
     this.submitted.add(message.messageId);
-    const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery };
+    const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery, fromAgentName: this.agentName(message.fromAgentId), toAgentName: this.agentName(message.toAgentId) };
     const result = new Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }>((resolve) => this.pending.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: false, details }, { triggerTurn: true, deliverAs: message.delivery });
+      this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, { triggerTurn: true, deliverAs: message.delivery });
       return await Promise.race([result, new Promise<{ delivered: false; error: string }>((resolve) => { timer = setTimeout(() => resolve({ delivered: false, error: "PI_SUBAGENT_ROOT_DELIVERY_UNKNOWN" }), 30_000); })]);
     } finally { clearTimeout(timer); this.pending.delete(message.messageId); }
   }
@@ -51,12 +53,15 @@ class RootRuntime implements AgentRuntime {
 
 /** Root owns registry/bridge; native forks expose history but cannot own the tree. */
 export default function rootExtension(pi: ExtensionAPI): void {
+  registerAgentMessageRenderer(pi);
+  const agentTui = new AgentTuiController(pi);
   let context: ExtensionContext | undefined;
   let manager: AgentManager | undefined;
   let bridge: BridgeServer | undefined;
   let owner: RootOwnerLock | undefined;
   let rootRuntime: RootRuntime | undefined;
   let rootAgentId = "";
+  const agentIdentity = () => ({ selfId: rootAgentId, agents: manager?.state.getAgents() ?? [] });
   let readOnlyFork = false;
   const requireRuntime = (readOnly = false) => {
     if (readOnlyFork && !readOnly) throw new Error("PI_SUBAGENT_FORK_READ_ONLY: fork is historical and cannot own a tree");
@@ -70,11 +75,12 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!current.state.getAgent(rootAgentId)) current.registerRoot({ agentId: rootAgentId, name: pi.getSessionName() ?? "Root", childSessionFile: sessionFile, cwd: ctx.cwd, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel });
     if (!rootRuntime) {
       const observation = { pid: process.pid, sessionFile, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() };
-      rootRuntime = new RootRuntime(pi, observation); current.setRuntime(rootAgentId, rootRuntime); current.state.markStarted(rootAgentId, observation);
+      rootRuntime = new RootRuntime(pi, observation, (id) => current.state.getAgent(id)?.name); current.setRuntime(rootAgentId, rootRuntime); current.state.markStarted(rootAgentId, observation);
     }
     return current.state.getAgent(rootAgentId)!;
   };
   const shutdown = async () => {
+    agentTui.dispose();
     let cleanupError: unknown;
     if (!readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
     try { await bridge?.close(); }
@@ -89,10 +95,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
     readOnlyFork = event.reason === "fork" || (recordedRoot !== undefined && recordedRoot !== sessionView.getSessionId());
     rootAgentId = `root_${recordedRoot ?? sessionView.getSessionId()}`;
     if (readOnlyFork) {
-      manager = new AgentManager(new ExtensionStatePort(pi, sessionView, recordedRoot ?? sessionView.getSessionId()), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } }); return;
+      manager = new AgentManager(new ExtensionStatePort(pi, sessionView, recordedRoot ?? sessionView.getSessionId()), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
+      agentTui.attach(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) return;
+    if (!rootSessionFile) { agentTui.attach(ctx, undefined, rootAgentId, false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
@@ -102,7 +109,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       if (!getProcessIdentity(process.pid)) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
       manager = new AgentManager(statePort, { create: (agent) => {
         if (agent.agentId === rootAgentId) {
-          rootRuntime = new RootRuntime(pi, { pid: process.pid, sessionFile: rootSessionFile, model: agent.model, thinkingLevel: agent.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() }); return rootRuntime;
+          rootRuntime = new RootRuntime(pi, { pid: process.pid, sessionFile: rootSessionFile, model: agent.model, thinkingLevel: agent.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() }, (id) => manager?.state.getAgent(id)?.name); return rootRuntime;
         }
         const parent = agent.parentAgentId ? manager?.state.getAgent(agent.parentAgentId) : undefined;
         const parentPid = parent?.agentId === rootAgentId ? process.pid : parent?.lastObservation?.pid;
@@ -111,6 +118,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
         return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, parentPid, parentIdentity });
       } });
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
+      agentTui.attach(ctx, manager.state, rootAgentId, false);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId;
       bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot).catch(() => { /* peer may exit during request */ }); });
     } catch (error) { await shutdown().catch(() => {}); throw error; }
@@ -126,21 +134,21 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const details = message.details as { messageId?: string } | undefined;
     if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle. Model/thinking snapshot caller defaults and remain fixed.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle. Model/thinking snapshot caller defaults and remain fixed.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await createChild(current, ctx, rootAgentId, { name: params.name, cwd: params.cwd, model: params.model ? parseModel(params.model) : modelConfig(ctx.model), thinkingLevel: params.thinking ?? ctx.thinkingLevel }, params.message));
   } });
-  pi.registerTool({ name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary.", parameters: AgentSendParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary.", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(current.accept({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
   } });
-  pi.registerTool({ name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
     const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
   } });
-  pi.registerTool({ name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants.", parameters: AgentListParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants.", parameters: AgentListParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(true); if (!readOnlyFork) ensureRoot(ctx, current); return textResult(current.state.listAgents(rootAgentId, params));
   } });
-  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not business success.", interrupt: "Clear queued input and abort a descendant turn, keeping its session and children.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
+  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not business success.", interrupt: "Clear queued input and abort a descendant turn, keeping its session and children.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action, ...params }));

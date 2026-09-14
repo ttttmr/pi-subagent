@@ -26,6 +26,8 @@ for (const appendFails of [false, true]) {
       getEntries: () => port.readEntries(),
     } } as unknown as ExtensionContext;
     rootExtension({
+      registerCommand() {},
+      registerMessageRenderer() {},
       on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
       registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>): Promise<unknown> }) { tools.set(tool.name, tool); },
       appendEntry() { if (appendFails) throw new Error("TEST_NATIVE_APPEND_FAILED"); },

@@ -2,7 +2,7 @@
 
 为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、角色框架或项目审批规则。
 
-Agent-only 改版已实现：类型检查及 76 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容和生命周期控制，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
+Agent-only 与只读 TUI 已实现：类型检查及 97 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容和生命周期控制，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
 
 ## 使用
 
@@ -40,9 +40,23 @@ pi --extension . \
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 
-生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent报告结果或阻塞。
+生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。
 
 身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`，只包含自己的 Agent ID 和 parent ID；消息正文保持原样。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
+
+## TUI 查看
+
+TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示人数、孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。来信与发送共用方向、收据和正文布局，不重复调用/结果；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
+
+输入 `/agents` 打开只读查看器：
+
+- `↑↓` 选择 Agent，`←→` 导航父子或折叠，`Enter` 进入详情，`Tab` 切换区域。
+- `1/2/3` 切换概览、消息、对话；详情中 `↑↓` 或 `PageUp/PageDown` 滚动。
+- `n/p` 翻页，`r` 刷新，`e` 展开技术信息、完整消息或对话中的工具详情。`Esc` 从详情返回树，再次按下关闭。
+
+导航键遵循 Pi 的键位配置，界面显示实际绑定。宽终端分栏，窄终端在树和详情间切换。选中 child 只是查看，不切换会话、不唤醒 Agent，也不改变模型上下文。工具结果保留调用时快照，实时状态看概览和查看器；空闲不代表成功，投递不代表已读。旧隐藏来信可在消息页查看，fork 标注历史只读。
+
+对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](docs/validation/tui.md)。
 
 ## 恢复与边界
 
@@ -64,7 +78,7 @@ pi --extension . \
 本地验证证据、原生会话和运行日志保留在 Git 忽略的 `.local/` 下，不随仓库分发。文档中的路径使用仓库相对路径或明确的占位符，不记录个人主目录、设备挂载路径、凭证或其它项目的本机配置。
 
 - [需求](docs/requirements.md) · [设计](docs/design.md) · [实施计划](docs/remove-task-plan.md) · [验证路线](docs/roadmap.md)
-- [当前实施索引](docs/implementation-plan.md) · [TUI 计划（已批准，未实现）](docs/tui-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
+- [当前实施索引](docs/implementation-plan.md) · [TUI 设计与实施记录](docs/tui-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
 - [新版验证与自审](docs/validation/agent-only.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
 
 本项目真实模型测试只允许 **`openai-codex/gpt-5.6-luna` / `high`**，核对原生实际元数据，最多同时 R/A/C 三个主体，不回退其它模型。该约束仅用于项目验证，不硬编码最终用户模型默认。

@@ -2,20 +2,22 @@
 
 用户已批准 Agent-only 改版并授权直接开发，不委派实现或评审 Agent。
 
-**已完成基线：[Agent-only 实施计划](remove-task-plan.md)。下一阶段：[Agent TUI 可观察性计划](tui-plan.md)，用户已批准，尚未实现。** TUI 仅补展示层，不改变现有 Agent-only 接口合同。本页取代旧 Task 版 P0–P5 方案。
+**已完成：[Agent-only 基线](remove-task-plan.md)与[只读 Agent TUI](tui-plan.md)。** TUI 仅补展示层，不改变现有 Agent-only 接口合同。本页取代旧 Task 版 P0 至 P5 方案。
 
 ## 当前进展
 
 - 已重写 Agent/Message core、生命周期 manager、八工具合同、RPC/桥接、原生历史读取与旧格式 projection。
 - 已加入随包 Agent coordination Skill，原生 session name 与最小 own/parent ID 注入。
-- 类型检查及 76 项确定性/原生无模型测试通过，包含恢复启动中的 suspend 竞态、深层/宽层历史截断。
+- 类型检查及 97 项确定性/原生无模型测试通过，包含恢复竞态、历史截断、状态订阅、renderer 和查看器导航。
+- TUI 三层展示使用简短英文、Self 身份和单状态；概览仅直接父子关系，无关系时隐藏。八工具使用专用模板，发送调用与结果合并为单份回执。真实 Pi 终端验收覆盖宽窄布局、来信展开、输入草稿保留、后台刷新和空状态，详见 [TUI 验证](validation/tui.md)。
 - 纯消息真实模型验证已覆盖 A/C 直连、恢复、旧 v1 会话兼容、空闲创建、控制及严格退出。保留最初恢复交流失败及后续 Skill 修订复测，详见[新版验证与自审](validation/agent-only.md)。
 - README、需求、设计与验证路线已改为当前语义。旧验证报告保留为历史，不作为新版完成依据。
 
 ## 入口
 
 - [已完成基线范围与步骤](remove-task-plan.md)
-- [已批准 TUI 设计与实施步骤](tui-plan.md)
+- [TUI 设计与实施步骤](tui-plan.md)
+- [TUI 验证与剩余边界](validation/tui.md)
 - [设计和代码导航](design.md)
 - [验证路线与硬停止条件](roadmap.md)
 - [新版验证与自审](validation/agent-only.md)

@@ -81,6 +81,11 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
 /** Native append-only entries are the sole tree registry; maps are rebuildable views. */
 export class StateCore {
   private sequence = 0;
+  private readonly listeners = new Set<() => void>();
+
+  /** Notify read-only observers after committed map updates; observer errors never affect coordination. */
+  subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  private notifyObservers(): void { for (const listener of this.listeners) try { listener(); } catch { /* UI observers do not own state transitions. */ } }
   private readonly agents = new Map<string, AgentRecord>();
   private readonly messages = new Map<string, MessageRecord>();
   private diagnostics: RestoreDiagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
@@ -132,6 +137,7 @@ export class StateCore {
       agent.activity = agent.state === "unknown" ? "unknown" : "idle";
     }
     for (const message of this.messages.values()) if (message.status === "accepted") message.status = "unknown";
+    this.notifyObservers();
     return { ...this.diagnostics };
   }
 
@@ -141,8 +147,15 @@ export class StateCore {
     return [...this.agents.values()].filter((agent) => parentAgentId === undefined || agent.parentAgentId === parentAgentId).map(clone);
   }
   getMessage(messageId: string): MessageRecord | undefined { const message = this.messages.get(messageId); return message ? clone(message) : undefined; }
-  getMessages(agentId?: string): MessageRecord[] {
-    return [...this.messages.values()].filter((message) => agentId === undefined || message.fromAgentId === agentId || message.toAgentId === agentId).map(clone);
+  getMessages(agentId?: string, page?: { offset: number; limit: number }): MessageRecord[] {
+    const messages = [...this.messages.values()].filter((message) => agentId === undefined || message.fromAgentId === agentId || message.toAgentId === agentId);
+    return (page ? messages.slice(page.offset, page.offset + page.limit) : messages).map(clone);
+  }
+  /** Count message metadata without cloning bodies for every live TUI redraw. */
+  countMessages(agentId?: string, status?: MessageRecord["status"]): number {
+    let count = 0;
+    for (const message of this.messages.values()) if ((agentId === undefined || message.fromAgentId === agentId || message.toAgentId === agentId) && (status === undefined || message.status === status)) count++;
+    return count;
   }
 
   /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
@@ -186,7 +199,7 @@ export class StateCore {
     const agent = decodeAgentRecord({ ...input, name: input.name?.trim(), agentId: input.agentId ?? this.ids.next("agent"), rootSessionId: this.port.rootSessionId, state, activity: "idle", createdAt: now, updatedAt: now }, 2);
     if (!agent) throw new StateError("AGENT_INPUT_INVALID", "name, cwd, session path, model and thinking must be valid");
     if (this.agents.has(agent.agentId)) throw new StateError("DUPLICATE_AGENT", agent.agentId);
-    this.write("agent", agent); this.agents.set(agent.agentId, clone(agent)); return clone(agent);
+    this.write("agent", agent); this.agents.set(agent.agentId, clone(agent)); this.notifyObservers(); return clone(agent);
   }
 
   acceptMessage(input: SendInput): MessageRecord {
@@ -199,7 +212,7 @@ export class StateCore {
     const message = decodeMessageRecord({ ...input, messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now }, 2);
     if (!message) throw new StateError("MESSAGE_INPUT_INVALID", "text must be 1..65536 bytes and delivery steer or followUp");
     if (this.messages.has(message.messageId)) throw new StateError("DUPLICATE_MESSAGE", message.messageId);
-    this.write("message", message); this.messages.set(message.messageId, clone(message)); return clone(message);
+    this.write("message", message); this.messages.set(message.messageId, clone(message)); this.notifyObservers(); return clone(message);
   }
 
   markMessageDelivery(messageId: string, status: MessageRecord["status"], error?: string): MessageRecord {
@@ -208,7 +221,7 @@ export class StateCore {
     // An acknowledgement is stronger than a timeout or interrupted pending request.
     if (message.status === "delivered") return clone(message);
     const updated = { ...message, status, error, updatedAt: this.clock.now() };
-    this.write("message", updated); this.messages.set(messageId, clone(updated)); return clone(updated);
+    this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
   markStarted(agentId: string, observation: RuntimeObservation): AgentRecord {
@@ -278,6 +291,6 @@ export class StateCore {
   }
   private updateAgent(agentId: string, patch: Partial<AgentRecord>): AgentRecord {
     const updated = { ...this.requireAgent(agentId), ...patch, updatedAt: this.clock.now() };
-    this.write("agent", updated); this.agents.set(agentId, clone(updated)); return clone(updated);
+    this.write("agent", updated); this.agents.set(agentId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 }
