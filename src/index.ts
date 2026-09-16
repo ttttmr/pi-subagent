@@ -1,6 +1,7 @@
 export * from "./core/types.ts";
 export * from "./core/ids.ts";
 export * from "./core/state.ts";
+export * from "./core/profiles.ts";
 export * from "./core/manager.ts";
 export * from "./native/state-store.ts";
 export * from "./native/fake-state.ts";

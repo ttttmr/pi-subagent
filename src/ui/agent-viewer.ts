@@ -124,7 +124,7 @@ export class AgentViewer implements Component {
         ...(agent.parentAgentId ? [`Parent: ${label(agent.parentAgentId)}`] : []),
         ...(agents.some((item) => item.parentAgentId === agent.agentId) ? [`Children: ${agents.filter((item) => item.parentAgentId === agent.agentId).map((child) => label(child.agentId)).join(", ")}`] : []),
         ...(agent.stopReason ? [`Stop reason: ${agent.stopReason}`] : []),
-        ...(this.expandedDetails ? [`ID: ${agent.agentId}`, ...(agent.model ? [`Model: ${agent.model.provider}/${agent.model.id}`] : []), ...(agent.thinkingLevel ? [`Thinking: ${agent.thinkingLevel}`] : []), `Cwd: ${agent.cwd}`, ...(agent.lastObservation ? [`Observed: ${agent.lastObservation.observedAt}`] : []), `Session: ${agent.childSessionFile}`] : []),
+        ...(this.expandedDetails ? [`ID: ${agent.agentId}`, ...(agent.profile ? [`Profile: ${agent.profile.name}`] : []), ...(agent.model ? [`Model: ${agent.model.provider}/${agent.model.id}`] : []), ...(agent.thinkingLevel ? [`Thinking: ${agent.thinkingLevel}`] : []), `Cwd: ${agent.cwd}`, ...(agent.lastObservation ? [`Observed: ${agent.lastObservation.observedAt}`] : []), `Session: ${agent.childSessionFile}`] : []),
       ].join("\n"));
     }
     if (this.tab === 1) {

@@ -252,8 +252,8 @@ test("widget hides unregistered and standalone agents, but shows either relation
   view.dispose();
 });
 
-test("all eight tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
-  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume"]) {
+test("all tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
+  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume", "agent_profiles"]) {
     const renderer = agentToolRenderers(name);
     for (const width of [20, 80]) {
       assertWidth(renderer.renderCall({}, theme, { expanded: false }).render(width), width);
@@ -270,6 +270,8 @@ test("all eight tool renderers tolerate partial args, old results, errors and ex
   assert.ok(long.length < 14); assert.match(long.join("\n"), /lines hidden/);
   const receipt = renderer.renderResult({ content: [], details: { fromAgentId: "a", toAgentId: "r", delivery: "followUp", status: "delivered" } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
   assert.match(receipt, /delivered/); assert.doesNotMatch(receipt, /read|success/);
+  const profiles = agentToolRenderers("agent_profiles").renderResult({ content: [], details: { profiles: [{ name: "reviewer", description: "Review code", model: "openai-codex/gpt-5.6-luna", thinking: "high" }] } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
+  assert.match(profiles, /reviewer/); assert.match(profiles, /Review code/); assert.match(profiles, /openai-codex\/gpt-5.6-luna/); assert.match(profiles, /Thinking: high/);
 });
 
 test("incoming renderer displays authenticated envelope without duplicating or changing content", () => {

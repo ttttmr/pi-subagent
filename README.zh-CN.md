@@ -2,9 +2,9 @@
 
 [English](README.md) | 简体中文
 
-为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、角色框架或项目审批规则。
+为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、工作流/审批框架或权限策略。可选的 **agent profile** 只提供模型、思考强度和系统提示，是配置，不是角色或权限边界。
 
-Agent-only 与只读 TUI 已实现：类型检查及 100 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容和生命周期控制，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
+Agent-only 与只读 TUI 已实现：类型检查及 116 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容、生命周期控制和 agent profile，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
 
 ## 使用
 
@@ -29,22 +29,34 @@ pi --extension . \
 
 > 用 agent_create 创建名为“README 检查”的子 Agent，cwd 指向目标目录，message 请它只读检查 README，并用 agent_send 向父 Agent 报告结果。保存返回的 agentId。
 
-## 八个工具
+## 九个工具
 
 | 工具 | 行为 |
 | --- | --- |
-| `agent_create({name,cwd,model?,thinking?,message?})` | name 必填，不要求唯一，同时设置原生 session 名；省略 message 创建空闲 Agent、不调用模型。模型/思考强度在创建时继承调用者快照，之后不可修改 |
+| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | name 必填，不要求唯一，同时设置原生 session 名；同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照，之后不可修改 |
+| `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
 | `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。默认 `followUp` 等接收方当前回合结束；`steer` 在 Pi 安全边界插入，不中止正在执行的工具 |
 | `agent_read({agentId,types?,cursor?,limit?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数 |
-| `agent_list({recursive?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；保留已退出记录 |
+| `agent_list({recursive?,states?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；可选 `states` 按生命周期状态筛选，默认不筛，self/parent 始终返回；保留已退出记录 |
 | `agent_status({agentId})` | 执行观察，不是工作成功或业务结果 |
 | `agent_interrupt({agentId})` | 指定后代执行 `clear_queue` + `abort`，保留进程、会话和后代；不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 
-生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。
+生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。设了 profile 的 Agent，`agent_status` 返回冻结的快照，`agent_list` 显示 profile 名。
 
-身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`，只包含自己的 Agent ID 和 parent ID；消息正文保持原样。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
+身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`；设置 profile 时追加第三行 `Agent Profile: <name>`。只包含这些标识，消息正文保持原样。root 每回合在 `before_agent_start` 追加；child 在启动时通过 `--append-system-prompt <file>` 注入，因为消息触发的回合不会触发 `before_agent_start`。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
+
+## Agent profile
+
+profile 可选且只读。使用 Pi 自己的资源目录与标准 agent markdown 格式（YAML frontmatter + body），只适配 **name（仅作选择键）、model、thinking、prompt** 的元信息，其余字段忽略。
+
+| 作用域 | Pi 目录 |
+| --- | --- |
+| 项目 | `<cwd>/.pi/agents/**/*.md`，以及从 `<cwd>` 向上到 git root 的 `.agents/agents/**/*.md` |
+| 用户 | Pi 的 agent dir 下 `agents/**/*.md`（默认 `~/.pi/agent/agents/**/*.md`，跟随 `PI_CODING_AGENT_DIR`），以及 `~/.agents/agents/**/*.md` |
+
+frontmatter 用 `name`（必填）、`description`、`model`、`thinking`，body 作为 prompt。优先级：项目 > 用户，`.pi` > `.agents`，更近的祖先 > 更远的祖先。model 只在写法为 `provider/id` 时生效，`sonnet` 之类别名忽略并改用调用者快照；thinking 只在是 Pi 支持的级别时生效。prompt 追加在子进程系统提示的身份块之前，上限 32 KiB；child 在启动时通过 `--append-system-prompt <file>` 获取 profile 提示与身份，因此消息触发的回合也能生效。profile 的 name 只是选择键：`agent_create` 始终需要自己的 name，一个 profile 可以创建多个 Agent。解析出的 model、thinking、prompt 冻结在 Agent 记录上，resume 不会重读已修改或删除的 profile 文件。profile 是配置，不是沙箱。不传 `profile` 时，`agent_create` 行为与之前完全一致。
 
 ## TUI 查看
 
@@ -65,6 +77,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
 
 - accepted 只是原生记录路径接受，delivered 是目标上下文的相关投递证据；均不代表模型处理或工作完成。未确认消息保持 unknown，不自动重放。
+- 每个 child session 存放在 root session 目录下的 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，旁边是启动时生成 `<child>.system.md`；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。
 - 子进程是与父同权的完整 Pi 会话：按同样的项目信任规则加载全部扩展、skills、prompt 模板、主题和项目上下文，并叠加受控 child 扩展与 bundled Skill；不复制父对话。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
@@ -81,6 +94,6 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 
 - [需求](docs/requirements.md) · [设计](docs/design.md) · [实施计划](docs/remove-task-plan.md) · [验证路线](docs/roadmap.md)
 - [当前实施索引](docs/implementation-plan.md) · [TUI 设计与实施记录](docs/tui-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
-- [新版验证与自审](docs/validation/agent-only.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
+- [新版验证与自审](docs/validation/agent-only.md) · [Agent profile 验证](docs/validation/profiles.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
 
 本项目真实模型测试只允许 **`openai-codex/gpt-5.6-luna` / `high`**，核对原生实际元数据，最多同时 R/A/C 三个主体，不回退其它模型。该约束仅用于项目验证，不硬编码最终用户模型默认。

@@ -61,3 +61,18 @@ test("status is a bounded execution summary rather than message history or busin
   assert.equal("latestMessage" in status, false);
   assert.equal("tasks" in status, false);
 });
+
+test("list state filter applies to children only and defaults to no filter", () => {
+  const { manager } = setup();
+  manager.state.markStopped("a", "normal");
+  assert.deepEqual(manager.state.listAgents("r").agents.map((agent) => agent.agentId), ["a"]);
+  assert.deepEqual(manager.state.listAgents("r", { states: ["stopped"] }).agents.map((agent) => agent.agentId), ["a"]);
+  assert.deepEqual(manager.state.listAgents("r", { states: ["open"] }).agents, []);
+  assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["starting"] }).agents.map((agent) => agent.agentId), ["c"]);
+  assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["stopped", "starting"] }).agents.map((agent) => agent.agentId), ["a", "c"]);
+  const headers = manager.state.listAgents("a", { states: ["closed"] });
+  assert.equal(headers.self.agentId, "a");
+  assert.equal(headers.parent?.agentId, "r");
+  assert.throws(() => manager.state.listAgents("r", { states: [] }), /QUERY_STATES_INVALID/);
+  assert.throws(() => manager.state.listAgents("r", { states: ["bogus"] }), /QUERY_STATES_INVALID/);
+});

@@ -1,9 +1,10 @@
 import { randomIds, systemClock } from "./ids.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "../native/state-store.ts";
 import type {
-  AgentActivity, AgentCreateInput, AgentRecord, Clock, IdFactory, MessageRecord,
+  AgentActivity, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
   NativeStatePort, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
+import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES } from "./types.ts";
 
 export class StateError extends Error {
   constructor(readonly code: string, message: string) {
@@ -19,6 +20,14 @@ export function agentQueryLimit(options: QueryOptions): number {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new StateError("QUERY_LIMIT_INVALID", "limit must be 1..100");
   return limit;
+}
+
+/** State filtering is opt-in; an empty or unknown list is rejected instead of silently returning nothing. */
+export function agentQueryStates(states: readonly string[]): readonly string[] {
+  if (!Array.isArray(states) || states.length === 0 || !states.every((state) => AGENT_STATES.includes(state))) {
+    throw new StateError("QUERY_STATES_INVALID", `states must be a non-empty subset of ${AGENT_STATES.join(",")}`);
+  }
+  return states;
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | undefined {
@@ -40,7 +49,7 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
   if (item.thinkingLevel !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(item.thinkingLevel))) return;
   const state = version === 1 ? (["idle", "running"].includes(String(item.status)) ? "open" : item.status) : item.state;
   const activity = version === 1 ? (item.status === "running" ? "generating" : "idle") : item.activity;
-  if (!["starting", "open", "closing", "stopped", "closed", "unknown"].includes(String(state)) ||
+  if (!AGENT_STATES.includes(String(state)) ||
     !["idle", "generating", "tool", "compacting", "retrying", "unknown"].includes(String(activity))) return;
   const name = version === 1 && item.name === undefined ? `Agent ${item.agentId}` : item.name;
   if (!validText(name, 256) || !name.trim()) return;
@@ -48,11 +57,18 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
   const observation = objectRecord(item.lastObservation);
   if (item.lastObservation !== undefined && (!observation || !validText(observation.observedAt))) return;
   if (item.closedAt !== undefined && !validText(item.closedAt)) return;
+  const profileItem = objectRecord(item.profile);
+  if (item.profile !== undefined && (!profileItem || !validText(profileItem.name, AGENT_PROFILE_NAME_MAX) ||
+    (profileItem.prompt !== undefined && !validText(profileItem.prompt, AGENT_PROFILE_PROMPT_MAX)))) return;
+  const profile: AgentProfileSnapshot | undefined = profileItem
+    ? { name: profileItem.name as string, ...(profileItem.prompt !== undefined ? { prompt: profileItem.prompt as string } : {}) }
+    : undefined;
   return {
     agentId: item.agentId, name, parentAgentId: item.parentAgentId, rootSessionId: item.rootSessionId,
     childSessionFile: item.childSessionFile, cwd: item.cwd,
     model: model ? { provider: model.provider as string, id: model.id as string } : undefined,
     thinkingLevel: item.thinkingLevel as string | undefined,
+    ...(profile ? { profile } : {}),
     state: state as AgentRecord["state"], activity: activity as AgentActivity,
     stopReason: item.stopReason as StopReason | undefined,
     createdAt: item.createdAt, updatedAt: item.updatedAt,
@@ -159,10 +175,13 @@ export class StateCore {
   }
 
   /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
-  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean } = {}) {
+  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean; states?: readonly string[] } = {}) {
     const self = this.requireAgent(callerId);
     const parent = self.parentAgentId ? this.requireAgent(self.parentAgentId) : undefined;
-    const candidates = this.getAgents().filter((agent) => agent.parentAgentId === callerId || (options.recursive && this.isAncestor(callerId, agent.agentId)));
+    const states = options.states === undefined ? undefined : new Set(agentQueryStates(options.states));
+    const candidates = this.getAgents().filter((agent) =>
+      (agent.parentAgentId === callerId || (options.recursive && this.isAncestor(callerId, agent.agentId))) &&
+      (states === undefined || states.has(agent.state)));
     const limit = agentQueryLimit(options);
     const position = options.cursor === undefined ? -1 : candidates.findIndex((agent) => agent.agentId === options.cursor);
     if (options.cursor !== undefined && position < 0) throw new StateError("QUERY_CURSOR_INVALID", options.cursor);
@@ -175,7 +194,7 @@ export class StateCore {
   }
 
   agentSummary(agent: AgentRecord) {
-    return { agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId, state: agent.state, activity: agent.activity };
+    return { agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId, state: agent.state, activity: agent.activity, ...(agent.profile ? { profile: agent.profile.name } : {}) };
   }
   agentStatus(agentId: string) {
     const agent = this.requireAgent(agentId);

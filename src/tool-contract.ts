@@ -1,12 +1,16 @@
 import { Type, type Static } from "typebox";
+import { AGENT_STATES } from "./core/types.ts";
 
 const id = Type.String({ minLength: 1 });
 const query = { cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) };
-export const AgentCreateParameters = Type.Object({ name: id, cwd: id, model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id) });
+const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
+export const AgentCreateParameters = Type.Object({ name: id, cwd: id, profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id) });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
+export const AgentProfilesParameters = Type.Object({});
+export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
 export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])) });
 export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...query });
-export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), ...query });
+export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), ...query });
 export const AgentIdParameters = Type.Object({ agentId: id });
 export function parseModel(value: string): { provider: string; id: string } {
   const slash = value.indexOf("/");
@@ -14,7 +18,10 @@ export function parseModel(value: string): { provider: string; id: string } {
   return { provider: value.slice(0, slash), id: value.slice(slash + 1) };
 }
 export function agentMessageText(senderId: string, text: string): string { return `[From Agent ${senderId}]\n${text}`; }
-export function agentIdentityText(agentId: string, parentAgentId: string | null): string { return `Your Agent ID: ${agentId}\nParent Agent ID: ${parentAgentId ?? "null"}`; }
+export function agentIdentityText(agentId: string, parentAgentId: string | null, profileName?: string): string {
+  const identity = `Your Agent ID: ${agentId}\nParent Agent ID: ${parentAgentId ?? "null"}`;
+  return profileName ? `${identity}\nAgent Profile: ${profileName}` : identity;
+}
 export function textResult<T>(value: T): { content: [{ type: "text"; text: string }]; details: T } {
   return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
 }

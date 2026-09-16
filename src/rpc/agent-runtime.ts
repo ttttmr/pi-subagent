@@ -1,10 +1,11 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
 import type { BridgeMessage } from "../bridge/protocol.ts";
 import { RpcClient } from "./client.ts";
+import { agentIdentityText } from "../tool-contract.ts";
 import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
@@ -15,6 +16,24 @@ export interface NativeProcessRuntimeOptions {
   parentIdentity: string;
   controlTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Children are driven by `sendMessage`, which does not fire `before_agent_start`,
+ * so identity and profile prompt are appended at spawn instead of per turn.
+ */
+export function childSystemPromptAdditions(agent: Pick<AgentRecord, "agentId" | "parentAgentId" | "profile">): string[] {
+  return [agent.profile?.prompt, agentIdentityText(agent.agentId, agent.parentAgentId, agent.profile?.name)].filter((value): value is string => !!value);
+}
+
+export function childSystemPromptFile(childSessionFile: string): string { return `${childSessionFile}.system.md`; }
+
+export function childRpcArgs(agent: Pick<AgentRecord, "childSessionFile" | "model" | "thinkingLevel">, options: { childExtensionPath: string; skillPath: string; systemPromptFile?: string }): string[] {
+  const args = ["--mode", "rpc", "--session", agent.childSessionFile, "--extension", options.childExtensionPath, "--skill", options.skillPath];
+  if (options.systemPromptFile) args.push("--append-system-prompt", options.systemPromptFile);
+  if (agent.model) args.push("--model", `${agent.model.provider}/${agent.model.id}`);
+  if (agent.thinkingLevel) args.push("--thinking", agent.thinkingLevel);
+  return args;
 }
 
 /** Owns one RPC process. Delivery acknowledges context, never model/business success. */
@@ -47,13 +66,15 @@ export class NativeProcessRuntime implements AgentRuntime {
       // providers), skills, prompt templates, themes, and context files all
       // load with normal discovery and project-trust rules. The bridge-facing
       // child extension and the bundled coordination skill are forced on top.
-      const args = [
-        "--mode", "rpc", "--session", agent.childSessionFile,
-        "--extension", this.options.childExtensionPath,
-        "--skill", fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)),
-      ];
-      if (agent.model) args.push("--model", `${agent.model.provider}/${agent.model.id}`);
-      if (agent.thinkingLevel) args.push("--thinking", agent.thinkingLevel);
+      // Identity and profile are appended at spawn because message-triggered
+      // turns never fire `before_agent_start`.
+      const additions = childSystemPromptAdditions(agent);
+      let systemPromptFile: string | undefined;
+      if (additions.length) {
+        systemPromptFile = childSystemPromptFile(agent.childSessionFile);
+        writeFileSync(systemPromptFile, `${additions.join("\n\n")}\n`, "utf8");
+      }
+      const args = childRpcArgs(agent, { childExtensionPath: this.options.childExtensionPath, skillPath: fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)), systemPromptFile });
       this.rpc = RpcClient.spawn({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
         ...process.env, ...this.options.env,
         PI_SUBAGENT_AGENT_ID: agent.agentId, PI_SUBAGENT_PARENT_AGENT_ID: agent.parentAgentId ?? "",

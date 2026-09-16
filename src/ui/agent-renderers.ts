@@ -87,20 +87,25 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
         const self = record(data.self), parent = record(data.parent), children = Array.isArray(data.agents) ? data.agents.map(record) : [];
         const all = [self, ...(data.parent ? [parent] : []), ...children];
         const listLabels = agentLabels(all.map((item) => ({ agentId: String(item.agentId), name: String(item.name ?? "Agent") })), String(self.agentId));
-        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
+        const states = Array.isArray(args.states) ? args.states.map(String) : [];
+        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(states.length ? [`filter · ${states.join(", ")}`] : []), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
       } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
+      else if (action === "profiles") {
+        const profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
+        body = profiles.length ? profiles.map((profile) => [agentDisplayText(profile.name), ...(profile.description ? [agentDisplayText(profile.description)] : []), ...(profile.model ? [`Model: ${agentDisplayText(profile.model)}`] : []), ...(profile.thinking ? [`Thinking: ${agentDisplayText(profile.thinking)}`] : [])].join(" · ")).join("\n") : "No profiles";
+      }
       else body = agentDisplayText(data);
     }
     const initial = action === "create" ? record(data.message) : {};
-    const heading = `${title}${action === "list" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
+    const heading = `${title}${action === "list" || action === "profiles" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
     const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
     if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with cursor"), width));
     if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));
     return lines;
   } });
   return {
-    renderCall(args: Record<string, unknown>, theme: Theme, context: RenderContext): Component {
-      const value = snapshot(context); value.args = args;
+    renderCall(args: object, theme: Theme, context: RenderContext): Component {
+      const value = snapshot(context); value.args = args as Record<string, unknown>;
       return component(value, !!context.expanded, theme);
     },
     renderResult(result: { content: unknown; details?: unknown }, options: { expanded: boolean; isPartial: boolean }, theme: Theme, context: RenderContext): Component {

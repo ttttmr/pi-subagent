@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import rootExtension from "../src/extension.ts";
 import { StateCore } from "../src/core/state.ts";
@@ -40,6 +43,34 @@ for (const reason of ["fork", "startup"]) {
     assert.equal(appends, 0);
   });
 }
+
+test("read-only fork lists compatible profiles for delegation, without owning a tree", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-subagent-fork-profiles-"));
+  try {
+    mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(dir, ".pi", "agents", "reviewer.md"), "---\nname: reviewer\nmodel: openai-codex/gpt-5.6-luna\n---\nReview without editing.\n");
+    const port = new FakeNativeStatePort({ rootSessionId: "original" });
+    new StateCore(port).registerRoot({ name: "Root", agentId: "root_original", cwd: dir, childSessionFile: "root.jsonl" });
+    const handlers = new Map<string, (event: { reason: string }, ctx: ExtensionContext) => Promise<void>>();
+    const tools = new Map<string, { execute(id: string, params: Record<string, unknown>): Promise<{ details: unknown }> }>();
+    rootExtension({
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(name: string, handler: (event: { reason: string }, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
+      registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>): Promise<{ details: unknown }> }) { tools.set(tool.name, tool); },
+      appendEntry() { throw new Error("a fork must not write"); },
+    } as unknown as ExtensionAPI);
+    const ctx = { cwd: dir, sessionManager: {
+      getSessionId: () => "fork-copy",
+      getEntries: () => port.readEntries(),
+      getSessionFile: () => { throw new Error("historical session must not acquire file ownership"); },
+    } } as unknown as ExtensionContext;
+    await handlers.get("session_start")!({ reason: "fork" }, ctx);
+    const listed = await tools.get("agent_profiles")!.execute("profiles", {});
+    assert.deepEqual((listed.details as { profiles: { name: string }[] }).profiles.map((profile) => profile.name), ["reviewer"]);
+    await handlers.get("session_shutdown")!({ reason: "shutdown" }, ctx);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("mixed recorded authorities fail closed", () => {
   const make = (root: string) => ({ type: "custom", customType: "pi-subagent.state.v1", data: { version: 1, kind: "pi-subagent-state", rootSessionId: root, sequence: 1, recordType: "diagnostic", data: {} } });

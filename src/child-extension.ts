@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentIdParameters, parseModel, agentIdentityText, agentMessageText } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
@@ -52,7 +52,6 @@ export default function childExtension(pi: ExtensionAPI): void {
   }
   const messageResults = new Map<string, (message: Extract<BridgeMessage, { type: "message_result" }>) => void>();
 
-  pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(agentId, parentAgentId)}` }));
   pi.on("session_start", async (_event, ctx) => {
     if (pi.getSessionName() !== name) pi.setSessionName(name);
     const parentLost = () => {
@@ -136,9 +135,11 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle; model and thinking inherit and remain fixed.",
+  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle.",
     parameters: AgentCreateParameters,
-    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
+    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
+  pi.registerTool({ name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Profiles are optional.", parameters: AgentProfilesParameters,
+    execute: async (_id, _params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles" }, signal) });
   pi.registerTool({ name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog.", parameters: AgentReadParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
   for (const action of ["status", "interrupt", "close", "resume"] as const) {

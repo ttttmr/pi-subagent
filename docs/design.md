@@ -12,13 +12,15 @@
 - `native/agent-history.ts`：root 注册表 + child 原生物理历史的有界投影。
 - `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/thinking/name 验证、队列控制、事件观察与退出确认。
 - `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。
-- `tool-contract.ts`、`skills/agent-coordination/`：共享八工具合同与轻量工作流说明。
+- `tool-contract.ts`、`skills/agent-coordination/`：共享九工具合同与轻量工作流说明。
 
-root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。
+root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 存放在 root session 目录下的 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。
 
 ## 身份和上下文
 
-运行时每回合追加英文两行 `Your Agent ID: <id>` / `Parent Agent ID: <id or null>`（根 parent 为 null），不追加 name/cwd/工作流。name 设置原生 session 名，恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
+运行时追加身份：root 会话用每回合 `before_agent_start`；child 的 own/parent ID 与 profile 提示由 runtime 在启动时写入文件并用 `--append-system-prompt <file>` 注入基础系统提示（消息触发的回合不会触发 `before_agent_start`，不能用逐回合钩子）。每次有 profile 时追加第三行 `Agent Profile: <name>`。name 设置原生 session 名，恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
+
+可选的 agent profile 从 Pi 自己的资源目录读取：项目 `CONFIG_DIR_NAME/agents/**/*.md`（当前 `.pi/agents`）与从 cwd 到 git root 的 `.agents/agents/**/*.md`，用户 `getAgentDir()/agents/**/*.md`（跟随 `PI_CODING_AGENT_DIR`）与 `~/.agents/agents/**/*.md`；格式为标准 agent markdown，只适配 name（仅作选择键）/model/thinking/prompt：model 仅接受 `provider/id`，thinking 仅接受 Pi 支持的级别，prompt 追加在身份块之前且上限 32 KiB，其余字段忽略。Agent 的 name 始终由调用参数给出，一个 profile 可创建多个 Agent；显式 model/thinking 覆盖 profile，初始 message 作为用户消息追加、不覆盖 profile 提示。解析结果（profile name 与 prompt）在创建时写入 `AgentRecord.profile` 快照，resume 只读快照、不重读文件；profile 是可观察配置，不是工具/文件系统权限边界，也不引入角色状态机。`agent_profiles` 只读列举 profile 元信息。
 
 子进程是与父同权的完整 Pi 会话：按正常发现与项目信任规则加载全部扩展/skills/context files，再显式叠加受控 child 扩展和 bundled Skill；本包 root 入口检测到子进程环境变量后不初始化。父对话不复制。允许宿主工具不等于安全沙箱；鉴权仍由原生 Pi 负责，不把凭证写入注册表或查询。
 

@@ -1,7 +1,8 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
+import { AGENT_STATES } from "../core/types.ts";
 import type { AgentReadType, MessageDelivery } from "../core/types.ts";
 
-export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string };
+export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
@@ -9,7 +10,7 @@ export type BridgeMessage =
   | { type: "message_result"; messageId: string; status: "accepted" | "delivered" | "failed" | "unknown"; error?: string }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
-  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume"; agentId?: string; recursive?: boolean; cursor?: string; limit?: number; types?: AgentReadType[] }
+  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; cursor?: string; limit?: number; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
   | { type: "error"; code: string; message: string };
@@ -43,13 +44,17 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
       if (typeof config !== "object" || config === null || Array.isArray(config)) return false;
       const fields = config as Record<string, unknown>;
       const model = fields.model as Record<string, unknown> | undefined;
+      const validProfile = fields.profile === undefined || (typeof fields.profile === "string" && fields.profile.trim().length > 0 && fields.profile.length <= 256);
       return id("requestId") && id("parentAgentId") && text("message", true) &&
         typeof fields.name === "string" && fields.name.trim().length > 0 && fields.name.length <= 256 &&
+        validProfile &&
         typeof fields.cwd === "string" && fields.cwd.length > 0 && fields.cwd.length <= 4096 &&
         (fields.thinkingLevel === undefined || ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(fields.thinkingLevel))) &&
-        (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) && !("tools" in fields) && !("instructions" in fields);
+        (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) &&
+        !("tools" in fields) && !("instructions" in fields);
     }
-    case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume"]) && id("agentId", item.action === "list") && bool("recursive", true) && text("cursor", true, 4096) &&
+    case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles"]) && id("agentId", item.action === "list" || item.action === "profiles") && bool("recursive", true) && text("cursor", true, 4096) &&
+      (item.states === undefined || (Array.isArray(item.states) && item.states.length > 0 && item.states.every((state) => AGENT_STATES.includes(state)))) &&
       (item.limit === undefined || (typeof item.limit === "number" && Number.isInteger(item.limit) && item.limit >= 1 && item.limit <= 100)) &&
       (item.types === undefined || (Array.isArray(item.types) && item.types.every((type) => ["user", "assistant", "agent_message", "tool_call", "tool_result", "event"].includes(type))));
     case "child_result": return id("requestId") && bool("ok") && text("error", true);

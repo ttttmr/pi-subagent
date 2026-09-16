@@ -1,9 +1,21 @@
 export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
 export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
+export const AGENT_STATES: readonly string[] = ["starting", "open", "closing", "stopped", "closed", "unknown"];
 export type StopReason = "parent_exit" | "normal" | "spawn_failed" | "close" | "unknown";
 export type MessageDelivery = "steer" | "followUp";
 export type MessageStatus = "accepted" | "delivered" | "failed" | "unknown";
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
+
+/** Bounds for the optional profile snapshot; profiles are config, not a permission boundary. */
+export const AGENT_PROFILE_NAME_MAX = 256;
+export const AGENT_PROFILE_PROMPT_MAX = 32_768;
+export const AGENT_THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Frozen at creation from a compatible profile file; `prompt` is appended to the child system prompt. */
+export interface AgentProfileSnapshot {
+  name: string;
+  prompt?: string;
+}
 
 /** Persistent identity/configuration; activity is observation, never business success. */
 export interface AgentRecord {
@@ -15,6 +27,7 @@ export interface AgentRecord {
   cwd: string;
   model?: { provider: string; id: string };
   thinkingLevel?: string;
+  profile?: AgentProfileSnapshot;
   state: AgentState;
   activity: AgentActivity;
   stopReason?: StopReason;
@@ -101,6 +114,7 @@ export interface AgentCreateInput {
   cwd: string;
   model?: { provider: string; id: string };
   thinkingLevel?: string;
+  profile?: AgentProfileSnapshot;
 }
 
 export interface SendInput {

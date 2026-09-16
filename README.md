@@ -2,9 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, role framework, or project approval policy.
+Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, workflow/approval framework, or permission policy. Optional **agent profiles** only supply a model, thinking level, and system prompt; they are configuration, not a role or permission boundary.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and 100 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, and lifecycle controls; see the [validation record](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and 116 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
 ## Usage
 
@@ -29,22 +29,34 @@ Example request:
 
 > Use agent_create to create a child named "README review", with cwd pointing to the target directory. In message, ask it to review the README without editing and report its findings to the parent with agent_send. Keep the returned agentId.
 
-## Eight tools
+## Nine tools
 
 | Tool | Behavior |
 | --- | --- |
-| `agent_create({name,cwd,model?,thinking?,message?})` | Requires a name, which need not be unique and also sets the native session name. Omit message to create an idle agent without a model call. Model and thinking settings inherit a snapshot of the caller's defaults at creation and cannot change afterward. |
+| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | `name` is always required and need not be unique; it also sets the native session name. Omit message to create an idle agent without a model call. An optional compatible profile supplies model, thinking, and system prompt. Explicit model/thinking override the profile; message is the initial task, not an override of the profile prompt. Model and thinking settings inherit a snapshot of the caller's defaults at creation and cannot change afterward. |
+| `agent_profiles({})` | Read-only metadata list of optional profiles discovered from Pi's `.pi/agents` and `.agents/agents` directories: name, description, model, thinking. Pass a listed name as `agent_create` `profile`. |
 | `agent_send({agentId,text,delivery?})` | Work, questions, replies, and reports are ordinary messages. The default `followUp` waits for the recipient's current turn to end. `steer` inserts at a Pi safe boundary without interrupting a running tool. |
 | `agent_read({agentId,types?,cursor?,limit?})` | Immediately reads a page of visible native history for self or a descendant. Types: user/assistant/agent_message/tool_call/tool_result/event. No wait parameter. |
-| `agent_list({recursive?,cursor?,limit?})` | Always includes self and the immediate parent, followed by a page of direct children or all descendants. Retains exited agents. |
+| `agent_list({recursive?,states?,cursor?,limit?})` | Always includes self and the immediate parent, followed by a page of direct children or all descendants. Optional `states` narrows the page by lifecycle state; no filter by default, and self/parent headers are always returned. Retains exited agents. |
 | `agent_status({agentId})` | Observes execution, not task success or business outcomes. |
 | `agent_interrupt({agentId})` | Runs `clear_queue` + `abort` for a descendant, retaining its process, session, and descendants. Does not undo side effects. |
 | `agent_close({agentId})` | Closes a descendant subtree, confirming each process has exited and retaining history. |
 | `agent_resume({agentId})` | Explicitly reopens a closed descendant with the same ID/session/config, without a model turn. Reopen closed ancestors first. |
 
-Lifecycle (`starting/open/closing/stopped/closed/unknown`) and activity (`idle/generating/tool/compacting/retrying/unknown`) are separate. **Idle does not mean the work succeeded.** Read ordinary assistant responses with agent_read. The coordination skill instructs children to report results or blockers to their parent with messages.
+Lifecycle (`starting/open/closing/stopped/closed/unknown`) and activity (`idle/generating/tool/compacting/retrying/unknown`) are separate. **Idle does not mean the work succeeded.** Read ordinary assistant responses with agent_read. The coordination skill instructs children to report results or blockers to their parent with messages. For a profiled agent, `agent_status` returns the frozen snapshot and `agent_list` shows the profile name.
 
-Identity prompts use two English lines: `Your Agent ID: <id>` and `Parent Agent ID: <id or null>`. They contain only the agent's own ID and parent ID; message bodies stay unchanged. Incoming message content is `[From Agent <sender-id>]` followed by the body. The authenticated runtime determines the sender, not the model. Message IDs and delivery states remain available in structured receipts and queries.
+Identity prompts use two English lines: `Your Agent ID: <id>` and `Parent Agent ID: <id or null>`. When a profile is set, a third line `Agent Profile: <name>` is appended. They contain only these identifiers; message bodies stay unchanged. The root session appends them per turn in `before_agent_start`. Children append them at spawn through `--append-system-prompt <file>`, because message-triggered turns do not fire `before_agent_start`. Incoming message content is `[From Agent <sender-id>]` followed by the body. The authenticated runtime determines the sender, not the model. Message IDs and delivery states remain available in structured receipts and queries.
+
+## Agent profiles
+
+Profiles are optional and read-only. They use Pi's own resource layout with the standard markdown agent format: YAML frontmatter plus a body. Only **name (the selector), model, thinking, and prompt** are adapted; every other field is ignored.
+
+| Scope | Pi layout |
+| --- | --- |
+| Project | `<cwd>/.pi/agents/**/*.md`, and `.agents/agents/**/*.md` from `<cwd>` up through the git root |
+| User | Pi's agent dir `agents/**/*.md` (default `~/.pi/agent/agents/**/*.md`, follows `PI_CODING_AGENT_DIR`), and `~/.agents/agents/**/*.md` |
+
+Frontmatter uses `name` (required), `description`, `model`, and `thinking`; the body is the prompt. Priority is project over user, `.pi` over `.agents`, and nearer ancestors over farther ones. A model value is used only when it is `provider/id`; aliases such as `sonnet` are ignored and the caller's snapshot applies instead. A `thinking` value is used only when it is one of Pi's levels. The prompt is appended to the child system prompt before the identity block and bounded to 32 KiB. Children receive the profile prompt and identity at spawn through `--append-system-prompt <file>`, so message-triggered turns get them even though they do not fire `before_agent_start`. The profile name is only a selector: `agent_create` always needs its own `name`, so one profile can create several agents. The resolved model, thinking, and prompt are frozen on the Agent record, so resume never re-reads a changed or deleted profile file. Profiles are configuration, not a sandbox. Without `profile`, `agent_create` behaves exactly as before.
 
 ## TUI viewer
 
@@ -67,6 +79,7 @@ History is paginated on demand, without polling session files. Native reads stil
 Reopen the original root session with Pi's native session picker. Recovery and agent_list do not start children. Sending a new message to a stopped target lazily wakes the necessary ancestors and target, retaining their IDs, sessions, and configuration. Ancestors do not take extra model turns. Sending cannot reopen a closed agent, and an unknown state prevents duplicate spawning. A fork is a read-only historical view, not a new owner of the original tree.
 
 - `accepted` means the native recording path accepted the message. `delivered` records evidence of delivery to the target context. Neither means the model processed it or completed the work. Unconfirmed messages remain `unknown` and are not automatically replayed.
+- Each child session is stored under the root session's directory in `pi-subagent/<parentAgentId>-<uuid>.jsonl`, next to the spawn-time system-prompt file `<child>.system.md`. The registry stays in the root's native custom entries; the root's owner marker sits beside the root session file.
 - The sole registry is the root's native Pi custom entries. Each child has its own native Pi session; there is no second database or relationship log. Legacy v1 Agent/Message records are projected read-only. Task history is not executed or converted into new messages, and old files are not rewritten for migration.
 - Every descendant must exit when a parent process exits. Cleanup uses core close, native RPC disconnect, and each child's watchdog, with no reaper, guardian, or daemon. A failed strict lifecycle test is reported as a failure, not made to pass by manually killing processes.
 - Children run as full Pi sessions: they load the same extensions, skills, prompt templates, themes, and project context as a normal session under the same project-trust rules, with the managed child extension and bundled skill added on top. They do not copy the parent's conversation. This is not a filesystem or permission sandbox: children retain the host user's permissions.
@@ -85,6 +98,6 @@ The detailed documents below are currently in Chinese:
 
 - [Requirements](docs/requirements.md) · [Design](docs/design.md) · [Implementation plan](docs/remove-task-plan.md) · [Validation roadmap](docs/roadmap.md)
 - [Implementation index](docs/implementation-plan.md) · [TUI design and implementation](docs/tui-plan.md) · [Pi API research](docs/pi-research.md) · [External approaches](docs/research/comparison.md)
-- [Agent-only validation and review](docs/validation/agent-only.md) · [Legacy validation record (historical)](docs/validation/implementation.md)
+- [Agent-only validation and review](docs/validation/agent-only.md) · [Agent profile validation](docs/validation/profiles.md) · [Legacy validation record (historical)](docs/validation/implementation.md)
 
 Real-model tests in this project must use **`openai-codex/gpt-5.6-luna` / `high`**, verified against actual native metadata, with at most three concurrent participants (R/A/C) and no fallback model. This is a project validation constraint, not a hardcoded model default for end users.

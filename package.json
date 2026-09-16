@@ -11,7 +11,8 @@
     "test": "node --test --experimental-transform-types test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck",
-    "validate:actual": "node --experimental-transform-types scripts/actual-model-check.mjs"
+    "validate:actual": "node --experimental-transform-types scripts/actual-model-check.mjs",
+    "validate:profile": "node --experimental-transform-types scripts/actual-profile-check.mjs"
   },
   "pi": {
     "extensions": [

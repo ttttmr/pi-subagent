@@ -9,10 +9,11 @@ There are only Agents and Messages. An Agent is a persistent Pi session, not a u
 
 ## Tools
 
-- `agent_create({name,cwd,model?,thinking?,message?})`: create a child. Omit `message` to leave it idle without a model turn. Model (`provider/id`) and thinking inherit at creation and remain fixed.
+- `agent_create({name,cwd,profile?,model?,thinking?,message?})`: create a child. `name` is always required; a profile never supplies it, so one profile can create several named Agents. `profile` is optional and supplies model, thinking, and system prompt from a Pi `.pi/agents` or `.agents/agents` markdown file. Explicit `model`/`thinking` override the profile; `message` is the initial task message, not an override of the profile prompt. Omit `message` to leave it idle. Model (`provider/id`) and thinking inherit at creation and remain fixed.
+- `agent_profiles({})`: read-only metadata list of optional profiles (name, description, model, thinking). Call it before `agent_create` when a reusable role might fit; pass a listed name as `profile`. It only lists; it does not create an Agent.
 - `agent_send({agentId,text,delivery?})`: send text to an ancestor or descendant. Default `followUp` queues after the recipient's current turn. `steer` intervenes at a safe model/tool boundary, not by aborting an executing tool. A send receipt confirms acceptance, not a completed result.
 - `agent_read({agentId,types?,cursor?,limit?})`: immediately read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Keep the returned cursor and same filter for incremental reads, including later delivery updates. Ancestor private dialog is not readable.
-- `agent_list({recursive?,cursor?,limit?})`: self and immediate parent are fixed headers; children/descendants are paged. It is caller-relative, not a global registry.
+- `agent_list({recursive?,states?,cursor?,limit?})`: self and immediate parent are fixed headers; children/descendants are paged. Optional `states` filters the page by lifecycle state (`starting/open/closing/stopped/closed/unknown`); nothing is filtered by default, and the self/parent headers are always returned. It is caller-relative, not a global registry.
 - `agent_status({agentId})`: execution observation. Parent status exposes only compact metadata.
 - `agent_interrupt({agentId})`: descendant Esc semantics—clear queued input and abort the current turn. Keep the Agent and its descendants; existing side effects are not undone.
 - `agent_close({agentId})`: close a descendant and its entire subtree. Keep history.
@@ -27,3 +28,5 @@ If you have a parent, when you have a result or blocker, **proactively use `agen
 `open` + `idle` means not currently generating, not work success. Activity can be `generating`, `tool`, `compacting`, or `retrying`. Parent loss stops descendants. Sending to a confirmed `stopped` Agent lazily wakes it and needed stopped ancestors. Sending never reopens `closed` Agents. For `unknown` state or a timed-out receipt, inspect first; do not create a replacement or retry a side effect blindly.
 
 Close children when their retained sessions are no longer needed. Interrupt is not close, and neither operation rolls back work already done. These tools coordinate local processes; they do not provide a filesystem or network sandbox.
+
+Session files are runtime-owned: each Agent's native session lives under the root session directory in `pi-subagent/`, and the tree registry lives in the root session. Refer to Agents by ID through these tools; do not create, edit, move, or delete session files.

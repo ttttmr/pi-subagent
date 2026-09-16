@@ -6,9 +6,10 @@ import { handleBridgeMessage } from "../src/extension.ts";
 import type { BridgeServer } from "../src/bridge/server.ts";
 import type { BridgeMessage } from "../src/bridge/protocol.ts";
 import { AgentManager } from "../src/core/manager.ts";
+import type { AgentProfileCatalog } from "../src/core/profiles.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 
-async function setup() {
+async function setup(catalog?: AgentProfileCatalog) {
   const manager = new AgentManager(new FakeNativeStatePort({ rootSessionId: "root" }), { create: () => ({
     async start() { return { observedAt: new Date().toISOString() }; },
     async send() { return { delivered: true }; },
@@ -23,7 +24,7 @@ async function setup() {
   const responses: BridgeMessage[] = [];
   const bridge = { getAgentId: () => "a", send: (_socket: Socket, message: BridgeMessage) => responses.push(message) } as unknown as BridgeServer;
   const request = async (message: BridgeMessage) => {
-    await handleBridgeMessage(message, {} as Socket, bridge, manager, {} as ExtensionContext, "r");
+    await handleBridgeMessage(message, {} as Socket, bridge, manager, {} as ExtensionContext, "r", catalog);
     const response = responses.pop();
     assert.equal(response?.type, "child_result");
     if (response?.type !== "child_result") throw new Error("missing response");
@@ -31,6 +32,14 @@ async function setup() {
   };
   return { manager, request };
 }
+
+test("child profile listing is read-only and uses the root catalog", async () => {
+  const catalog: AgentProfileCatalog = { list: () => [{ name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high" }], resolve: () => undefined };
+  const { request } = await setup(catalog);
+  const response = await request({ type: "child_action", requestId: "profiles", action: "profiles" });
+  assert.equal(response.ok, true);
+  assert.deepEqual((response.data as { profiles: unknown[] }).profiles, [{ name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high" }]);
+});
 
 test("child lifecycle controls cannot target self, parent or sibling", async () => {
   const { manager, request } = await setup();

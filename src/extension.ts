@@ -8,6 +8,8 @@ import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError } from "./core/state.ts";
 import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, RuntimeLifecycleEvent, RuntimeObservation } from "./core/types.ts";
+import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS } from "./core/types.ts";
+import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
@@ -15,9 +17,18 @@ import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerAgentMessageRenderer } from "./ui/agent-renderers.ts";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
+/** Profile model values that are not `provider/id` (for example the alias `sonnet`) are ignored. */
+function profileModel(value: string | undefined): { provider: string; id: string } | undefined {
+  if (!value) return undefined;
+  try { return parseModel(value); } catch { return undefined; }
+}
+/** Profile thinking values outside Pi's levels are ignored. */
+function profileThinking(value: string | undefined): string | undefined {
+  return value && AGENT_THINKING_LEVELS.includes(value) ? value : undefined;
+}
 
 class RootRuntime implements AgentRuntime {
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
@@ -64,6 +75,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   let bridge: BridgeServer | undefined;
   let owner: RootOwnerLock | undefined;
   let rootRuntime: RootRuntime | undefined;
+  let profileCatalog: AgentProfileCatalog | undefined;
   let rootAgentId = "";
   const agentIdentity = () => ({ selfId: rootAgentId, agents: manager?.state.getAgents() ?? [] });
   let readOnlyFork = false;
@@ -88,7 +100,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     let cleanupError: unknown;
     if (!readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
     try { await bridge?.close(); }
-    finally { owner?.release(); bridge = undefined; owner = undefined; manager = undefined; context = undefined; rootRuntime = undefined; }
+    finally { owner?.release(); bridge = undefined; owner = undefined; manager = undefined; context = undefined; rootRuntime = undefined; profileCatalog = undefined; }
     if (cleanupError) throw cleanupError;
   };
   pi.on("session_start", async (event, ctx) => {
@@ -98,6 +110,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
     readOnlyFork = event.reason === "fork" || (recordedRoot !== undefined && recordedRoot !== sessionView.getSessionId());
     rootAgentId = `root_${recordedRoot ?? sessionView.getSessionId()}`;
+    profileCatalog = createAgentProfileCatalog(ctx.cwd);
     if (readOnlyFork) {
       manager = new AgentManager(new ExtensionStatePort(pi, sessionView, recordedRoot ?? sessionView.getSessionId()), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
       agentTui.attach(ctx, manager.state, rootAgentId, true); return;
@@ -123,8 +136,8 @@ export default function rootExtension(pi: ExtensionAPI): void {
       } });
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
       agentTui.attach(ctx, manager.state, rootAgentId, false);
-      const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId;
-      bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot).catch(() => { /* peer may exit during request */ }); });
+      const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
+      bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog).catch(() => { /* peer may exit during request */ }); });
     } catch (error) { await shutdown().catch(() => {}); throw error; }
   });
   pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }));
@@ -138,9 +151,13 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const details = message.details as { messageId?: string } | undefined;
     if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Omit message to start idle. Model/thinking snapshot caller defaults and remain fixed.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
-    return textResult(await createChild(current, ctx, rootAgentId, { name: params.name, cwd: params.cwd, model: params.model ? parseModel(params.model) : modelConfig(ctx.model), thinkingLevel: params.thinking ?? ctx.thinkingLevel }, params.message));
+    return textResult(await createChild(current, ctx, rootAgentId, {
+      name: params.name, cwd: params.cwd, profile: params.profile,
+      ...(params.thinking ? { thinkingLevel: params.thinking } : {}),
+      ...(params.model ? { model: parseModel(params.model) } : {}),
+    }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary.", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
@@ -152,6 +169,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants.", parameters: AgentListParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(true); if (!readOnlyFork) ensureRoot(ctx, current); return textResult(current.state.listAgents(rootAgentId, params));
   } });
+  pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async () => {
+    requireRuntime(true); return textResult({ profiles: profileCatalog?.list() ?? [] });
+  } });
   for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not business success.", interrupt: "Clear queued input and abort a descendant turn, keeping its session and children.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
@@ -160,16 +180,29 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", shutdown);
 }
 
-async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string) {
+async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string) {
   const parent = current.state.getAgent(parentAgentId);
-  const created = await current.create({ ...config, parentAgentId, childSessionFile: join(ctx.sessionManager.getSessionDir(), "pi-subagent", `${parentAgentId}-${randomUUID()}.jsonl`), model: config.model ?? parent?.model, thinkingLevel: config.thinkingLevel ?? parent?.thinkingLevel });
+  const profile = config.profile === undefined ? undefined : catalog?.resolve(config.profile);
+  if (config.profile !== undefined && !profile) throw new StateError("PROFILE_NOT_FOUND", config.profile);
+  const name = config.name.trim();
+  if (!name) throw new StateError("AGENT_NAME_REQUIRED", "name is required; a profile never supplies the Agent name");
+  if (profile?.prompt && Buffer.byteLength(profile.prompt) > AGENT_PROFILE_PROMPT_MAX) throw new StateError("PROFILE_PROMPT_TOO_LARGE", profile.name);
+  const model = config.model ?? profileModel(profile?.model) ?? modelFallback ?? parent?.model;
+  const thinkingLevel = config.thinkingLevel ?? profileThinking(profile?.thinking) ?? thinkingFallback ?? parent?.thinkingLevel;
+  const created = await current.create({
+    name, cwd: config.cwd, parentAgentId,
+    childSessionFile: join(ctx.sessionManager.getSessionDir(), "pi-subagent", `${parentAgentId}-${randomUUID()}.jsonl`),
+    ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
+  });
   const message = messageText === undefined ? undefined : current.accept({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText });
   return { agent: created.agent, message };
 }
 
-async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>) {
+async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>, catalog?: AgentProfileCatalog) {
   manager.assertHealthy();
   if (message.action === "list") return manager.state.listAgents(callerId, message);
+  if (message.action === "profiles") return { profiles: catalog?.list() ?? [] };
   const targetId = message.agentId!;
   const target = manager.state.getAgent(targetId);
   if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
@@ -186,7 +219,7 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
   }
 }
 
-export async function handleBridgeMessage(message: BridgeMessage, socket: import("node:net").Socket, bridge: BridgeServer, manager: AgentManager, ctx: ExtensionContext, _rootAgentId: string): Promise<void> {
+export async function handleBridgeMessage(message: BridgeMessage, socket: import("node:net").Socket, bridge: BridgeServer, manager: AgentManager, ctx: ExtensionContext, _rootAgentId: string, catalog?: AgentProfileCatalog): Promise<void> {
   const peer = bridge.getAgentId(socket);
   if (!peer) return;
   if (message.type === "message") {
@@ -198,7 +231,7 @@ export async function handleBridgeMessage(message: BridgeMessage, socket: import
   } else if (message.type === "child_create" || message.type === "child_action") {
     if (message.type === "child_create" && peer !== message.parentAgentId) return;
     try {
-      const data = message.type === "child_create" ? await createChild(manager, ctx, peer, message.config, message.message) : await agentAction(manager, peer, message);
+      const data = message.type === "child_create" ? await createChild(manager, ctx, peer, message.config, message.message, catalog) : await agentAction(manager, peer, message, catalog);
       bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: true, data });
     } catch (error) { bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: false, error: String(error) }); }
   }
