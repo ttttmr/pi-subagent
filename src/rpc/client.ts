@@ -36,12 +36,16 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
+const STDERR_TAIL_LIMIT = 8192;
+
 export class RpcClient {
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Set<(event: RpcEvent) => void>();
   private readonly decoder: StrictJsonlDecoder<RpcResponse | RpcEvent>;
   private readonly process: ChildProcessWithoutNullStreams;
   private nextRequest = 0;
+  private stderrTail = "";
   private exitResult?: { code: number | null; signal: NodeJS.Signals | null };
 
   private constructor(private readonly options: RpcSpawnOptions) {
@@ -57,11 +61,14 @@ export class RpcClient {
     this.process.stdout.on("data", (chunk: Buffer) => this.decoder.push(chunk));
     this.process.stdout.on("end", () => this.decoder.end());
     this.process.stderr.on("data", (chunk: Buffer) => {
-      this.emit({ type: "rpc_stderr", text: chunk.toString("utf8") });
+      const text = chunk.toString("utf8");
+      this.stderrTail = (this.stderrTail + text).slice(-STDERR_TAIL_LIMIT);
+      this.emit({ type: "rpc_stderr", text });
     });
     this.process.on("exit", (code, signal) => {
       this.exitResult = { code, signal };
-      const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}`);
+      const stderr = this.stderrTail.trim();
+      const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}${stderr ? `: ${stderr.slice(-2000)}` : ""}`);
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
         pending.reject(error);
@@ -139,6 +146,18 @@ export class RpcClient {
         this.pending.delete(response.id);
         pending.resolve(response);
         return;
+      }
+    }
+    // Headless children have no user to answer dialogs; cancel them so
+    // extensions calling select/confirm/input/editor do not hang a turn.
+    if (value.type === "extension_ui_request") {
+      const request = value as RpcEvent & { id?: unknown; method?: unknown };
+      if (typeof request.id === "string" && typeof request.method === "string" && DIALOG_METHODS.has(request.method)) {
+        try {
+          this.process.stdin.write(encodeJsonl({ type: "extension_ui_response", id: request.id, cancelled: true }));
+        } catch {
+          // The process may already be gone; the exit path reports the failure.
+        }
       }
     }
     this.emit(value as RpcEvent);

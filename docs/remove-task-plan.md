@@ -34,7 +34,7 @@ Parent Agent ID: <id or null>
 
 模型可见消息正文固定为 `[From Agent <sender-id>]\n<text>`。sender 来自认证连接；Message ID、时间及连接信息只留在结构化收据，不混入可见正文。初始消息同样来自创建者。普通 assistant 输出可通过 read 观察，不自动猜测回信关系或广播。
 
-随包提供精简 Skill：工具/状态与常用流程，提醒子 Agent 得到结果或受阻时主动 agent_send 父 Agent。子进程只显式加载本插件和此 Skill（--no-skills + --skill），不复制父对话、不加载任意全局扩展/项目上下文；不宣称沙箱。
+随包提供精简 Skill：工具/状态与常用流程，提醒子 Agent 得到结果或受阻时主动 agent_send 父 Agent。子进程加载与用户一致的全部扩展/skills/项目上下文，再显式叠加本插件 child 入口与此 Skill；不复制父对话；不宣称沙箱。
 
 ## 数据与兼容
 

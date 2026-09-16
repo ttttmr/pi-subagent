@@ -67,7 +67,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 - accepted 只是原生记录路径接受，delivered 是目标上下文的相关投递证据；均不代表模型处理或工作完成。未确认消息保持 unknown，不自动重放。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。
-- 不复制父对话、不默认加载任意项目上下文/全局扩展；只显式加载受控 child 扩展与 bundled Skill。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
+- 子进程是与父同权的完整 Pi 会话：按同样的项目信任规则加载全部扩展、skills、prompt 模板、主题和项目上下文，并叠加受控 child 扩展与 bundled Skill；不复制父对话。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
 - 读取排除 hidden reasoning、原始 RPC/认证数据与 token stream；可见工具输出仍可能包含使用者自己打印的敏感文本，不能当作通用脱敏器。单页最多 100 条并截断内容；目前仍整文件读取原生历史。
 - 每棵树最多 128 个 Agent、2048 条 Message（包括保留历史）；达到上限拒绝新增，不自动删除历史。
 - child 工具的 AbortSignal 只取消本地桥接等待，不撤销 root 已接受的操作。先查询收据/历史，不盲目重试。

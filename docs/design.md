@@ -20,7 +20,7 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 
 运行时每回合追加英文两行 `Your Agent ID: <id>` / `Parent Agent ID: <id or null>`（根 parent 为 null），不追加 name/cwd/工作流。name 设置原生 session 名，恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
 
-子进程禁止自动加载扩展/skills/context files，再显式加载受控 child 扩展和 bundled Skill。父对话不复制。允许宿主工具不等于安全沙箱；鉴权仍由原生 Pi 负责，不把凭证写入注册表或查询。
+子进程是与父同权的完整 Pi 会话：按正常发现与项目信任规则加载全部扩展/skills/context files，再显式叠加受控 child 扩展和 bundled Skill；本包 root 入口检测到子进程环境变量后不初始化。父对话不复制。允许宿主工具不等于安全沙箱；鉴权仍由原生 Pi 负责，不把凭证写入注册表或查询。
 
 ## 状态与投递
 

@@ -43,11 +43,14 @@ export class NativeProcessRuntime implements AgentRuntime {
         this.delivered.get(message.messageId)?.(message);
       });
       this.expectedClose = false;
+      // Children run as full Pi sessions: user extensions (including custom
+      // providers), skills, prompt templates, themes, and context files all
+      // load with normal discovery and project-trust rules. The bridge-facing
+      // child extension and the bundled coordination skill are forced on top.
       const args = [
         "--mode", "rpc", "--session", agent.childSessionFile,
-        "--no-extensions", "--extension", this.options.childExtensionPath,
-        "--no-skills", "--skill", fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)),
-        "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve",
+        "--extension", this.options.childExtensionPath,
+        "--skill", fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)),
       ];
       if (agent.model) args.push("--model", `${agent.model.provider}/${agent.model.id}`);
       if (agent.thinkingLevel) args.push("--thinking", agent.thinkingLevel);

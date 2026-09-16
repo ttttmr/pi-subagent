@@ -53,6 +53,10 @@ class RootRuntime implements AgentRuntime {
 
 /** Root owns registry/bridge; native forks expose history but cannot own the tree. */
 export default function rootExtension(pi: ExtensionAPI): void {
+  // Spawned children load the full user environment, which includes this
+  // package's declared entry. There only the explicit child-extension.ts may
+  // provide agent tools; the root runtime must not initialize inside a child.
+  if (process.env.PI_SUBAGENT_AGENT_ID) return;
   registerAgentMessageRenderer(pi);
   const agentTui = new AgentTuiController(pi);
   let context: ExtensionContext | undefined;
