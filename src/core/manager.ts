@@ -54,7 +54,7 @@ export class AgentManager {
     return this.deliver(message, this.inputEpoch.get(input.toAgentId) ?? 0);
   }
   private async deliver(message: MessageRecord, epoch: number): Promise<MessageRecord> {
-    let result: { delivered: boolean; observation?: RuntimeObservation; error?: string };
+    let result: { delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string };
     try {
       await this.wakeChain(message.toAgentId);
       this.state.assertOpenChain(message.toAgentId);
@@ -63,7 +63,10 @@ export class AgentManager {
       result = await this.runtimeFor(agent).send(agent, message);
     } catch (error) { result = { delivered: false, error: String(error) }; }
     const rejected = result.error?.includes("AGENT_CLOSED") || result.error?.startsWith("target rejected");
-    return this.state.markMessageDelivery(message.messageId, result.delivered ? "delivered" : rejected ? "failed" : "unknown", result.error);
+    // Queued without a read acknowledgement stays accepted; only the delivered
+    // lifecycle event upgrades it. Rejections and queue failures stay hard states.
+    const status = !result.delivered ? (rejected ? "failed" : "unknown") : result.readConfirmed === false ? "accepted" : "delivered";
+    return this.state.markMessageDelivery(message.messageId, status, result.error);
   }
 
   /** Esc semantics apply to this process, not its descendants or prior side effects. */
@@ -127,7 +130,17 @@ export class AgentManager {
   private handleRuntimeEvent(agentId: string, event: RuntimeLifecycleEvent): void {
     const agent = this.requireAgent(agentId);
     if (event.type === "delivered") {
-      if (this.state.getMessage(event.messageId)?.toAgentId === agentId) this.state.markMessageDelivery(event.messageId, "delivered");
+      const message = this.state.getMessage(event.messageId);
+      if (message?.toAgentId !== agentId) return;
+      const wasDelivered = message.status === "delivered";
+      this.state.markMessageDelivery(event.messageId, "delivered");
+      // Universal read receipt: any sender gets one system message in its own
+      // session when a read upgrade lands; the fast path consumed by an
+      // in-flight send emits no event here, so it stays receipt-free.
+      if (!wasDelivered && message.fromAgentId !== agentId) {
+        try { this.runtimes.get(message.fromAgentId)?.deliverReadReceipt?.({ toAgentId: message.fromAgentId, readByAgentId: message.toAgentId, messageId: event.messageId, observedAt: event.observation.observedAt }); }
+        catch { /* receipts are best-effort bookkeeping, never lifecycle failures */ }
+      }
     } else if (event.type === "settled") {
       this.state.markActivity(agentId, "idle", event.observation);
     } else if (event.type === "activity") {

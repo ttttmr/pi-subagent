@@ -80,7 +80,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 
 用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
 
-- accepted 只是原生记录路径接受，delivered 是目标上下文的相关投递证据；均不代表模型处理或工作完成。未确认消息保持 unknown，不自动重放。
+- 消息状态分两段：`accepted` = 已发送、未读；`delivered` = 接收方会话已落盘该消息。发送带 ~5s 快路径窗口：窗口内确认的发送直接完成，未读的保持 `accepted` 直到接收方会话落盘，随后发送方在自己的会话收到一条已读回执系统消息（message id + 发送方 → 读取方，不含正文）。两个状态都不代表模型处理或工作完成。`unknown` 仅保留给重启前/中断的在途消息，不自动重放。
 - 每个 child session 存放在 root session 目录下的 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，旁边是启动时生成 `<child>.system.md`；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。

@@ -1,0 +1,41 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { RootRuntime } from "../src/extension.ts";
+import type { AgentRecord, RuntimeLifecycleEvent } from "../src/core/types.ts";
+
+function fakeAgent(): AgentRecord {
+  return { agentId: "root-test", name: "Root", parentAgentId: null, rootSessionId: "root-test", childSessionFile: "root.jsonl", cwd: "/tmp", state: "open", activity: "idle", createdAt: "t", updatedAt: "t" };
+}
+
+function message(id: string) {
+  return { messageId: id, fromAgentId: "child", toAgentId: "root-test", text: "hello", delivery: "followUp" as const, status: "accepted" as const, createdAt: "t", updatedAt: "t" };
+}
+
+test("root send finishes as confirmed when the read lands inside the fast-path window", async () => {
+  const events: RuntimeLifecycleEvent[] = [];
+  let runtime!: RootRuntime;
+  runtime = new RootRuntime({
+    sendMessage: async () => { runtime.recordDelivery("m1", { observedAt: "t" }); },
+  } as never, { observedAt: "t" }, () => "name", 1_000);
+  runtime.onLifecycleEvent((event) => events.push(event));
+  const result = await runtime.send(fakeAgent(), message("m1"));
+  assert.equal(result.delivered, true);
+  assert.equal(result.readConfirmed, undefined);
+  assert.equal(events.length, 0);
+});
+
+test("root send past the fast-path window returns queued-unread and confirms late via the delivered event", async () => {
+  const events: RuntimeLifecycleEvent[] = [];
+  const runtime = new RootRuntime({
+    sendMessage: async () => {},
+  } as never, { observedAt: "t" }, () => "name", 10);
+  runtime.onLifecycleEvent((event) => events.push(event));
+  const result = await runtime.send(fakeAgent(), message("m1"));
+  assert.equal(result.delivered, true);
+  assert.equal(result.readConfirmed, false);
+  runtime.recordDelivery("m1", { observedAt: "late" });
+  assert.deepEqual(events, [{ type: "delivered", messageId: "m1", observation: { observedAt: "late" } }]);
+  // A second late read never re-emits; the manager owns dedup from here.
+  runtime.recordDelivery("m1", { observedAt: "later" });
+  assert.equal(events.length, 1);
+});

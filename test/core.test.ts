@@ -8,16 +8,21 @@ import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 class FakeRuntime implements AgentRuntime {
   starts: string[] = [];
   sends: string[] = [];
+  receipts: { toAgentId: string; messageId: string }[] = [];
   deliver = true;
+  readConfirmed?: boolean;
+  listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
+  emit(event: RuntimeLifecycleEvent) { for (const listener of this.listeners) listener(event); }
   async start(agent: AgentRecord) {
     this.starts.push(agent.agentId);
     return { sessionFile: agent.childSessionFile, observedAt: new Date().toISOString() };
   }
   async send(_agent: AgentRecord, message: { messageId: string }) {
     this.sends.push(message.messageId);
-    return { delivered: this.deliver };
+    return { delivered: this.deliver, ...(this.readConfirmed === undefined ? {} : { readConfirmed: this.readConfirmed }) };
   }
-  onLifecycleEvent(_listener: (event: RuntimeLifecycleEvent) => void) { return () => {}; }
+  deliverReadReceipt(payload: { toAgentId: string; readByAgentId: string; messageId: string }) { this.receipts.push(payload); }
+  onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   async abort() { return { accepted: true, observedAt: new Date().toISOString() }; }
   async close() { return { exited: true, observedAt: new Date().toISOString() }; }
 }
@@ -75,6 +80,44 @@ test("delivery failure is retained and is not automatically replayed", async () 
   const input = { messageId: "m", fromAgentId: "r", toAgentId: "a", text: "uncertain" };
   assert.equal((await manager.send(input)).status, "unknown");
   await assert.rejects(manager.send(input), /DUPLICATE_MESSAGE/);
+});
+
+test("queued send stays accepted until the delivered event confirms the read", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  runtime.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "r", toAgentId: "a", text: "queued" });
+  assert.equal(message.status, "accepted");
+  runtime.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
+});
+
+test("queued send keeps accepted on timeout-free races and delivered is never downgraded", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  runtime.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "r", toAgentId: "a", text: "queued" });
+  assert.equal(message.status, "accepted");
+  // Late duplicate delivery path: delivered cannot be downgraded back to accepted.
+  assert.equal(manager.state.markMessageDelivery(message.messageId, "delivered").status, "delivered");
+  assert.equal(manager.state.markMessageDelivery(message.messageId, "accepted").status, "delivered");
+});
+
+test("universal read receipt: sender runtime is notified once on the read upgrade", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "work item" });
+  assert.equal(message.status, "accepted");
+  assert.equal(runtimes.get("a")!.receipts.length, 0);
+  runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
+  assert.deepEqual(runtimes.get("a")!.receipts, [{ toAgentId: "a", readByAgentId: "c", messageId: message.messageId, observedAt: "late" }]);
+  // Already-delivered messages never re-notify the sender.
+  runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "later" } });
+  assert.equal(runtimes.get("a")!.receipts.length, 1);
 });
 
 test("persistence precondition fails before create side effects", async () => {

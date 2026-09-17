@@ -9,6 +9,7 @@ export type BridgeMessage =
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
   | { type: "message_result"; messageId: string; status: "accepted" | "delivered" | "failed" | "unknown"; error?: string }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
+  | { type: "read_receipt"; messageId: string; toAgentId: string; readByAgentId: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
   | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; cursor?: string; limit?: number; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
@@ -39,6 +40,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
     case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "failed", "unknown"]) && text("error", true);
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
+    case "read_receipt": return id("messageId") && id("toAgentId") && id("readByAgentId") && text("observedAt");
     case "child_create": {
       const config = item.config;
       if (typeof config !== "object" || config === null || Array.isArray(config)) return false;

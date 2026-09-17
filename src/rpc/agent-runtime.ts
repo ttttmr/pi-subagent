@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
-import type { BridgeMessage } from "../bridge/protocol.ts";
+import { READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
 import { RpcClient } from "./client.ts";
 import { agentIdentityText } from "../tool-contract.ts";
 import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
@@ -16,6 +16,9 @@ export interface NativeProcessRuntimeOptions {
   parentIdentity: string;
   controlTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  /** Read-receipt hook: fired only for reads that arrive after the send settled
+   * as queued-unread; in-window confirmations resolve the send directly. */
+  readConfirmTimeoutMs?: number;
 }
 
 /**
@@ -44,7 +47,7 @@ export class NativeProcessRuntime implements AgentRuntime {
   private expectedClose = false;
   private configuration?: Pick<AgentRecord, "model" | "thinkingLevel">;
   private readonly submitted = new Set<string>();
-  private readonly delivered = new Map<string, (message: BridgeMessage) => void>();
+  private readonly waiting = new Map<string, (confirmed: boolean) => void>();
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   constructor(private readonly options: NativeProcessRuntimeOptions) {}
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void {
@@ -58,8 +61,11 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.unsubscribeBridge?.();
       this.unsubscribeBridge = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
         if (message.type !== "delivered" || !this.submitted.delete(message.messageId)) return;
+        // An in-flight send consumes the confirmation directly; a settled send
+        // gets the delivered event plus an explicit read receipt.
+        const waiter = this.waiting.get(message.messageId);
+        if (waiter) { waiter(true); return; }
         this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
-        this.delivered.get(message.messageId)?.(message);
       });
       this.expectedClose = false;
       // Children run as full Pi sessions: user extensions (including custom
@@ -89,7 +95,6 @@ export class NativeProcessRuntime implements AgentRuntime {
         if (event.type === "agent_settled") this.emit({ type: "settled", observation: this.observation(agent) });
         if (event.type === "rpc_exit") {
           this.submitted.clear();
-          for (const callback of this.delivered.values()) callback({ type: "error", code: "RPC_EXIT", message: "child RPC exited before delivery" });
           this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
         }
       });
@@ -109,28 +114,27 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
     return observation;
   }
-  async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }> {
+  async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }> {
     if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" };
     this.submitted.add(message.messageId);
     const payload = Buffer.from(JSON.stringify({ messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery }), "utf8").toString("base64url");
-    const delivered = new Promise<BridgeMessage>((resolve) => this.delivered.set(message.messageId, resolve));
+    const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const accepted = await this.rpc.request({ type: "prompt", message: `/pi_subagent_receive ${payload}` });
       if (!accepted.success) { this.submitted.delete(message.messageId); return { delivered: false, error: `target rejected: ${accepted.error ?? "message rejected"}` }; }
-      const result = await Promise.race([delivered, new Promise<BridgeMessage>((resolve) => {
-        timer = setTimeout(() => resolve({ type: "error", code: "PI_SUBAGENT_DELIVERY_UNKNOWN", message: "correlated delivery evidence timed out" }), this.options.controlTimeoutMs ?? 30_000);
-      })]);
-      if (result.type !== "delivered") return { delivered: false, error: result.type === "error" ? result.message : "PI_SUBAGENT_DELIVERY_UNKNOWN" };
-      return { delivered: true, observation: this.observation(agent, result.observedAt, result.sessionFile) };
-    } finally { clearTimeout(timer); this.delivered.delete(message.messageId); }
+      // Idle children ack within the short window and finish here; busy children
+      // queue past it and confirm via the delivered event plus a read receipt.
+      const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.options.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
+      return read ? { delivered: true as const, observation: this.observation(agent) } : { delivered: true as const, readConfirmed: false as const, observation: this.observation(agent) };
+    } catch (error) { this.submitted.delete(message.messageId); return { delivered: false, error: String(error) }; }
+    finally { clearTimeout(timer); this.waiting.delete(message.messageId); }
   }
   async abort(_agent: AgentRecord): Promise<RuntimeAbortResult> {
     if (!this.rpc || this.rpc.exited) return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" };
     try {
       const queue = await this.rpc.request({ type: "clear_queue" });
       const abort = await this.rpc.request({ type: "abort" });
-      if (queue.success && abort.success) for (const callback of this.delivered.values()) callback({ type: "error", code: "PI_SUBAGENT_DELIVERY_INTERRUPTED", message: "delivery unknown: native input interrupted before acknowledgement" });
       return { accepted: queue.success && abort.success, observedAt: new Date().toISOString(), error: queue.success && abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
     } catch (error) { return { accepted: false, observedAt: new Date().toISOString(), error: String(error) }; }
   }
@@ -146,4 +150,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     return { pid: this.rpc?.pid, connectionId: this.connectionId, sessionFile, model: this.configuration?.model ?? agent.model, thinkingLevel: this.configuration?.thinkingLevel ?? agent.thinkingLevel, observedAt };
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
+  deliverReadReceipt({ toAgentId, readByAgentId, messageId, observedAt }: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void {
+    this.options.bridge.sendToAgent(toAgentId, { type: "read_receipt", messageId, toAgentId, readByAgentId, observedAt });
+  }
 }

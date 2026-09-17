@@ -123,6 +123,21 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
   };
 }
 
+/** Read receipts are bookkeeping, not arrivals; display-only and never wake the session. */
+export function registerReadReceiptRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer("pi-subagent-read-receipt", (message, options, theme) => {
+    const details = record(message.details), content = textParts(message.content);
+    const card = new Box(1, 0, (text) => text);
+    card.addChild({ invalidate() {}, render: (width) => {
+      const lines = agentContentLines(theme.fg("dim", options.expanded ? `${content}\n${agentDisplayText(details)}` : content), width);
+      const left = Math.max(0, Math.floor((width - 1) / 2));
+      const right = Math.max(0, width - 1 - left);
+      return [...lines, theme.fg("dim", `${"─".repeat(left)}·${"─".repeat(right)}`)];
+    } });
+    return card;
+  });
+}
+
 /** Actual arrivals only; display changes never inject an additional model message. */
 export function registerAgentMessageRenderer(pi: ExtensionAPI): void {
   pi.registerMessageRenderer("pi-subagent-message", (message, options, theme) => {

@@ -72,6 +72,10 @@ export default function childExtension(pi: ExtensionAPI): void {
     bridge.onMessage((message) => {
       if (message.type === "message_result") messageResults.get(message.messageId)?.(message);
       if (message.type === "child_result") requests.get(message.requestId)?.(message);
+      if (message.type === "read_receipt" && message.toAgentId === agentId) {
+        // Display-only bookkeeping in the sender's own session; never a model turn.
+        try { pi.sendMessage({ customType: "pi-subagent-read-receipt", content: `Read receipt: message ${message.messageId} (${message.toAgentId} → ${message.readByAgentId}) was read (${message.observedAt})`, display: true, details: { messageId: message.messageId, fromAgentId: message.toAgentId, readByAgentId: message.readByAgentId, observedAt: message.observedAt } }, { triggerTurn: false }); } catch { /* best-effort */ }
+      }
     });
     await bridge.connect();
   });

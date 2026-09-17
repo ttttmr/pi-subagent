@@ -11,6 +11,10 @@ export const AGENT_PROFILE_NAME_MAX = 256;
 export const AGENT_PROFILE_PROMPT_MAX = 32_768;
 export const AGENT_THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/** Idle recipients usually flush an injected message within this window; later
+ * reads confirm via the delivered event plus an explicit read receipt. */
+export const READ_CONFIRM_TIMEOUT_MS = 5_000;
+
 /** Frozen at creation from a compatible profile file; `prompt` is appended to the child system prompt. */
 export interface AgentProfileSnapshot {
   name: string;
@@ -127,10 +131,15 @@ export interface SendInput {
 
 export interface AgentRuntime {
   start(agent: AgentRecord): Promise<RuntimeObservation>;
-  send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }>;
+  /** `delivered` means queued at the recipient; `readConfirmed: false` defers the
+   * read acknowledgement to the delivered lifecycle event. */
+  send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }>;
   abort(agent: AgentRecord): Promise<RuntimeAbortResult>;
   close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }>;
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void;
+  /** Best-effort read receipt back to the sender's own session (display-only,
+   * never a model turn); omitted senders only get the status upgrade. */
+  deliverReadReceipt?(payload: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void;
 }
 
 export interface RuntimeFactory { create(agent: AgentRecord): AgentRuntime }

@@ -8,7 +8,7 @@ import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError } from "./core/state.ts";
 import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, RuntimeLifecycleEvent, RuntimeObservation } from "./core/types.ts";
-import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS } from "./core/types.ts";
+import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
@@ -16,7 +16,7 @@ import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
-import { agentToolRenderers, registerAgentMessageRenderer } from "./ui/agent-renderers.ts";
+import { agentToolRenderers, registerAgentMessageRenderer, registerReadReceiptRenderer } from "./ui/agent-renderers.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
@@ -30,35 +30,49 @@ function profileThinking(value: string | undefined): string | undefined {
   return value && AGENT_THINKING_LEVELS.includes(value) ? value : undefined;
 }
 
-class RootRuntime implements AgentRuntime {
+export class RootRuntime implements AgentRuntime {
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
-  private readonly pending = new Map<string, (result: { delivered: boolean; observation?: RuntimeObservation; error?: string }) => void>();
   private readonly submitted = new Set<string>();
-  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined) {}
+  private readonly waiting = new Map<string, (confirmed: boolean) => void>();
+  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined, private readonly readConfirmTimeoutMs: number = READ_CONFIRM_TIMEOUT_MS) {}
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   async start(): Promise<RuntimeObservation> { return this.observation; }
   async send(_agent: AgentRecord, message: MessageRecord) {
     this.submitted.add(message.messageId);
     const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery, fromAgentName: this.agentName(message.fromAgentId), toAgentName: this.agentName(message.toAgentId) };
-    const result = new Promise<{ delivered: boolean; observation?: RuntimeObservation; error?: string }>((resolve) => this.pending.set(message.messageId, resolve));
+    const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, { triggerTurn: true, deliverAs: message.delivery });
-      return await Promise.race([result, new Promise<{ delivered: false; error: string }>((resolve) => { timer = setTimeout(() => resolve({ delivered: false, error: "PI_SUBAGENT_ROOT_DELIVERY_UNKNOWN" }), 30_000); })]);
-    } finally { clearTimeout(timer); this.pending.delete(message.messageId); }
+      await this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, { triggerTurn: true, deliverAs: message.delivery });
+      // Idle recipients flush the injection within the short window and finish
+      // here; busy recipients queue past it and confirm via the delivered event.
+      const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.readConfirmTimeoutMs); })]);
+      return read ? { delivered: true as const } : { delivered: true as const, readConfirmed: false as const };
+    } catch (error) {
+      this.submitted.delete(message.messageId);
+      return { delivered: false, error: String(error) };
+    } finally { clearTimeout(timer); this.waiting.delete(message.messageId); }
   }
   async abort() { return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_INTERRUPT_SCOPE: root uses native Esc" }; }
   async close() {
-    for (const resolve of this.pending.values()) resolve({ delivered: false, error: "PI_SUBAGENT_ROOT_STOPPED" });
-    this.pending.clear(); this.submitted.clear();
+    for (const resolve of this.waiting.values()) resolve(false);
+    this.waiting.clear(); this.submitted.clear();
     return { exited: true, observedAt: new Date().toISOString() };
   }
   recordDelivery(messageId: string, observation: RuntimeObservation): void {
     if (!this.submitted.delete(messageId)) return;
-    this.pending.get(messageId)?.({ delivered: true, observation });
+    // An in-flight send consumes the confirmation directly; a settled send gets
+    // the delivered event so the manager upgrades accepted to delivered.
+    const waiter = this.waiting.get(messageId);
+    if (waiter) { waiter(true); return; }
     this.emit({ type: "delivered", messageId, observation });
   }
   recordActivity(activity: import("./core/types.ts").AgentActivity): void { this.emit({ type: "activity", activity, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
+  deliverReadReceipt({ toAgentId, readByAgentId, messageId, observedAt }: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void {
+    try {
+      this.pi.sendMessage({ customType: "pi-subagent-read-receipt", content: `Read receipt: message ${messageId} (${toAgentId} → ${readByAgentId}) was read (${observedAt})`, display: true, details: { messageId, fromAgentId: toAgentId, readByAgentId, observedAt } }, { triggerTurn: false });
+    } catch { /* receipts are best-effort bookkeeping */ }
+  }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
 }
 
@@ -69,6 +83,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   // provide agent tools; the root runtime must not initialize inside a child.
   if (process.env.PI_SUBAGENT_AGENT_ID) return;
   registerAgentMessageRenderer(pi);
+  registerReadReceiptRenderer(pi);
   const agentTui = new AgentTuiController(pi);
   let context: ExtensionContext | undefined;
   let manager: AgentManager | undefined;

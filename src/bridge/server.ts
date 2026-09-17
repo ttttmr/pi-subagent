@@ -62,6 +62,12 @@ export class BridgeServer {
     return true;
   }
 
+  /** Targeted send to one authenticated agent connection; false when absent/gone. */
+  sendToAgent(agentId: string, message: BridgeMessage): boolean {
+    const socket = this.activeConnections.get(agentId);
+    return socket ? this.send(socket, message) : false;
+  }
+
   onMessage(handler: (message: BridgeMessage, socket: Socket) => void): () => void {
     this.handlers.add(handler);
     return () => this.handlers.delete(handler);
