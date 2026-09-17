@@ -121,6 +121,19 @@ Pi 0.85.1 的自定义消息 renderer 直接替换默认消息容器；原实现
 
 真实 Pi 无模型预览新增一个 closed 子级：`.local/tui-closed-widget-wide.txt` 显示概览只剩活跃与 stopped 子级，`.local/tui-closed-wide-hidden.txt`、`.local/tui-closed-narrow-hidden.txt` 显示 120/60 列树下 closed 默认隐藏，`.local/tui-closed-narrow-shown.txt` 显示 `c` 展开及标题状态变化。预览进程正常退出，未做模型协作验证。
 
+## 查看器状态筛选修订
+
+上轮的 `c` 只覆盖 closed 一个特例。本轮把查看器筛选一般化为三态模型：每个生命周期状态取 `any / only / hide`，语义与 `agent_list` 的 `states`（选择）和 `excludeStates`（排除）一致；单行三态不会出现“同时只选又排除”的矛盾条件。面板用 Pi 的 `SettingsList` + `getSettingsListTheme`，不另写输入处理。
+
+- `f` 打开面板，空格/回车循环当前行，`x` 清空，Esc 回树；宽屏面板占详情栏、左栏树保留以实时看到筛选效果，窄屏面板替换正文。`c` 已移除。
+- 默认值与上轮行为一致：live 会话 `closed: hide`，fork 全 `any`。标题改为 `filter · hide closed` / `filter · only closed` / `filter · all` 这类固定顺序标签。
+- 结构行规则把上轮的 closed 裁剪一般化：自身不匹配但有可见后代的节点以 dim 保留；折叠只隐藏后代，不再把有匹配的整棵子树拿走（上轮遗留的“折叠 + 隐藏 closed”组合会让节点无法从树里恢复，本轮一并修正）。
+- 改筛选条件时选中项迁移到自身、最近的匹配祖先或首个可见匹配行；节点自身状态变化时不抽走选中项；无匹配时显示 `No agents match the filter · f to change`。
+
+筛选算法拆到 `src/ui/agent-filter.ts` 的纯函数（`agentFilterSet/Mode/Matches/Label`、`agentTreeRows`、`agentFilterSelection`），与渲染分开测试。类型检查和全部 124 项测试通过（新增 5 项筛选单测，重写 1 项查看器用例），覆盖三态模型、标签枚举顺序、结构行、折叠、钉住与空结果、选中迁移。
+
+真机无模型预览（增删重复的 closed/stopped 节点）证据：`.local/tui-filter-widget.txt` 概览仍不显示 closed；`.local/tui-filter-tree-wide.txt` 默认 `filter · hide closed` 且底部提示为 `f filter`；`.local/tui-filter-panel-wide.txt` 宽屏面板与左栏树共存；`.local/tui-filter-panel-cycled.txt`、`.local/tui-filter-panel-only.txt` 证明循环 `hide→any→only` 后标题与树同步变化、选中项迁移到唯一的 closed 匹配；`.local/tui-filter-cleared.txt` 为 `x` 清空；`.local/tui-filter-panel-narrow.txt`、`.local/tui-filter-tree-narrow.txt` 为 60 列下面板与树的切换。预览进程正常退出，本轮只发送 UI 按键，没有模型调用。
+
 ## 保留的边界
 
 - 实机渲染证据来自终端文本与 ANSI 捕获，不包含跨终端应用、Linux 或所有自定义主题的视觉验收。

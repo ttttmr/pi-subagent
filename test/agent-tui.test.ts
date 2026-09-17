@@ -349,25 +349,48 @@ test("viewer navigates tree, narrow details, messages and missing history withou
   const count = redraws; state.markStarted("a", { observedAt: "now" }); assert.equal(redraws, count);
 });
 
-test("viewer hides closed subtrees by default, toggles them with c and keeps the selection reachable", () => {
+test("viewer filters by state through the panel, keeps matches reachable and reports an empty result", () => {
   const { state, child } = fixture();
   child("a", "root_test", "Closed worker"); child("b", "a", "Closed grandchild");
-  child("open", "root_test", "Live worker");
-  child("parent", "root_test", "Closed parent"); child("live", "parent", "Live descendant");
-  state.markClosed("a"); state.markClosed("b"); state.markClosed("parent");
-  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
-  const tree = () => { const lines = view.render(80); assertWidth(lines, 80); return lines.join("\n"); };
-  assert.match(tree(), /Live worker/); assert.doesNotMatch(tree(), /Closed worker|Closed grandchild/); assert.match(tree(), /Agents · closed hidden/);
-  // A closed node survives only while it still leads to a visible agent.
-  assert.match(tree(), /Closed parent · closed/); assert.match(tree(), /Live descendant/);
-  view.handleInput("c");
-  assert.match(tree(), /Closed worker · closed/); assert.match(tree(), /Closed grandchild · closed/); assert.match(tree(), /Agents · closed shown/);
-  view.handleInput("\x1b[B"); // select the closed worker in the expanded tree
-  view.handleInput("c");
-  const pinned = tree();
-  assert.match(pinned, /Closed worker · closed/); assert.doesNotMatch(pinned, /Closed grandchild/); assert.match(pinned, /Agents · closed hidden/);
-  view.handleInput("c");
-  assert.match(tree(), /Closed grandchild · closed/);
+  child("live", "root_test", "Live worker"); child("idle", "root_test", "Stopped worker");
+  child("mid", "root_test", "Closed parent"); child("under", "mid", "Live descendant");
+  state.markClosed("a"); state.markClosed("b"); state.markClosed("mid"); state.markStopped("idle", "normal");
+  const roles: [string, string][] = [];
+  const recording = { fg: (role: string, text: string) => { roles.push([role, text]); return text; }, bg: (_role: string, text: string) => text } as Theme;
+  let closed = 0;
+  const view = new AgentViewer(state, "root_test", false, recording, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => closed++);
+  const text = (width = 80) => { const lines = view.render(width); assertWidth(lines, width); return lines.join("\n"); };
+  const roleOf = (label: string) => roles.filter(([, line]) => line.includes(label)).map(([role]) => role);
+  // Default filter hides closed; a hidden state survives only as dim context for a visible descendant.
+  const tree = text();
+  assert.match(tree, /filter · hide closed/); assert.match(tree, /Live worker/); assert.match(tree, /Stopped worker/);
+  assert.match(tree, /Closed parent/); assert.match(tree, /Live descendant/); assert.doesNotMatch(tree, /Closed worker|Closed grandchild/);
+  assert.deepEqual(roleOf("Closed parent"), ["dim"]); assert.deepEqual(roleOf("Live descendant"), []);
+  // f opens the panel; space cycles the closed row from hide to any, revealing every state again.
+  view.handleInput("f");
+  assert.match(text(120), /\[Filter\]/); assert.match(text(120), /Enter\/Space to change · Esc to cancel/);
+  for (let index = 0; index < 4; index++) view.handleInput("\x1b[B"); // starting → closed
+  view.handleInput(" ");
+  assert.match(text(120), /filter · all/); assert.match(text(120), /Closed worker · closed/);
+  // only closed: the selection moves to the first match and unrelated states disappear.
+  view.handleInput(" ");
+  const onlyClosed = text(120);
+  assert.match(onlyClosed, /filter · only closed/); assert.match(onlyClosed, /›\s+└ Closed worker/);
+  assert.doesNotMatch(onlyClosed, /Live worker|Stopped worker|Live descendant/);
+  // x clears every row; Esc returns focus to the tree without closing the viewer.
+  view.handleInput("x");
+  assert.match(text(120), /filter · all/); assert.match(text(120), /Live worker/);
+  view.handleInput("\x1b"); assert.doesNotMatch(text(), /\[Filter\]/);
+  // Hiding every state leaves an explicit empty state instead of a blank tree.
+  view.handleInput("f");
+  for (let index = 0; index < 6; index++) { view.handleInput(" "); view.handleInput(" "); view.handleInput("\x1b[B"); }
+  view.handleInput("\x1b");
+  assert.match(text(), /No agents match the filter · f to change/);
+  assert.doesNotMatch(text(), /Live worker|Closed worker/);
+  // The panel restores the tree, and closing it never closed the viewer.
+  view.handleInput("f"); view.handleInput("x"); view.handleInput("\x1b");
+  assert.match(text(), /Live worker/); assert.match(text(), /Closed worker/);
+  assert.equal(closed, 0);
   view.dispose();
 });
 

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, workflow/approval framework, or permission policy. Optional **agent profiles** only supply a model, thinking level, and system prompt; they are configuration, not a role or permission boundary.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and 116 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and 124 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
 ## Usage
 
@@ -68,9 +68,11 @@ Enter `/agents` to open the read-only viewer:
 
 - `↑↓` selects an agent, `←→` navigates or collapses parent/child relationships, `Enter` opens details, and `Tab` switches focus.
 - `1/2/3` switches between Info, Messages, and History. In details, `↑↓` or `PageUp/PageDown` scrolls.
-- `n/p` changes pages, `r` reloads history, and `e` expands technical fields, full messages, or history tool details. `c` shows or hides closed agents in the tree. `Esc` returns from details to the tree; press it again to close.
+- `n/p` changes pages, `r` reloads history, and `e` expands technical fields, full messages, or history tool details. `f` opens the state filter. `Esc` returns from details to the tree; press it again to close.
 
-The tree hides closed agents by default and the title reports `closed hidden` or `closed shown`. A closed node still appears while it is selected or while it holds a visible descendant, so pruning never removes the selected context or hides a reachable agent. Forks start with closed agents shown, because a fork can be entirely closed.
+`f` opens a filter panel over the detail column (narrow terminals replace the body) with one tri-state row per lifecycle state: `any`, `only`, or `hide`. Space or Enter cycles the selected row, `x` clears every row, and `Esc` returns to the tree. The semantics match `agent_list`'s `states` and `excludeStates`, so `only` selects states and `hide` drops them; a single row cannot express both at once. Live sessions start at `hide closed`, and forks start unfiltered because a fork can be entirely closed. The title always reports the filter (`filter · hide closed`, `filter · all`).
+
+Filtering prunes the tree and nothing else. A non-matching node stays as dim context while it still holds a visible descendant, so `only` filters never orphan a match, and collapsing hides descendants rather than a whole matching subtree. Changing the filter moves the selection to itself, its nearest matching ancestor, or the first visible match, so the tree shows exactly the filter result; a node that changes state under the selection stays visible until the selection moves. When nothing matches, the tree reports `No agents match the filter · f to change` and the detail panes still work. Filters live with the open viewer: no persistence and no effect on tool calls.
 
 Navigation follows Pi's keybindings, and the viewer shows the actual bindings. Wide terminals use two columns; narrow terminals switch between tree and details. Selecting a child only changes what you view. It does not switch sessions, wake the agent, or change model context. Tool output retains its call-time snapshot; use the overview and viewer for live state. Idle is not success, and delivery is not a read receipt. Older hidden arrivals are available on the Messages tab. Forks are marked as read-only history.
 
