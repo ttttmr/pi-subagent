@@ -100,3 +100,37 @@ test("same root owner is rejected without stale-owner takeover", async () => {
   two.acquire(); two.release();
   await rm(dir, { recursive: true, force: true });
 });
+
+test("dead or replaced owner markers are reclaimed on resume", async () => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { RootOwnerLock } = await import("../src/native/root-owner.ts");
+  const { getProcessIdentity } = await import("../src/lifecycle/process-identity.ts");
+  const dir = await mkdtemp(join("/tmp", "pi-subagent-owner-stale-"));
+  const path = join(dir, "root.owner");
+  const marker = (pid: number, pidIdentity?: string) => `${JSON.stringify({ pid, rootSessionId: "root", connectionId: "old", pidIdentity })}\n`;
+  let deadPid = 500_000;
+  while (getProcessIdentity(deadPid) !== undefined) deadPid++;
+  try {
+    // Owner PID no longer exists: the leftover marker is reclaimed.
+    await writeFile(path, marker(deadPid));
+    const resumed = new RootOwnerLock(path, { pid: process.pid, rootSessionId: "root", connectionId: "new" });
+    resumed.acquire();
+    resumed.release();
+    // A reused PID now runs a different process identity: also reclaimed.
+    await writeFile(path, marker(process.pid, "identity-that-is-not-ours"));
+    resumed.acquire();
+    resumed.release();
+    // A live owner with a matching identity still conflicts.
+    await writeFile(path, marker(process.pid, getProcessIdentity(process.pid)));
+    assert.throws(() => resumed.acquire(), /ROOT_OWNER_CONFLICT/);
+    // Legacy markers without an identity cannot prove staleness: conflict.
+    await writeFile(path, `${JSON.stringify({ pid: process.pid, rootSessionId: "root", connectionId: "old" })}\n`);
+    assert.throws(() => resumed.acquire(), /ROOT_OWNER_CONFLICT/);
+    // A malformed marker inside the mid-write window is left untouched.
+    await writeFile(path, "{");
+    assert.throws(() => resumed.acquire(), /ROOT_OWNER_CONFLICT/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -79,6 +79,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
   let rootAgentId = "";
   const agentIdentity = () => ({ selfId: rootAgentId, agents: manager?.state.getAgents() ?? [] });
   let readOnlyFork = false;
+  // session_shutdown is skipped by kills and some quit paths; exit still runs
+  // for every termination except SIGKILL, so markers stop outliving owners.
+  process.on("exit", () => owner?.release());
   const requireRuntime = (readOnly = false) => {
     if (readOnlyFork && !readOnly) throw new Error("PI_SUBAGENT_FORK_READ_ONLY: fork is historical and cannot own a tree");
     if (!context || !manager) throw new Error("PI_SUBAGENT_SESSION_NOT_STARTED");
