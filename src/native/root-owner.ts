@@ -56,29 +56,39 @@ export class RootOwnerLock {
    * inside the mid-write window of a concurrent acquisition.
    */
   private reclaimStaleOwner(): boolean {
+    let raw: string;
+    try { raw = readFileSync(this.lockPath, "utf8"); } catch { return true; }
     let marker: Partial<OwnerMarker> | undefined;
     try {
-      const record: unknown = JSON.parse(readFileSync(this.lockPath, "utf8"));
+      const record: unknown = JSON.parse(raw);
       if (typeof record === "object" && record !== null) marker = record as Partial<OwnerMarker>;
-    } catch { /* unreadable markers are judged by age below */ }
+    } catch { /* malformed markers are judged by age below */ }
     const pid = marker?.pid;
+    let stale: boolean;
     if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) {
       const liveIdentity = getProcessIdentity(pid);
-      if (liveIdentity !== undefined && (typeof marker?.pidIdentity !== "string" || liveIdentity === marker.pidIdentity)) return false;
-      try { unlinkSync(this.lockPath); return true; } catch { return false; }
+      stale = liveIdentity === undefined || (typeof marker?.pidIdentity === "string" && liveIdentity !== marker.pidIdentity);
+    } else {
+      try { stale = Date.now() - statSync(this.lockPath).mtimeMs >= STALE_MARKER_GRACE_MS; }
+      catch { return true; }
     }
-    try {
-      if (Date.now() - statSync(this.lockPath).mtimeMs < STALE_MARKER_GRACE_MS) return false;
-      unlinkSync(this.lockPath);
-      return true;
-    } catch { return false; }
+    if (!stale) return false;
+    // connectionId is unique per acquisition, so identical bytes still name
+    // the marker just judged stale; a swapped-in live marker is never removed.
+    try { if (readFileSync(this.lockPath, "utf8") !== raw) return false; } catch { return true; }
+    try { unlinkSync(this.lockPath); return true; } catch { return false; }
   }
 
   release(): void {
     if (!this.held) return;
-    if (this.fd !== undefined) closeSync(this.fd);
+    if (this.fd !== undefined) try { closeSync(this.fd); } catch { /* exit-path teardown must not throw */ }
     this.fd = undefined;
-    try { unlinkSync(this.lockPath); } catch { /* keep release idempotent */ }
+    // A marker swapped under this owner (residual reclaim race, external
+    // cleanup) belongs to its new owner; remove only this generation's.
+    try {
+      const record: unknown = JSON.parse(readFileSync(this.lockPath, "utf8"));
+      if (typeof record === "object" && record !== null && (record as Partial<OwnerMarker>).connectionId === this.owner.connectionId) unlinkSync(this.lockPath);
+    } catch { /* keep release idempotent */ }
     this.held = false;
   }
 }

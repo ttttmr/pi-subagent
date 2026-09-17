@@ -102,7 +102,7 @@ test("same root owner is rejected without stale-owner takeover", async () => {
 });
 
 test("dead or replaced owner markers are reclaimed on resume", async () => {
-  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { mkdtemp, readFile, rm, writeFile } = await import("node:fs/promises");
   const { join } = await import("node:path");
   const { RootOwnerLock } = await import("../src/native/root-owner.ts");
   const { getProcessIdentity } = await import("../src/lifecycle/process-identity.ts");
@@ -130,6 +130,13 @@ test("dead or replaced owner markers are reclaimed on resume", async () => {
     // A malformed marker inside the mid-write window is left untouched.
     await writeFile(path, "{");
     assert.throws(() => resumed.acquire(), /ROOT_OWNER_CONFLICT/);
+    // release removes only this generation's marker, never a swapped-in one.
+    await rm(path);
+    resumed.acquire();
+    const foreign = `${JSON.stringify({ pid: process.pid, rootSessionId: "root", connectionId: "foreign", pidIdentity: "x" })}\n`;
+    await writeFile(path, foreign);
+    resumed.release();
+    assert.equal(await readFile(path, "utf8"), foreign);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -56,6 +56,6 @@ read 即时返回六类记录：user、assistant 可见文本、agent_message �
 
 ## 权威、错误与验证边界
 
-原 root ID/path 决定权威，fork 只读不接管。独占 owner 冲突拒绝启动；崩溃残留标记不自动抢占。持久化生命周期错误 sticky fail-closed，但退出仍尽力处理所有拥有进程。
+原 root ID/path 决定权威，fork 只读不接管。独占 owner 冲突拒绝启动；残留标记仅在 owner 可证明消亡（pid 不存在或 pidIdentity 不符）或标记损坏且过龄时回收，活 owner 与不可验证标记保持冲突。持久化生命周期错误 sticky fail-closed，但退出仍尽力处理所有拥有进程。
 
 资源上限为每树 128 个 Agent 和 2048 条 Message（包括历史记录）；达到上限拒绝新增，不做自动淘汰。UDS/stdio 无跨进程事务，原生 append 无 fsync；不保证掉电耐久、exactly-once 或模型业务正确性。严格退出 oracle <=3 秒，不允许观察者补杀后代制造通过。四进程与 Linux 缺口保留，验证见[路线](roadmap.md)。
