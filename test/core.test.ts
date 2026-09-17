@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AgentManager } from "../src/core/manager.ts";
 import { StateError } from "../src/core/state.ts";
-import type { AgentRecord, AgentRuntime, RuntimeLifecycleEvent } from "../src/core/types.ts";
+import type { AgentRecord, AgentRuntime, OutcomeReceipt, RuntimeLifecycleEvent } from "../src/core/types.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 
 class FakeRuntime implements AgentRuntime {
   starts: string[] = [];
   sends: string[] = [];
-  receipts: { toAgentId: string; messageId: string }[] = [];
+  receipts: OutcomeReceipt[] = [];
   deliver = true;
   readConfirmed?: boolean;
+  sendError?: string;
   listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   emit(event: RuntimeLifecycleEvent) { for (const listener of this.listeners) listener(event); }
   async start(agent: AgentRecord) {
@@ -19,9 +20,10 @@ class FakeRuntime implements AgentRuntime {
   }
   async send(_agent: AgentRecord, message: { messageId: string }) {
     this.sends.push(message.messageId);
+    if (this.sendError) return { delivered: false, error: this.sendError };
     return { delivered: this.deliver, ...(this.readConfirmed === undefined ? {} : { readConfirmed: this.readConfirmed }) };
   }
-  deliverReadReceipt(payload: { toAgentId: string; readByAgentId: string; messageId: string }) { this.receipts.push(payload); }
+  deliverOutcomeReceipt(receipt: OutcomeReceipt) { this.receipts.push(receipt); }
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   async abort() { return { accepted: true, observedAt: new Date().toISOString() }; }
   async close() { return { exited: true, observedAt: new Date().toISOString() }; }
@@ -114,10 +116,85 @@ test("universal read receipt: sender runtime is notified once on the read upgrad
   assert.equal(runtimes.get("a")!.receipts.length, 0);
   runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
   assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
-  assert.deepEqual(runtimes.get("a")!.receipts, [{ toAgentId: "a", readByAgentId: "c", messageId: message.messageId, observedAt: "late" }]);
+  assert.deepEqual(runtimes.get("a")!.receipts, [{ toAgentId: "a", peerAgentId: "c", messageId: message.messageId, outcome: "delivered", observedAt: "late", senderName: "a", peerName: "c" }]);
   // Already-delivered messages never re-notify the sender.
   runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "later" } });
   assert.equal(runtimes.get("a")!.receipts.length, 1);
+});
+
+test("interrupt drops queued messages and notifies the sender once", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  assert.equal(message.status, "accepted");
+  await manager.interrupt("c");
+  const dropped = manager.state.getMessage(message.messageId);
+  assert.equal(dropped?.status, "dropped");
+  assert.equal(dropped?.error, "PI_SUBAGENT_DROPPED: reader-interrupted");
+  assert.deepEqual(runtimes.get("a")!.receipts.map((receipt) => ({ ...receipt, observedAt: undefined })), [
+    { toAgentId: "a", peerAgentId: "c", messageId: message.messageId, outcome: "dropped", observedAt: undefined, senderName: "a", peerName: "c", error: "PI_SUBAGENT_DROPPED: reader-interrupted" },
+  ]);
+});
+
+test("close drops queued messages for a confirmed closed Agent", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  assert.equal(message.status, "accepted");
+  await manager.close("c");
+  const dropped = manager.state.getMessage(message.messageId);
+  assert.equal(dropped?.status, "dropped");
+  assert.equal(dropped?.error, "PI_SUBAGENT_DROPPED: reader-closed");
+  assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "dropped");
+});
+
+test("a runtime exit drops queued messages for that recipient", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  runtimes.get("c")!.emit({ type: "exit", reason: "normal", observation: { observedAt: "exit" } });
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "dropped");
+  assert.equal(manager.state.getMessage(message.messageId)?.error, "PI_SUBAGENT_DROPPED: reader-exited");
+  assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "dropped");
+});
+
+test("a read that lands after an interrupt drop still upgrades to delivered", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  await manager.interrupt("c");
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "dropped");
+  // The recipient flushed the message before the queue was cleared: the read wins.
+  runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
+  assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "delivered");
+});
+
+test("a rejected send is returned inline and never becomes a receipt", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.sendError = "target rejected: closed";
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "rejected" });
+  assert.equal(message.status, "failed");
+  assert.equal(runtimes.get("a")!.receipts.length, 0);
+});
+
+test("restore keeps definite outcomes and only flips accepted to unknown", async () => {
+  const { manager, port, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  const dropped = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  await manager.interrupt("c");
+  assert.equal(manager.state.getMessage(dropped.messageId)?.status, "dropped");
+  const accepted = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "still queued" });
+  assert.equal(accepted.status, "accepted");
+  const restored = new AgentManager(port, { create() { throw new Error("restore must not spawn"); } });
+  assert.equal(restored.state.getMessage(dropped.messageId)?.status, "dropped");
+  assert.equal(restored.state.getMessage(accepted.messageId)?.status, "unknown");
 });
 
 test("persistence precondition fails before create side effects", async () => {

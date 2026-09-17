@@ -28,17 +28,17 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 
 Agent `state`：starting/open/closing/stopped/closed/unknown。
 `activity`：idle/generating/tool/compacting/retrying/unknown。
-Message `status`：accepted/delivered/failed/unknown。
+Message `status`：accepted/delivered/dropped/failed/unknown。
 
 创建记录先写入，再启动并验证实际配置。无初始 message 不触发模型；有初始消息按普通 send 投递。配置在创建时快照，不存在后续 configure/assign。
 
-send 先追加 accepted，再异步唤醒/投递，不持有跨原生 I/O 的全局锁。Pi 接受命令不等于 delivered；目标上下文 message hook 用 Message ID 提供相关证据。代次隔离避免旧连接回执污染新 runtime；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
+send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted；终态 delivered/dropped/failed 只能前进不能倒退（delivered 最强）。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（interrupt/close/exit/spawn_failed）时，其名下仍 accepted 的入站消息记为 dropped。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；代次隔离避免旧连接回执污染新 runtime；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
 ## 生命周期
 
-interrupt 对一个后代执行 clear_queue + abort，并使尚未提交的旧输入失效；保留身份、会话、进程及后代。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
+interrupt 对一个后代执行 clear_queue + abort，并使尚未提交的旧输入失效，排队未读的入站消息记为 dropped；保留身份、会话、进程及后代。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
 
 close 先标记整棵后代树 closing，等待启动边界，逐进程确认退出后标记 closed；退出不能证明则 unknown。即使 beginClose 写入失败，也必须按先前持有的后代快照尝试 teardown，随后报告持久化失败。
 

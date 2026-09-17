@@ -2,7 +2,7 @@ import { randomIds, systemClock } from "./ids.ts";
 import { StateCore, StateError } from "./state.ts";
 import type {
   AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
-  RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, NativeStatePort,
+  OutcomeReceipt, RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, NativeStatePort,
 } from "./types.ts";
 
 /** Synchronous state transitions never hold a global lock across native runtime I/O. */
@@ -38,15 +38,6 @@ export class AgentManager {
     return { agent: this.requireAgent(agent.agentId), observation: this.requireAgent(agent.agentId).lastObservation! };
   }
 
-  /** Persist acceptance before any delivery; callers never await the recipient's model turn. */
-  accept(input: SendInput): MessageRecord {
-    this.assertHealthy();
-    if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
-    const message = this.state.acceptMessage(input);
-    const epoch = this.inputEpoch.get(input.toAgentId) ?? 0;
-    void this.deliver(message, epoch).catch((error: unknown) => { this.recordLifecycleFailure(error); });
-    return message;
-  }
   async send(input: SendInput): Promise<MessageRecord> {
     this.assertHealthy();
     if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
@@ -81,7 +72,7 @@ export class AgentManager {
       this.state.assertOpenChain(agentId);
       const runtime = this.runtimes.get(agentId);
       const result = runtime ? await runtime.abort(this.requireAgent(agentId)) : { accepted: true, observedAt: new Date().toISOString() };
-      if (result.accepted) this.state.markActivity(agentId, "idle");
+      if (result.accepted) { this.state.markActivity(agentId, "idle"); this.dropUndeliveredInbound(agentId, "reader-interrupted"); }
       return { agent: this.requireAgent(agentId), ...result };
     } finally { this.interrupts.delete(agentId); }
   }
@@ -112,7 +103,10 @@ export class AgentManager {
         if (!result.exited) {
           this.state.markCloseUnconfirmed(agent.agentId, { ...agent.lastObservation, observedAt: result.observedAt });
           unconfirmed.push(agent.agentId);
-        } else this.state.markClosed(agent.agentId, { ...agent.lastObservation, observedAt: result.observedAt });
+        } else {
+          this.state.markClosed(agent.agentId, { ...agent.lastObservation, observedAt: result.observedAt });
+          this.dropUndeliveredInbound(agent.agentId, "reader-closed");
+        }
       } catch (error) { failures.push(error); }
       finally { if (result.exited && this.runtimes.get(agent.agentId) === runtime) this.runtimes.delete(agent.agentId); }
     }
@@ -125,7 +119,9 @@ export class AgentManager {
   }
 
   stop(agentId: string, reason: Parameters<StateCore["markStopped"]>[1], observation?: RuntimeObservation): void {
-    if (this.state.getAgent(agentId)) this.state.markStopped(agentId, reason, observation);
+    if (!this.state.getAgent(agentId)) return;
+    this.state.markStopped(agentId, reason, observation);
+    this.dropUndeliveredInbound(agentId, "reader-exited");
   }
   private handleRuntimeEvent(agentId: string, event: RuntimeLifecycleEvent): void {
     const agent = this.requireAgent(agentId);
@@ -134,24 +130,38 @@ export class AgentManager {
       if (message?.toAgentId !== agentId) return;
       const wasDelivered = message.status === "delivered";
       this.state.markMessageDelivery(event.messageId, "delivered");
-      // Universal read receipt: any sender gets one system message in its own
-      // session when a read upgrade lands; the fast path consumed by an
-      // in-flight send emits no event here, so it stays receipt-free.
-      if (!wasDelivered && message.fromAgentId !== agentId) {
-        try { this.runtimes.get(message.fromAgentId)?.deliverReadReceipt?.({ toAgentId: message.fromAgentId, readByAgentId: message.toAgentId, messageId: event.messageId, observedAt: event.observation.observedAt }); }
-        catch { /* receipts are best-effort bookkeeping, never lifecycle failures */ }
-      }
+      // A read that arrives after the send settled upgrades any pending outcome and
+      // notifies the sender once; an in-window read is consumed by the send itself
+      // and emits no event here, so it stays receipt-free.
+      if (!wasDelivered) this.notifyOutcome(message, "delivered", event.observation.observedAt);
     } else if (event.type === "settled") {
       this.state.markActivity(agentId, "idle", event.observation);
     } else if (event.type === "activity") {
       this.state.markActivity(agentId, event.activity, event.observation);
     } else {
       if (agent.state === "closing" || agent.state === "closed") return;
-      try { this.state.markStopped(agentId, event.reason, event.observation); }
+      try { this.state.markStopped(agentId, event.reason, event.observation); this.dropUndeliveredInbound(agentId, "reader-exited"); }
       finally {
         this.runtimes.delete(agentId);
         for (const child of this.state.getAgents(agentId)) void this.stopDescendants(child.agentId).catch((error: unknown) => { this.recordLifecycleFailure(error); });
       }
+    }
+  }
+
+  /** Push one terminal outcome into the sender's own session; omitted senders keep only the status. */
+  private notifyOutcome(message: MessageRecord, outcome: OutcomeReceipt["outcome"], observedAt: string, error?: string): void {
+    if (message.fromAgentId === message.toAgentId) return;
+    const sender = this.state.getAgent(message.fromAgentId), peer = this.state.getAgent(message.toAgentId);
+    try { this.runtimes.get(message.fromAgentId)?.deliverOutcomeReceipt?.({ toAgentId: message.fromAgentId, peerAgentId: message.toAgentId, messageId: message.messageId, outcome, observedAt, ...(sender?.name ? { senderName: sender.name } : {}), ...(peer?.name ? { peerName: peer.name } : {}), ...(error ? { error } : {}) }); }
+    catch { /* receipts are best-effort bookkeeping, never lifecycle failures */ }
+  }
+
+  /** A recipient that ended before reading cannot read queued messages; record and report that. */
+  private dropUndeliveredInbound(agentId: string, reason: string): void {
+    for (const message of this.state.getMessages()) {
+      if (message.toAgentId !== agentId || message.status !== "accepted") continue;
+      const dropped = this.state.markMessageDelivery(message.messageId, "dropped", `PI_SUBAGENT_DROPPED: ${reason}`);
+      if (dropped.status === "dropped") this.notifyOutcome(dropped, "dropped", dropped.updatedAt, dropped.error);
     }
   }
 
@@ -170,7 +180,7 @@ export class AgentManager {
     if (agent.state === "closed" || agent.state === "closing") return;
     const failures: unknown[] = [];
     try {
-      if (agent.state !== "unknown" || this.runtimes.has(agentId)) this.state.markStopped(agentId, "parent_exit", agent.lastObservation);
+      if (agent.state !== "unknown" || this.runtimes.has(agentId)) { this.state.markStopped(agentId, "parent_exit", agent.lastObservation); this.dropUndeliveredInbound(agentId, "reader-exited"); }
     } catch (error) { failures.push(error); }
     const children = await Promise.allSettled(this.state.getAgents(agentId).map((child) => this.stopDescendants(child.agentId)));
     for (const child of children) if (child.status === "rejected") failures.push(child.reason);
@@ -227,6 +237,7 @@ export class AgentManager {
             if (result.exited) {
               if (this.runtimes.get(agent.agentId) === runtime) this.runtimes.delete(agent.agentId);
               this.state.markStopped(agent.agentId, "spawn_failed");
+              this.dropUndeliveredInbound(agent.agentId, "spawn-failed");
             } else this.state.markCloseUnconfirmed(agent.agentId);
           } catch { this.state.markCloseUnconfirmed(agent.agentId); }
         }

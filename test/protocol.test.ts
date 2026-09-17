@@ -20,6 +20,10 @@ test("bridge rejects malformed JSON shapes before routing", () => {
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: ["closed"] }), true);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: [] }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: ["closed", "bogus"] }), false);
+  assert.equal(isBridgeMessage({ type: "delivery_receipt", messageId: "m", toAgentId: "a", peerAgentId: "b", outcome: "delivered", observedAt: "t" }), true);
+  assert.equal(isBridgeMessage({ type: "delivery_receipt", messageId: "m", toAgentId: "a", peerAgentId: "b", outcome: "dropped", observedAt: "t", senderName: "Root", peerName: "Worker", error: "PI_SUBAGENT_DROPPED: reader-exited" }), true);
+  assert.equal(isBridgeMessage({ type: "delivery_receipt", messageId: "m", toAgentId: "a", peerAgentId: "b", outcome: "unknown", observedAt: "t" }), false);
+  assert.equal(isBridgeMessage({ type: "read_receipt", messageId: "m", toAgentId: "a", readByAgentId: "b", observedAt: "t" }), false);
 });
 
 test("oversized complete and partial lines use the malformed callback", () => {

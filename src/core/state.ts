@@ -85,7 +85,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   if (version === 1 && !["message", "question", "reply"].includes(String(item.kind))) return;
   const status = version === 1 && item.status === "responded" ? "delivered" : item.status;
   const delivery = version === 1 ? "followUp" : item.delivery;
-  if (!["accepted", "delivered", "failed", "unknown"].includes(String(status)) || !["steer", "followUp"].includes(String(delivery))) return;
+  if (!["accepted", "delivered", "dropped", "failed", "unknown"].includes(String(status)) || !["steer", "followUp"].includes(String(delivery))) return;
   if (item.error !== undefined && typeof item.error !== "string") return;
   return {
     messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
@@ -240,8 +240,9 @@ export class StateCore {
   markMessageDelivery(messageId: string, status: MessageRecord["status"], error?: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
-    // An acknowledgement is stronger than a timeout or interrupted pending request.
+    // A read is authoritative; a definite non-read outcome is not undone by a late timeout.
     if (message.status === "delivered") return clone(message);
+    if ((message.status === "dropped" || message.status === "failed") && status !== "delivered") return clone(message);
     const updated = { ...message, status, error, updatedAt: this.clock.now() };
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }

@@ -72,7 +72,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 
 筛选只裁剪关系树。自身不匹配、但仍有可见后代的节点以 dim 作为结构行保留，因此 `only` 筛选不会让匹配项失去上下文；折叠只隐藏后代，不会整棵拿走有匹配的子树。改变筛选条件时，选中项迁移到自身、最近的匹配祖先或首个可见匹配行，所以树里看到的就是筛选结果；而节点自身发生状态变化时，选中项不会被抽走，直到你移开。无匹配时树显示 `No agents match the filter · f to change`，右侧详情仍可使用。筛选随查看器打开存在，不落盘，也不影响工具调用。
 
-导航键遵循 Pi 的键位配置，界面显示实际绑定。宽终端分栏，窄终端在树和详情间切换。选中 child 只是查看，不切换会话、不唤醒 Agent，也不改变模型上下文。工具结果保留调用时快照，实时状态看概览和查看器；空闲不代表成功，投递不代表已读。旧隐藏来信可在消息页查看，fork 标注历史只读。
+导航键遵循 Pi 的键位配置，界面显示实际绑定。宽终端分栏，窄终端在树和详情间切换。选中 child 只是查看，不切换会话、不唤醒 Agent，也不改变模型上下文。工具结果保留调用时快照，实时状态看概览和查看器；空闲不代表成功，已读不代表工作完成。旧隐藏来信可在消息页查看，fork 标注历史只读。
 
 对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](docs/validation/tui.md)。
 
@@ -80,7 +80,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 
 用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
 
-- 消息状态分两段：`accepted` = 已发送、未读；`delivered` = 接收方会话已落盘该消息。发送带 ~5s 快路径窗口：窗口内确认的发送直接完成，未读的保持 `accepted` 直到接收方会话落盘，随后发送方在自己的会话收到一条已读回执系统消息（message id + 发送方 → 读取方，不含正文）。两个状态都不代表模型处理或工作完成。`unknown` 仅保留给重启前/中断的在途消息，不自动重放。
+- 消息状态：`accepted` = 已发送入队、未读（唯一非终态）；`delivered` = 接收方会话已 flush（读取确认）；`dropped` = 接收方在读之前结束（interrupt/close/exit）；`failed` = 硬失败（传输/拒绝）；`unknown` = 重启恢复或无法判定。send 最多等待 ~5s：窗口内读到返回 `delivered`，否则返回 `accepted`；硬失败 `failed` 同样内联返回。之后只有 `delivered` / `dropped` 会通过一条会唤醒发送方的投递回执系统消息送达（message id + 发送方 → 接收方 + outcome，不含正文）。只有 `unknown` 不自动重放，必须 inspect。
 - 每个 child session 存放在 root session 目录下的 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，旁边是启动时生成 `<child>.system.md`；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。

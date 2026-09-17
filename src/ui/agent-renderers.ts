@@ -2,6 +2,7 @@ import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
+import { DELIVERY_RECEIPT_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
@@ -123,17 +124,31 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
   };
 }
 
-/** Read receipts are bookkeeping, not arrivals; display-only and never wake the session. */
-export function registerReadReceiptRenderer(pi: ExtensionAPI): void {
-  pi.registerMessageRenderer("pi-subagent-read-receipt", (message, options, theme) => {
-    const details = record(message.details), content = textParts(message.content);
-    const card = new Box(1, 0, (text) => text);
-    card.addChild({ invalidate() {}, render: (width) => {
-      const lines = agentContentLines(theme.fg("dim", options.expanded ? `${content}\n${agentDisplayText(details)}` : content), width);
-      const left = Math.max(0, Math.floor((width - 1) / 2));
-      const right = Math.max(0, width - 1 - left);
-      return [...lines, theme.fg("dim", `${"─".repeat(left)}·${"─".repeat(right)}`)];
-    } });
+/** Every session that carries coordination messages renders them the same way. */
+export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
+  registerAgentMessageRenderer(pi);
+  registerDeliveryReceiptRenderer(pi);
+}
+
+/** Terminal outcome receipts share the incoming-arrival card frame; identifiers only, never the body. */
+export function registerDeliveryReceiptRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer(DELIVERY_RECEIPT_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const outcome = String(details.outcome ?? "delivered");
+    const observedAt = String(details.observedAt ?? "");
+    const error = typeof details.error === "string" ? details.error : undefined;
+    const fromAgentId = String(details.fromAgentId ?? "unknown sender"), toAgentId = String(details.peerAgentId ?? "unknown recipient");
+    const view = messageView({
+      fromAgentId, toAgentId, status: outcome, messageId: details.messageId === undefined ? undefined : String(details.messageId),
+      text: outcome === "delivered" ? `read at ${observedAt}` : `${error ?? "no reason recorded"} · ${observedAt}`,
+    });
+    // Self is the sender here, unlike an arrival where Self is the recipient.
+    const labels = agentLabels([
+      { agentId: fromAgentId, name: String(details.senderName ?? fromAgentId) },
+      { agentId: toAgentId, name: String(details.peerName ?? toAgentId) },
+    ], fromAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
     return card;
   });
 }

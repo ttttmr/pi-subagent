@@ -2,6 +2,8 @@
 
 设计决策：取消"30s 未确认即 UNKNOWN"的竞速误报；发送成功与读取确认分层；读取确认以后补系统消息通知发送方。
 
+> 已被 [`delivery-outcome-plan.md`](./delivery-outcome-plan.md) 取代：回执从 read receipt 泛化为 delivery receipt，并补齐 `dropped` 终态与同步 5s 语义。本文保留为该次改动的历史记录。
+
 ## 问题与证据
 
 示例：接收方正忙时，消息在回执窗口结束后才被读取。

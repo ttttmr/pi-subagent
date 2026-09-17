@@ -1,15 +1,15 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_STATES } from "../core/types.ts";
-import type { AgentReadType, MessageDelivery } from "../core/types.ts";
+import type { AgentReadType, MessageDelivery, MessageStatus } from "../core/types.ts";
 
 export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
-  | { type: "message_result"; messageId: string; status: "accepted" | "delivered" | "failed" | "unknown"; error?: string }
+  | { type: "message_result"; messageId: string; status: MessageStatus; error?: string }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
-  | { type: "read_receipt"; messageId: string; toAgentId: string; readByAgentId: string; observedAt: string }
+  | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
   | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; cursor?: string; limit?: number; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
@@ -33,14 +33,16 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
   const oneOf = (key: string, values: readonly string[], optional = false): boolean =>
     (optional && item[key] === undefined) || (typeof item[key] === "string" && values.includes(item[key] as string));
   const bool = (key: string, optional = false): boolean => (optional && item[key] === undefined) || typeof item[key] === "boolean";
-  if (["taskId", "task", "kind", "replyTo", "outcome", "waitMs", "explicitResume", "modelOverride", "thinkingOverride"].some((key) => key in item)) return false;
+  if (["taskId", "task", "kind", "replyTo", "waitMs", "explicitResume", "modelOverride", "thinkingOverride"].some((key) => key in item)) return false;
+  // `outcome` is a legacy business field everywhere except the delivery receipt.
+  if (item.type !== "delivery_receipt" && "outcome" in item) return false;
   switch (item.type) {
     case "hello": return id("agentId") && id("connectionId") && id("token");
     case "hello_ack": return id("connectionId");
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
-    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "failed", "unknown"]) && text("error", true);
+    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && text("error", true);
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
-    case "read_receipt": return id("messageId") && id("toAgentId") && id("readByAgentId") && text("observedAt");
+    case "delivery_receipt": return id("messageId") && id("toAgentId") && id("peerAgentId") && oneOf("outcome", ["delivered", "dropped"]) && text("observedAt") && text("senderName", true, 256) && text("peerName", true, 256) && text("error", true);
     case "child_create": {
       const config = item.config;
       if (typeof config !== "object" || config === null || Array.isArray(config)) return false;

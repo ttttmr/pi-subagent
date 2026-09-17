@@ -4,6 +4,8 @@ import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentL
 import { BridgeClient } from "./bridge/server.ts";
 import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
+import { DELIVERY_RECEIPT_TYPE, outcomeReceiptMessage } from "./core/receipt.ts";
+import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
 async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
@@ -29,6 +31,10 @@ export default function childExtension(pi: ExtensionAPI): void {
   if (!agentId || !parentAgentId || !name || !Number.isInteger(parentPid) || !bridgePath || !bridgeSecret || !parentIdentity) {
     throw new Error("PI_SUBAGENT_CHILD_CONFIG_MISSING: child extension requires bound agent, parent, bridge, and identity");
   }
+  // Children are full Pi sessions; injected coordination messages render exactly as in the root.
+  registerCoordinationMessageRenderers(pi);
+  // The child has no registry, so it knows itself by name and falls back to IDs for peers.
+  const identity = () => ({ selfId: agentId, agents: [{ agentId, name }] });
 
   let bridge: BridgeClient | undefined;
   let watchdog: ParentWatchdog | undefined;
@@ -72,9 +78,12 @@ export default function childExtension(pi: ExtensionAPI): void {
     bridge.onMessage((message) => {
       if (message.type === "message_result") messageResults.get(message.messageId)?.(message);
       if (message.type === "child_result") requests.get(message.requestId)?.(message);
-      if (message.type === "read_receipt" && message.toAgentId === agentId) {
-        // Display-only bookkeeping in the sender's own session; never a model turn.
-        try { pi.sendMessage({ customType: "pi-subagent-read-receipt", content: `Read receipt: message ${message.messageId} (${message.toAgentId} → ${message.readByAgentId}) was read (${message.observedAt})`, display: true, details: { messageId: message.messageId, fromAgentId: message.toAgentId, readByAgentId: message.readByAgentId, observedAt: message.observedAt } }, { triggerTurn: false }); } catch { /* best-effort */ }
+      if (message.type === "delivery_receipt" && message.toAgentId === agentId) {
+        // Identifier-only outcome that wakes the sender's own session.
+        try {
+          const { content, details } = outcomeReceiptMessage({ toAgentId: message.toAgentId, peerAgentId: message.peerAgentId, messageId: message.messageId, outcome: message.outcome, observedAt: message.observedAt, ...(message.senderName ? { senderName: message.senderName } : {}), ...(message.peerName ? { peerName: message.peerName } : {}), ...(message.error ? { error: message.error } : {}) });
+          pi.sendMessage({ customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+        } catch { /* best-effort */ }
       }
     });
     await bridge.connect();
@@ -115,9 +124,10 @@ export default function childExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. followUp queues after the recipient's current turn; steer uses a safe boundary.",
+    description: "Send text to an ancestor or descendant. followUp queues after the recipient's current turn; steer uses a safe boundary. Waits up to ~5s for a read confirmation.",
     parameters: AgentSendParameters,
     execute: async (_toolCallId, params, signal) => {
       signal?.throwIfAborted();
@@ -139,19 +149,19 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle.",
+  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle.",
     parameters: AgentCreateParameters,
     execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
-  pi.registerTool({ name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Profiles are optional.", parameters: AgentProfilesParameters,
+  pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Profiles are optional.", parameters: AgentProfilesParameters,
     execute: async (_id, _params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles" }, signal) });
-  pi.registerTool({ name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog.", parameters: AgentReadParameters,
+  pi.registerTool({ ...agentToolRenderers("agent_read", identity), name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog.", parameters: AgentReadParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
   for (const action of ["status", "interrupt", "close", "resume"] as const) {
     const descriptions = { status: "Observe execution, not work success. Parent status is compact metadata only.", interrupt: "Clear queued input and abort a descendant turn; keep its session and children.", close: "Close a descendant subtree, retaining all history.", resume: "Explicitly reopen a closed descendant without a model turn. Reopen closed ancestors first." };
-    pi.registerTool({ name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: AgentIdParameters,
+    pi.registerTool({ ...agentToolRenderers(`agent_${action}`, identity), name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: AgentIdParameters,
       execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...params }, signal) });
   }
-  pi.registerTool({ name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters,
+  pi.registerTool({ ...agentToolRenderers("agent_list", identity), name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...params }, signal) });
 
   pi.registerCommand("pi_subagent_close", {

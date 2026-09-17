@@ -4,9 +4,9 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
 import { READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
-import { RpcClient } from "./client.ts";
+import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText } from "../tool-contract.ts";
-import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
+import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -19,6 +19,17 @@ export interface NativeProcessRuntimeOptions {
   /** Read-receipt hook: fired only for reads that arrive after the send settled
    * as queued-unread; in-window confirmations resolve the send directly. */
   readConfirmTimeoutMs?: number;
+  /** Test seam: replace the spawned RPC client; defaults to `RpcClient.spawn`. */
+  spawnRpc?: (options: RpcSpawnOptions) => AgentRpc;
+}
+
+/** Minimal RPC surface the runtime uses; `RpcClient` satisfies it and tests inject a fake. */
+export interface AgentRpc {
+  readonly pid?: number;
+  readonly exited: boolean;
+  request(command: RpcCommand): Promise<RpcResponse>;
+  onEvent(listener: (event: RpcEvent) => void): () => void;
+  close(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
 
 /**
@@ -41,7 +52,7 @@ export function childRpcArgs(agent: Pick<AgentRecord, "childSessionFile" | "mode
 
 /** Owns one RPC process. Delivery acknowledges context, never model/business success. */
 export class NativeProcessRuntime implements AgentRuntime {
-  private rpc?: RpcClient;
+  private rpc?: AgentRpc;
   private unsubscribeBridge?: () => void;
   private connectionId?: string;
   private expectedClose = false;
@@ -81,7 +92,8 @@ export class NativeProcessRuntime implements AgentRuntime {
         writeFileSync(systemPromptFile, `${additions.join("\n\n")}\n`, "utf8");
       }
       const args = childRpcArgs(agent, { childExtensionPath: this.options.childExtensionPath, skillPath: fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)), systemPromptFile });
-      this.rpc = RpcClient.spawn({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
+      const spawnRpc = this.options.spawnRpc ?? ((options: RpcSpawnOptions) => RpcClient.spawn(options));
+      this.rpc = spawnRpc({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
         ...process.env, ...this.options.env,
         PI_SUBAGENT_AGENT_ID: agent.agentId, PI_SUBAGENT_PARENT_AGENT_ID: agent.parentAgentId ?? "",
         PI_SUBAGENT_AGENT_NAME: agent.name,
@@ -150,7 +162,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     return { pid: this.rpc?.pid, connectionId: this.connectionId, sessionFile, model: this.configuration?.model ?? agent.model, thinkingLevel: this.configuration?.thinkingLevel ?? agent.thinkingLevel, observedAt };
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
-  deliverReadReceipt({ toAgentId, readByAgentId, messageId, observedAt }: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void {
-    this.options.bridge.sendToAgent(toAgentId, { type: "read_receipt", messageId, toAgentId, readByAgentId, observedAt });
+  deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
+    this.options.bridge.sendToAgent(receipt.toAgentId, { type: "delivery_receipt", ...receipt });
   }
 }

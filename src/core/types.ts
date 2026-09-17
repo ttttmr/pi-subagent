@@ -3,7 +3,8 @@ export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "ret
 export const AGENT_STATES: readonly string[] = ["starting", "open", "closing", "stopped", "closed", "unknown"];
 export type StopReason = "parent_exit" | "normal" | "spawn_failed" | "close" | "unknown";
 export type MessageDelivery = "steer" | "followUp";
-export type MessageStatus = "accepted" | "delivered" | "failed" | "unknown";
+/** `accepted` is the only non-terminal state; `delivered` is authoritative and cannot be downgraded. */
+export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "unknown";
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 
 /** Bounds for the optional profile snapshot; profiles are config, not a permission boundary. */
@@ -11,8 +12,8 @@ export const AGENT_PROFILE_NAME_MAX = 256;
 export const AGENT_PROFILE_PROMPT_MAX = 32_768;
 export const AGENT_THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/** Idle recipients usually flush an injected message within this window; later
- * reads confirm via the delivered event plus an explicit read receipt. */
+/** Sends wait this long for the recipient session to flush the message; an in-window
+ * read is returned inline, a later read confirms via the delivered event plus a receipt. */
 export const READ_CONFIRM_TIMEOUT_MS = 5_000;
 
 /** Frozen at creation from a compatible profile file; `prompt` is appended to the child system prompt. */
@@ -137,9 +138,24 @@ export interface AgentRuntime {
   abort(agent: AgentRecord): Promise<RuntimeAbortResult>;
   close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }>;
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void;
-  /** Best-effort read receipt back to the sender's own session (display-only,
-   * never a model turn); omitted senders only get the status upgrade. */
-  deliverReadReceipt?(payload: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void;
+  /** Best-effort terminal outcome pushed into the sender's own session; it wakes the
+   * sender, so it is only sent for outcomes the synchronous send could not return. */
+  deliverOutcomeReceipt?(receipt: OutcomeReceipt): void;
+}
+
+/** One terminal outcome for one message, addressed to the sender's own session. */
+export interface OutcomeReceipt {
+  /** Sender Agent ID; the receipt is injected into this Agent's session. */
+  toAgentId: string;
+  /** Other endpoint: the reader after delivery, or the recipient that dropped/failed. */
+  peerAgentId: string;
+  /** Display names for the same two endpoints, so the receipt card reads like an arrival. */
+  senderName?: string;
+  peerName?: string;
+  messageId: string;
+  outcome: Extract<MessageStatus, "delivered" | "dropped">;
+  observedAt: string;
+  error?: string;
 }
 
 export interface RuntimeFactory { create(agent: AgentRecord): AgentRuntime }

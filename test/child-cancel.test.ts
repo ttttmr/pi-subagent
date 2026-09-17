@@ -26,6 +26,7 @@ test("child tools release local bridge waits on native turn interruption", async
     on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
     registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }) { tools.set(tool.name, tool); },
     registerCommand() {},
+    registerMessageRenderer() {},
     getSessionName() { return "a"; },
     setSessionName() {},
   } as unknown as ExtensionAPI);

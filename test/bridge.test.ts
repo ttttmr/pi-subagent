@@ -71,6 +71,25 @@ test("late replies to an exited authenticated caller are safely undeliverable", 
   }
 });
 
+test("delivery receipts reach only the addressed authenticated sender", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bridge-receipt-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const a = new BridgeClient(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1");
+  const b = new BridgeClient(server.path, "b", server.authorizeAgentConnection("b", "b-1"), "b-1");
+  let toB = 0;
+  try {
+    await server.listen(); await a.connect(); await b.connect();
+    b.onMessage((message) => { if (message.type === "delivery_receipt") toB++; });
+    const received: string[] = [];
+    a.onMessage((message) => { if (message.type === "delivery_receipt") received.push(message.outcome); });
+    assert.equal(server.sendToAgent("a", { type: "delivery_receipt", messageId: "m1", toAgentId: "a", peerAgentId: "b", outcome: "dropped", observedAt: "t", error: "PI_SUBAGENT_DROPPED: reader-exited" }), true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(received, ["dropped"]);
+    assert.equal(toB, 0);
+    assert.equal(server.sendToAgent("missing", { type: "delivery_receipt", messageId: "m2", toAgentId: "missing", peerAgentId: "b", outcome: "delivered", observedAt: "t" }), false);
+  } finally { a.close(); b.close(); await server.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("duplicate credentials fail promptly without displacing the authenticated child", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-bridge-auth-"));
   const server = new BridgeServer({ path: join(dir, "bridge.sock") });

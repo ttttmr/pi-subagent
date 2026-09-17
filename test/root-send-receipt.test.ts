@@ -39,3 +39,18 @@ test("root send past the fast-path window returns queued-unread and confirms lat
   runtime.recordDelivery("m1", { observedAt: "later" });
   assert.equal(events.length, 1);
 });
+
+test("root outcome receipt wakes the sender with identifiers only", () => {
+  const calls: { message: Record<string, unknown>; options: Record<string, unknown> }[] = [];
+  const runtime = new RootRuntime({
+    sendMessage: (message: Record<string, unknown>, options: Record<string, unknown>) => { calls.push({ message, options }); },
+  } as never, { observedAt: "t" }, () => "name", 10);
+  runtime.deliverOutcomeReceipt({ toAgentId: "root-test", peerAgentId: "child", messageId: "m1", outcome: "dropped", observedAt: "t", error: "PI_SUBAGENT_DROPPED: reader-exited" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.message.customType, "pi-subagent-delivery-receipt");
+  assert.equal(calls[0]!.options.triggerTurn, true);
+  assert.equal(calls[0]!.message.display, true);
+  assert.match(String(calls[0]!.message.content), /Delivery dropped: message m1 \(root-test → child\)/);
+  assert.equal((calls[0]!.message.details as Record<string, unknown>).peerAgentId, "child");
+  assert.equal((calls[0]!.message.details as Record<string, unknown>).outcome, "dropped");
+});

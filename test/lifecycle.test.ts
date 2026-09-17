@@ -55,17 +55,17 @@ test("confirmed close after its exit event remains stopped and can restore", asy
   assert.equal((await restored.send({ fromAgentId: "r", toAgentId: "a", text: "wake" })).status, "delivered");
 });
 
-test("acceptance returns before delivery and persists before lazy startup", async () => {
+test("acceptance is persisted before lazy startup and only flips to unknown on restore", async () => {
   const { manager, runtimes, create, port } = setup();
   await create("a"); manager.stop("a", "normal");
   const gate = deferred<RuntimeObservation>();
   runtimes.get("a")!.startGate = gate.promise;
-  const receipt = manager.accept({ messageId: "accepted-before-wake", fromAgentId: "r", toAgentId: "a", text: "hello" });
-  assert.equal(receipt.status, "accepted");
-  assert.equal(manager.state.getMessage(receipt.messageId)?.status, "accepted");
+  const sending = manager.send({ messageId: "accepted-before-wake", fromAgentId: "r", toAgentId: "a", text: "hello" });
+  assert.equal(manager.state.getMessage("accepted-before-wake")?.status, "accepted");
   const restored = new AgentManager(port, { create() { throw new Error("restore must not spawn"); } });
-  assert.equal(restored.state.getMessage(receipt.messageId)?.status, "unknown");
+  assert.equal(restored.state.getMessage("accepted-before-wake")?.status, "unknown");
   gate.resolve(observation());
+  await sending;
 });
 
 test("interrupt before native dispatch rejects pending input without closing Agent", async () => {
@@ -139,7 +139,7 @@ test("suspend during restored startup cannot report open after confirmed process
   await runtime.startEntered.promise;
   const suspending = restored.suspend("a");
   gate.resolve(observation());
-  assert.equal((await sending).status, "unknown");
+  assert.equal((await sending).status, "dropped");
   await suspending;
   assert.equal(restored.state.getAgent("a")?.state, "stopped");
   assert.equal(runtime.sends, 0);

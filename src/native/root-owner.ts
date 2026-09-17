@@ -13,6 +13,12 @@ interface OwnerMarker {
 /** Malformed markers younger than this may be a concurrent acquirer's mid-write. */
 const STALE_MARKER_GRACE_MS = 10_000;
 
+/** An inconclusive identity lookup must not reclaim a PID that still exists. */
+function processAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
 export class RootOwnerLock {
   private fd?: number;
   private held = false;
@@ -67,7 +73,9 @@ export class RootOwnerLock {
     let stale: boolean;
     if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) {
       const liveIdentity = getProcessIdentity(pid);
-      stale = liveIdentity === undefined || (typeof marker?.pidIdentity === "string" && liveIdentity !== marker.pidIdentity);
+      // Identity lookup can fail transiently for a live process, so an absent
+      // identity only proves death when the PID itself is gone (ESRCH).
+      stale = liveIdentity === undefined ? !processAlive(pid) : typeof marker?.pidIdentity === "string" && liveIdentity !== marker.pidIdentity;
     } else {
       try { stale = Date.now() - statSync(this.lockPath).mtimeMs >= STALE_MARKER_GRACE_MS; }
       catch { return true; }

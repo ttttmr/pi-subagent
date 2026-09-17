@@ -7,7 +7,7 @@ import { BridgeServer } from "./bridge/server.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError } from "./core/state.ts";
-import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, RuntimeLifecycleEvent, RuntimeObservation } from "./core/types.ts";
+import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeLifecycleEvent, RuntimeObservation } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
@@ -16,7 +16,8 @@ import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
-import { agentToolRenderers, registerAgentMessageRenderer, registerReadReceiptRenderer } from "./ui/agent-renderers.ts";
+import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
+import { DELIVERY_RECEIPT_TYPE, outcomeReceiptMessage } from "./core/receipt.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
@@ -68,9 +69,10 @@ export class RootRuntime implements AgentRuntime {
     this.emit({ type: "delivered", messageId, observation });
   }
   recordActivity(activity: import("./core/types.ts").AgentActivity): void { this.emit({ type: "activity", activity, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
-  deliverReadReceipt({ toAgentId, readByAgentId, messageId, observedAt }: { toAgentId: string; readByAgentId: string; messageId: string; observedAt: string }): void {
+  deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
     try {
-      this.pi.sendMessage({ customType: "pi-subagent-read-receipt", content: `Read receipt: message ${messageId} (${toAgentId} → ${readByAgentId}) was read (${observedAt})`, display: true, details: { messageId, fromAgentId: toAgentId, readByAgentId, observedAt } }, { triggerTurn: false });
+      const { content, details } = outcomeReceiptMessage(receipt);
+      this.pi.sendMessage({ customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
     } catch { /* receipts are best-effort bookkeeping */ }
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
@@ -82,8 +84,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   // package's declared entry. There only the explicit child-extension.ts may
   // provide agent tools; the root runtime must not initialize inside a child.
   if (process.env.PI_SUBAGENT_AGENT_ID) return;
-  registerAgentMessageRenderer(pi);
-  registerReadReceiptRenderer(pi);
+  registerCoordinationMessageRenderers(pi);
   const agentTui = new AgentTuiController(pi);
   let context: ExtensionContext | undefined;
   let manager: AgentManager | undefined;
@@ -177,9 +178,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
       ...(params.model ? { model: parseModel(params.model) } : {}),
     }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary.", parameters: AgentSendParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary. Waits up to ~5s for a read confirmation.", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
-    return textResult(current.accept({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
+    return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
     const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
@@ -213,7 +214,7 @@ async function createChild(current: AgentManager, ctx: ExtensionContext, parentA
     ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
   });
-  const message = messageText === undefined ? undefined : current.accept({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText });
+  const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText });
   return { agent: created.agent, message };
 }
 
@@ -243,7 +244,7 @@ export async function handleBridgeMessage(message: BridgeMessage, socket: import
   if (message.type === "message") {
     if (peer !== message.fromAgentId) return;
     try {
-      const result = manager.accept({ ...message, fromAgentId: peer });
+      const result = await manager.send({ ...message, fromAgentId: peer });
       bridge.send(socket, { type: "message_result", messageId: result.messageId, status: result.status, error: result.error });
     } catch (error) { bridge.send(socket, { type: "message_result", messageId: message.messageId, status: "failed", error: String(error) }); }
   } else if (message.type === "child_create" || message.type === "child_action") {

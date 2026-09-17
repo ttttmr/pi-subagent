@@ -8,7 +8,7 @@ import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@ea
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines, agentWidgetCardLines } from "../src/ui/agent-format.ts";
-import { agentToolRenderers, registerAgentMessageRenderer } from "../src/ui/agent-renderers.ts";
+import { agentToolRenderers, registerAgentMessageRenderer, registerCoordinationMessageRenderers, registerDeliveryReceiptRenderer } from "../src/ui/agent-renderers.ts";
 import { agentMessageLines } from "../src/ui/agent-messages.ts";
 import { AgentViewer } from "../src/ui/agent-viewer.ts";
 import { AgentTuiController } from "../src/ui/agent-tui.ts";
@@ -329,6 +329,36 @@ test("native incoming host keeps a padded card around collapsed and expanded mes
     assert.ok(expanded.length > collapsed.length);
   }
   assert.equal(message.content.split("回复正文").length, 13);
+});
+
+test("coordination message renderers register identically for root and child sessions", () => {
+  const types: string[] = [];
+  registerCoordinationMessageRenderers({ registerMessageRenderer(type: string) { types.push(type); } } as unknown as ExtensionAPI);
+  assert.deepEqual([...types].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message"]);
+});
+
+test("tool cards render with a self-only identity when no registry is available", () => {
+  const renderer = agentToolRenderers("agent_send", () => ({ selfId: "agent_abcd12", agents: [{ agentId: "agent_abcd12", name: "检查" }] }));
+  const lines = renderer.renderResult({ content: [], details: { fromAgentId: "agent_abcd12", toAgentId: "root_preview", text: "正文", delivery: "followUp", status: "accepted" } }, { expanded: false, isPartial: false }, theme, { isError: false, state: {} }).render(60);
+  assert.match(lines.join("\n"), /Self → root_preview/);
+  assert.match(lines.join("\n"), /accepted/);
+  assertWidth(lines, 60);
+});
+
+test("delivery receipts share the incoming card frame and never carry the body", () => {
+  let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+  registerDeliveryReceiptRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
+  const message = { role: "custom" as const, customType: "pi-subagent-delivery-receipt", content: "Delivery dropped: message m1 (root_preview → agent_abcd12) · PI_SUBAGENT_DROPPED: reader-exited (t)", display: true, details: { messageId: "m1", fromAgentId: "root_preview", senderName: "Root", peerAgentId: "agent_abcd12", peerName: "检查", outcome: "dropped", observedAt: "t", error: "PI_SUBAGENT_DROPPED: reader-exited" }, timestamp: 0 };
+  const backgrounds: string[] = [];
+  const cardTheme = { ...theme, bg: (role: string, text: string) => { backgrounds.push(role); return text; } } as Theme;
+  const lines = render(message, { expanded: false, outputPad: 1 }, cardTheme)!.render(80);
+  assert.ok(backgrounds.length > 0); assert.ok(backgrounds.every((role) => role === "customMessageBg"));
+  assert.equal(lines[0]!.trim(), ""); assert.equal(lines.at(-1)!.trim(), "");
+  assert.match(lines[1]!, /^ Self → 检查/); assert.match(lines[1]!, /dropped\s*$/);
+  assert.match(lines[2]!, /^ PI_SUBAGENT_DROPPED: reader-exited/);
+  assert.doesNotMatch(lines.join("\n"), /─/);
+  const host = new CustomMessageComponent(message, render);
+  for (const width of [20, 40, 120]) { host.setExpanded(false); assertWidth(host.render(width), width); }
 });
 
 test("viewer navigates tree, narrow details, messages and missing history without mutations", () => {
