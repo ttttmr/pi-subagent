@@ -30,7 +30,7 @@ Coordinator (parent) · generating
    └─ Review · idle
 ```
 
-仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、消息数或 `/agents` 提示。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `+ N more` 显示剩余数量。外层使用带 Agents 标题的细边框，含父级、Self、溢出行和边框最多十行，保留 historical 标记。普通终端模式不拦截滚动和编辑器输入，完整列表通过 `/agents` 浏览。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
+仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、消息数或 `/agents` 提示。closed 子级不显示，避免终止关系挤占活跃子级；stopped 仍显示，因为新消息可唤醒。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `+ N more` 显示剩余数量。外层使用带 Agents 标题的细边框，含父级、Self、溢出行和边框最多十行，保留 historical 标记。普通终端模式不拦截滚动和编辑器输入，完整列表通过 `/agents` 浏览。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
 
 状态只显示一个：`open` 时显示 activity，否则显示生命周期。后台状态通知合并后自动刷新，不抢输入焦点，不读取 session 文件。
 
@@ -74,10 +74,10 @@ Self → Review                              accepted
 
 不显示 `Parent: none`、`Children: none`、`Stop reason: none` 等空字段。
 
-- 使用注入 keybindings：方向键导航或滚动，Tab 切换区域，Esc 返回/关闭；1/2/3 页签、n/p 分页、r 刷新、e 详情。
-- 保留选择、各 Agent 浏览位置和编辑器草稿；新消息不抢滚动位置，允许新增数量提示。
+- 使用注入 keybindings：方向键导航或滚动，Tab 切换区域，Esc 返回/关闭；1/2/3 页签、n/p 分页、r 刷新、e 详情、c 切换 closed 显示。
+- 保留选择、各 Agent 浏览位置和编辑器草稿；新消息不抢滚动位置。查看器不跟踪已读/未读，只展示状态与收据；`r` 仅用于重读对话页。
 - 消息每页 10 条并按 messageId 合并收据；历史每页 30 项，按需读取，仅缓存一页正文。
-- 保留 closed/stopped 节点；fork 标记 historical。缺失历史、读取错误、截断均显式呈现。
+- 保留 closed/stopped 节点记录：树默认隐藏 closed，标题显示 `closed hidden/shown`，`c` 切换；被选中的节点及仍有可见后代的 closed 节点始终保留；fork 标记 historical 并默认展开 closed。缺失历史、读取错误、截断均显式呈现。
 - 不显示 hidden reasoning 或原始 RPC；可见工具文本可能含用户打印的敏感信息，不宣称全面脱敏。
 
 ## 实施与验证

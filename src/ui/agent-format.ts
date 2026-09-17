@@ -12,10 +12,14 @@ export function agentStateLabel(state: unknown, activity?: unknown): string {
   const label = agentDisplayText(state);
   return state === "open" && activity !== undefined ? agentDisplayText(activity) : label;
 }
+/** Execution is in flight; overview ordering and status color both read this one table. */
+export function agentActive(state: unknown, activity?: unknown): boolean {
+  return ["starting", "closing", "generating", "tool", "compacting", "retrying"].includes(agentStateLabel(state, activity));
+}
 /** Execution activity is emphasized, never colored as successful task completion. */
 export function agentStateColor(state: unknown, activity?: unknown): "accent" | "muted" | "dim" | "warning" {
   const label = agentStateLabel(state, activity);
-  if (["starting", "closing", "generating", "tool", "compacting"].includes(label)) return "accent";
+  if (agentActive(state, activity) && label !== "retrying") return "accent";
   if (["retrying", "stopped", "unknown"].includes(label)) return "warning";
   return label === "idle" ? "muted" : "dim";
 }
@@ -58,8 +62,8 @@ export function agentLabels(agents: readonly Pick<AgentRecord, "agentId" | "name
 export function agentWidgetLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme?: Theme): string[] {
   const self = agents.find((agent) => agent.agentId === selfId);
   if (!self) return [];
-  const active = (agent: AgentRecord) => ["starting", "closing"].includes(agent.state) || (agent.state === "open" && ["generating", "tool", "compacting", "retrying"].includes(agent.activity));
-  const children = agents.filter((agent) => agent.parentAgentId === selfId).reverse().sort((a, b) => Number(active(b)) - Number(active(a)) || b.createdAt.localeCompare(a.createdAt));
+  // Closed children are terminal relations; hiding them keeps live rows inside the five-child budget.
+  const children = agents.filter((agent) => agent.parentAgentId === selfId && agent.state !== "closed").reverse().sort((a, b) => Number(agentActive(b.state, b.activity)) - Number(agentActive(a.state, a.activity)) || b.createdAt.localeCompare(a.createdAt));
   if (!self.parentAgentId && !children.length) return [];
   const parent = agents.find((agent) => agent.agentId === self.parentAgentId);
   const labels = agentLabels(agents, selfId);

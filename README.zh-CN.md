@@ -37,7 +37,7 @@ pi --extension . \
 | `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
 | `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。默认 `followUp` 等接收方当前回合结束；`steer` 在 Pi 安全边界插入，不中止正在执行的工具 |
 | `agent_read({agentId,types?,cursor?,limit?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数 |
-| `agent_list({recursive?,states?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；可选 `states` 按生命周期状态筛选，默认不筛，self/parent 始终返回；保留已退出记录 |
+| `agent_list({recursive?,states?,excludeStates?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；可选 `states` 只保留给定生命周期状态，`excludeStates` 在分页前先排除这些状态，两者默认都不筛选、都作用于候选集合，因此页码不会被空页打断；self/parent 始终返回；保留已退出记录 |
 | `agent_status({agentId})` | 执行观察，不是工作成功或业务结果 |
 | `agent_interrupt({agentId})` | 指定后代执行 `clear_queue` + `abort`，保留进程、会话和后代；不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
@@ -60,13 +60,15 @@ frontmatter 用 `name`（必填）、`description`、`model`、`thinking`，body
 
 ## TUI 查看
 
-TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。活跃子级（starting、generating、tool、compacting、retrying、closing）排在前面，其余排在后面；组内按创建时间从新到旧排列。概览使用带 `Agents` 标题的边框，与历史对话分隔。最多展示五个子级，超出显示 `+ N more`，含父级、Self 和边框最多十行。不拦截编辑器按键或终端滚动，完整列表通过 `/agents` 浏览。来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景，与工具卡片保持相同内边距；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
+TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。活跃子级（starting、generating、tool、compacting、retrying、closing）排在前面，其余排在后面；组内按创建时间从新到旧排列。概览使用带 `Agents` 标题的边框，与历史对话分隔。最多展示五个子级，超出显示 `+ N more`，含父级、Self 和边框最多十行。closed 子级不显示，避免已结束的节点挤占活跃子级的名额；stopped 仍显示，因为新消息可以唤醒它。不拦截编辑器按键或终端滚动，完整列表通过 `/agents` 浏览。来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景，与工具卡片保持相同内边距；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
 
 输入 `/agents` 打开只读查看器：
 
 - `↑↓` 选择 Agent，`←→` 导航父子或折叠，`Enter` 进入详情，`Tab` 切换区域。
 - `1/2/3` 切换概览、消息、对话；详情中 `↑↓` 或 `PageUp/PageDown` 滚动。
-- `n/p` 翻页，`r` 刷新，`e` 展开技术信息、完整消息或对话中的工具详情。`Esc` 从详情返回树，再次按下关闭。
+- `n/p` 翻页，`r` 重读对话页，`e` 展开技术信息、完整消息或对话中的工具详情，`c` 显示或隐藏树中的 closed Agent。`Esc` 从详情返回树，再次按下关闭。
+
+树默认隐藏 closed Agent，标题显示 `closed hidden` 或 `closed shown`。被选中的节点以及仍有可见后代的 closed 节点会保留，因此裁剪不会丢失当前查看对象，也不会让可达 Agent 消失。fork 默认展开 closed，因为它可能整树都已关闭。
 
 导航键遵循 Pi 的键位配置，界面显示实际绑定。宽终端分栏，窄终端在树和详情间切换。选中 child 只是查看，不切换会话、不唤醒 Agent，也不改变模型上下文。工具结果保留调用时快照，实时状态看概览和查看器；空闲不代表成功，投递不代表已读。旧隐藏来信可在消息页查看，fork 标注历史只读。
 

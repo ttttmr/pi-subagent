@@ -17,6 +17,9 @@ test("bridge rejects malformed JSON shapes before routing", () => {
   decoder.push('{"type":"hello","agentId":"a","connectionId":"g","token":"secret"}\n');
   assert.equal(received.length, 1);
   assert.equal(isBridgeMessage({ type: "message", messageId: "m", fromAgentId: "a", toAgentId: "r", kind: "message", text: "x".repeat(65_537) }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: ["closed"] }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: [] }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "r", action: "list", excludeStates: ["closed", "bogus"] }), false);
 });
 
 test("oversized complete and partial lines use the malformed callback", () => {

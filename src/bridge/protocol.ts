@@ -10,7 +10,7 @@ export type BridgeMessage =
   | { type: "message_result"; messageId: string; status: "accepted" | "delivered" | "failed" | "unknown"; error?: string }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
-  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; cursor?: string; limit?: number; types?: AgentReadType[] }
+  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; cursor?: string; limit?: number; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
   | { type: "error"; code: string; message: string };
@@ -55,6 +55,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     }
     case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles"]) && id("agentId", item.action === "list" || item.action === "profiles") && bool("recursive", true) && text("cursor", true, 4096) &&
       (item.states === undefined || (Array.isArray(item.states) && item.states.length > 0 && item.states.every((state) => AGENT_STATES.includes(state)))) &&
+      (item.excludeStates === undefined || (Array.isArray(item.excludeStates) && item.excludeStates.length > 0 && item.excludeStates.every((state) => AGENT_STATES.includes(state)))) &&
       (item.limit === undefined || (typeof item.limit === "number" && Number.isInteger(item.limit) && item.limit >= 1 && item.limit <= 100)) &&
       (item.types === undefined || (Array.isArray(item.types) && item.types.every((type) => ["user", "assistant", "agent_message", "tool_call", "tool_result", "event"].includes(type))));
     case "child_result": return id("requestId") && bool("ok") && text("error", true);

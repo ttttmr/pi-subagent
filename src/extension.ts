@@ -166,7 +166,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
     const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants.", parameters: AgentListParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(true); if (!readOnlyFork) ensureRoot(ctx, current); return textResult(current.state.listAgents(rootAgentId, params));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async () => {

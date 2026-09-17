@@ -175,13 +175,16 @@ export class StateCore {
   }
 
   /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
-  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean; states?: readonly string[] } = {}) {
+  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean; states?: readonly string[]; excludeStates?: readonly string[] } = {}) {
     const self = this.requireAgent(callerId);
     const parent = self.parentAgentId ? this.requireAgent(self.parentAgentId) : undefined;
+    // Include and exclude filters shrink the candidate set before paging, so pages are never left short.
     const states = options.states === undefined ? undefined : new Set(agentQueryStates(options.states));
+    const excludeStates = options.excludeStates === undefined ? undefined : new Set(agentQueryStates(options.excludeStates));
     const candidates = this.getAgents().filter((agent) =>
       (agent.parentAgentId === callerId || (options.recursive && this.isAncestor(callerId, agent.agentId))) &&
-      (states === undefined || states.has(agent.state)));
+      (states === undefined || states.has(agent.state)) &&
+      !(excludeStates?.has(agent.state) ?? false));
     const limit = agentQueryLimit(options);
     const position = options.cursor === undefined ? -1 : candidates.findIndex((agent) => agent.agentId === options.cursor);
     if (options.cursor !== undefined && position < 0) throw new StateError("QUERY_CURSOR_INVALID", options.cursor);

@@ -155,6 +155,21 @@ test("operation templates use progress verbs and observed states, not a generic 
   }
 });
 
+test("list template reports include and exclude state filters", () => {
+  const renderer = agentToolRenderers("agent_list", () => ({ selfId: "r", agents: [{ agentId: "r", name: "Root" }] }));
+  const details = { self: { agentId: "r", name: "Root", state: "open", activity: "idle" }, agents: [{ agentId: "a", name: "Worker", state: "stopped", activity: "idle" }] };
+  const render = (args: Record<string, unknown>) => {
+    const context = { state: {} as Record<string, unknown> };
+    const call = renderer.renderCall(args, theme, context);
+    renderer.renderResult({ content: [], details }, { expanded: false, isPartial: false }, theme, context);
+    return call.render(100).join("\n");
+  };
+  const both = render({ states: ["open"], excludeStates: ["closed"] });
+  assert.match(both, /Self\n└─ Worker · stopped/); assert.match(both, /filter · open · not closed/);
+  assert.match(render({ excludeStates: ["stopped", "closed"] }), /filter · not stopped, closed/);
+  assert.doesNotMatch(render({}), /filter/);
+});
+
 test("widget colors only Self and status text according to execution semantics", () => {
   const { state, child } = fixture(); child("a", "root_test", "Review");
   const colors: [string, string][] = [];
@@ -163,7 +178,7 @@ test("widget colors only Self and status text according to execution semantics",
     ["starting", "idle", "accent"], ["closing", "idle", "accent"],
     ["open", "generating", "accent"], ["open", "tool", "accent"], ["open", "compacting", "accent"],
     ["open", "idle", "muted"], ["open", "retrying", "warning"], ["open", "unknown", "warning"],
-    ["stopped", "idle", "warning"], ["unknown", "unknown", "warning"], ["closed", "idle", "dim"],
+    ["stopped", "idle", "warning"], ["unknown", "unknown", "warning"],
   ] as const) {
     colors.length = 0;
     const agents = state.getAgents().map((agent) => agent.agentId === "a" ? { ...agent, state: lifecycle, activity } : agent);
@@ -171,20 +186,26 @@ test("widget colors only Self and status text according to execution semantics",
     assert.deepEqual(agentWidgetLines(agents, "root_test", false, 80, coloredTheme), ["Self", `└─ Review · ${status}`]);
     assert.deepEqual(colors, [["accent", "Self"], [role, status]]);
   }
+  // Closed children are hidden, so the closed color is asserted on the parent row instead.
+  colors.length = 0;
+  const closed = state.getAgents().map((agent) => agent.agentId === "root_test" ? { ...agent, state: "closed" as const, activity: "idle" as const } : agent);
+  assert.deepEqual(agentWidgetLines(closed, "a", false, 80, coloredTheme), ["Root (parent) · closed", "└─ Self"]);
+  assert.deepEqual(colors, [["accent", "Self"], ["dim", "closed"]]);
 });
 
-test("widget stays bounded for CJK, large trees, closed versus stopped and unpersisted states", () => {
+test("widget stays bounded for CJK, large trees, hidden closed versus shown stopped and unpersisted states", () => {
   const { state, child } = fixture();
-  child("a"); child("b", "a"); child("c");
+  child("a"); child("b", "a", "Retired grandchild"); child("c", "root_test", "Retired worker");
   state.markStopped("a", "parent_exit"); state.markClosed("c");
   for (const width of [1, 20, 40, 80, 120]) {
     const lines = agentWidgetLines(state.getAgents(), "root_test", false, width);
     assertWidth(lines, width); assert.ok(lines.length <= 4);
   }
   const text = agentWidgetLines(state.getAgents(), "root_test", false, 120).join("\n");
-  assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/); assert.match(text, /closed/);
-  assert.doesNotMatch(text, /success|completed/);
-  child("d"); child("e"); child("f"); child("g"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*\+ 1 more/);
+  assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/);
+  assert.doesNotMatch(text, /closed|success|completed/);
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 120), ["Self", "└─ 检查中文 · stopped"]);
+  child("d"); child("e"); child("f"); child("g"); child("h"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*\+ 1 more/);
   assert.deepEqual(agentWidgetLines([], "root_test", false, 80), []);
   assert.equal(agentDisplayText("\x1b[31m恶意\x1b[0m\r标题\x07"), "恶意标题");
 });
@@ -250,6 +271,10 @@ test("widget hides unregistered and standalone agents, but shows either relation
   const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
   for (const tab of ["1", "2", "3"]) { view.handleInput(tab); assert.doesNotMatch(view.render(120).join("\n"), /\p{Script=Han}/u); }
   view.dispose();
+  // A closed-only relation no longer keeps the overview alive, but the parent still anchors Self.
+  state.markClosed("a");
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 80), []);
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "a", false, 80), ["Root (parent) · idle", "└─ Self"]);
 });
 
 test("all tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
@@ -324,16 +349,41 @@ test("viewer navigates tree, narrow details, messages and missing history withou
   const count = redraws; state.markStarted("a", { observedAt: "now" }); assert.equal(redraws, count);
 });
 
-test("viewer merges delivery updates and shows new messages without stealing selection or scroll", () => {
+test("viewer hides closed subtrees by default, toggles them with c and keeps the selection reachable", () => {
+  const { state, child } = fixture();
+  child("a", "root_test", "Closed worker"); child("b", "a", "Closed grandchild");
+  child("open", "root_test", "Live worker");
+  child("parent", "root_test", "Closed parent"); child("live", "parent", "Live descendant");
+  state.markClosed("a"); state.markClosed("b"); state.markClosed("parent");
+  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
+  const tree = () => { const lines = view.render(80); assertWidth(lines, 80); return lines.join("\n"); };
+  assert.match(tree(), /Live worker/); assert.doesNotMatch(tree(), /Closed worker|Closed grandchild/); assert.match(tree(), /Agents · closed hidden/);
+  // A closed node survives only while it still leads to a visible agent.
+  assert.match(tree(), /Closed parent · closed/); assert.match(tree(), /Live descendant/);
+  view.handleInput("c");
+  assert.match(tree(), /Closed worker · closed/); assert.match(tree(), /Closed grandchild · closed/); assert.match(tree(), /Agents · closed shown/);
+  view.handleInput("\x1b[B"); // select the closed worker in the expanded tree
+  view.handleInput("c");
+  const pinned = tree();
+  assert.match(pinned, /Closed worker · closed/); assert.doesNotMatch(pinned, /Closed grandchild/); assert.match(pinned, /Agents · closed hidden/);
+  view.handleInput("c");
+  assert.match(tree(), /Closed grandchild · closed/);
+  view.dispose();
+});
+
+test("viewer merges delivery updates without read state, selection or scroll", () => {
   const { state, child } = fixture(); child("a");
   const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
   view.handleInput("2");
+  const before = view.render(100).join("\n");
   const msg = state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: "第一条" });
   state.markMessageDelivery(msg.messageId, "delivered");
   const text = view.render(100).join("\n");
-  assert.match(text, /Messages: 1/); assert.match(text, /1 new/); assert.match(text, /delivered/);
+  assert.match(text, /Messages: 1/); assert.match(text, /delivered/);
+  assert.doesNotMatch(text, /new|read|unread/);
   assert.equal(text.split("第一条").length, 2);
-  view.handleInput("r"); assert.doesNotMatch(view.render(100).join("\n"), /new \(r to clear\)/);
+  assert.match(before, /No messages/);
+  view.handleInput("r"); assert.match(view.render(100).join("\n"), /Messages: 1/);
   view.dispose();
 });
 

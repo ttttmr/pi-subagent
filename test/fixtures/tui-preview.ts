@@ -20,13 +20,13 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
     const dir = join(ctx.cwd, ".local", "tui-preview"); mkdirSync(dir, { recursive: true });
     state.registerRoot({ name: "Root", agentId: "root_preview", cwd: "/project", childSessionFile: join(dir, "root.jsonl") });
-    for (const [agentId, parentAgentId, name] of [["agent_abcd11", "root_preview", "实现"], ["agent_abcd12", "root_preview", "检查"], ["agent_repro", "agent_abcd12", "复现中文边界"]] as const) {
+    for (const [agentId, parentAgentId, name] of [["agent_abcd11", "root_preview", "实现"], ["agent_abcd12", "root_preview", "检查"], ["agent_repro", "agent_abcd12", "复现中文边界"], ["agent_archived", "root_preview", "归档旧任务"]] as const) {
       const path = join(dir, `${agentId}.jsonl`);
       writeFileSync(path, Array.from({ length: 45 }, (_, index) => JSON.stringify({ type: "message", id: `preview-${index}`, timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: `可见对话 ${index + 1}：核对恢复行为与中文宽度。` }, { type: "thinking", thinking: "PREVIEW_HIDDEN_REASONING" }] } })).join("\n") + "\n");
       state.createAgent({ agentId, parentAgentId, name, cwd: "/project", childSessionFile: path, model: { provider: "preview", id: "no-model-called" }, thinkingLevel: "high" });
       state.markStarted(agentId!, { observedAt: "2026-01-01T00:00:00Z" });
     }
-    state.markActivity("agent_abcd11", "tool"); state.markStopped("agent_repro", "parent_exit");
+    state.markActivity("agent_abcd11", "tool"); state.markStopped("agent_repro", "parent_exit"); state.markClosed("agent_archived");
     const message = state.acceptMessage({ fromAgentId: "agent_abcd12", toAgentId: "root_preview", text: "发现两处边界问题。\n1. 恢复不得唤醒历史子树。\n2. 空闲不代表任务成功。" });
     state.markMessageDelivery(message.messageId, "delivered");
     tui.attach(ctx, state, "root_preview", process.env.PI_SUBAGENT_PREVIEW_FORK === "1");

@@ -147,7 +147,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     pi.registerTool({ name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: AgentIdParameters,
       execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...params }, signal) });
   }
-  pi.registerTool({ name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. Children are paged.", parameters: AgentListParameters,
+  pi.registerTool({ name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...params }, signal) });
 
   pi.registerCommand("pi_subagent_close", {

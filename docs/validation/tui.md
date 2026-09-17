@@ -13,7 +13,7 @@
 - 状态提交后通知、嵌套创建、活动与收据变化、失败写入不通知、订阅释放和观察者异常隔离。
 - 同名与短 ID 冲突、中文宽度、终端控制字符过滤、有限行高和生命周期语义。
 - 八工具的部分参数、旧结果、错误、折叠与展开，以及来信正文不重复、不被 renderer 改写。
-- 关系树导航、窄屏详情、消息收据去重、新增消息提示、对话分页与刷新、返回时保留浏览位置。
+- 关系树导航、窄屏详情、消息收据去重、对话分页与刷新、返回时保留浏览位置。
 - 历史文件缺失、hidden reasoning 过滤、fork 历史标识、只读查询不写状态。
 - root 空闲时合并后台重绘、重新绑定时释放旧订阅和计时器，RPC/print 模式不访问 TUI。
 
@@ -106,6 +106,20 @@ Pi 0.85.1 的自定义消息 renderer 直接替换默认消息容器；原实现
 底部概览增加 Agents 标题与细边框，溢出显示 `+ N more`，最多十行（含边框）。普通终端模式由终端处理鼠标滚动；本轮不增加独立焦点或拦截编辑器按键，完整列表仍用 `/agents`。
 
 类型检查和全部 100 项测试通过，新增原生 CustomMessageComponent 的折叠/展开、背景及内边距测试，以及概览边框、剩余数量和宽度限制测试。真实 Pi 无模型预览覆盖 120/40 列来信、Ctrl+O 展开与底部卡片分隔；ANSI 捕获位于 `.local/agent-cards-wide.ansi` 和 `.local/agent-cards-narrow.ansi`。
+
+## 隐藏 closed、去已读与状态判定合并修订
+
+概览过去把 closed 子级也计入五个子级名额；会话运行久了，已结束的节点会挤掉仍然活跃的子级，卡片也不会随关系结束而消失。现在概览不显示 closed 子级，stopped 仍保留（新消息可以唤醒它）；只剩 closed 关系时概览整体隐藏。
+
+`/agents` 树默认隐藏 closed，标题显示 `closed hidden`/`closed shown`，`c` 切换。被选中的节点、以及仍有可见后代的 closed 节点始终保留，因此裁剪不会丢失当前查看对象，也不会让可达 Agent 消失；fork 默认展开 closed，因为它可能整树都已关闭。Info 页的父子字段仍是完整关系，不随树过滤变化。
+
+类型检查和全部 117 项测试通过（TUI 25 项），新增概览隐藏 closed、父级行仍按 closed 语义着色、查看器默认隐藏/切换/选中保留，以及结构性保留 closed 节点；`agentActive` 与状态配色的等价性由现有概览排序/配色用例覆盖。
+
+同轮按反馈移除查看器的已读/未读跟踪：不再有 `N new` 提示，选中节点也不再隐式清除标记，Messages 页只显示数量、页码和收据，`r` 只重读对话页（提示也只在对话页出现）。概览活跃排序与状态配色的判定合并为导出的 `agentActive`，配色只额外保留 `retrying`→warning 一个例外，避免新增 activity 取值时两处走偏；新增导出不进入模型工具合同。
+
+真实 Pi 预览复查：`.local/tui-noread-messages.txt` 显示 Messages 页只有 `Messages: 1 · page 1/1` 与收据，`.local/tui-noread-history.txt` 显示 `r refresh` 仅在对话页出现在底部提示里。
+
+真实 Pi 无模型预览新增一个 closed 子级：`.local/tui-closed-widget-wide.txt` 显示概览只剩活跃与 stopped 子级，`.local/tui-closed-wide-hidden.txt`、`.local/tui-closed-narrow-hidden.txt` 显示 120/60 列树下 closed 默认隐藏，`.local/tui-closed-narrow-shown.txt` 显示 `c` 展开及标题状态变化。预览进程正常退出，未做模型协作验证。
 
 ## 保留的边界
 

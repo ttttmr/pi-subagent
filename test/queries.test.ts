@@ -76,3 +76,17 @@ test("list state filter applies to children only and defaults to no filter", () 
   assert.throws(() => manager.state.listAgents("r", { states: [] }), /QUERY_STATES_INVALID/);
   assert.throws(() => manager.state.listAgents("r", { states: ["bogus"] }), /QUERY_STATES_INVALID/);
 });
+
+test("list exclude filter drops states before paging and combines with the include filter", () => {
+  const { manager } = setup();
+  manager.state.markStopped("a", "normal");
+  assert.deepEqual(manager.state.listAgents("r", { excludeStates: ["stopped"] }).agents, []);
+  assert.deepEqual(manager.state.listAgents("r", { recursive: true, excludeStates: ["starting"] }).agents.map((agent) => agent.agentId), ["a"]);
+  assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["stopped", "starting"], excludeStates: ["starting"] }).agents.map((agent) => agent.agentId), ["a"]);
+  // Exclusion shrinks the candidate set first, so a page is never left short by dropped states.
+  const page = manager.state.listAgents("r", { recursive: true, excludeStates: ["stopped"], limit: 1 });
+  assert.deepEqual(page.agents.map((agent) => agent.agentId), ["c"]);
+  assert.equal(page.hasMore, false);
+  assert.throws(() => manager.state.listAgents("r", { excludeStates: [] }), /QUERY_STATES_INVALID/);
+  assert.throws(() => manager.state.listAgents("r", { excludeStates: ["bogus"] }), /QUERY_STATES_INVALID/);
+});

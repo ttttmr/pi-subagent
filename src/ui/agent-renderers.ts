@@ -88,7 +88,9 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
         const all = [self, ...(data.parent ? [parent] : []), ...children];
         const listLabels = agentLabels(all.map((item) => ({ agentId: String(item.agentId), name: String(item.name ?? "Agent") })), String(self.agentId));
         const states = Array.isArray(args.states) ? args.states.map(String) : [];
-        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(states.length ? [`filter · ${states.join(", ")}`] : []), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
+        const excluded = Array.isArray(args.excludeStates) ? args.excludeStates.map(String) : [];
+        const filters = [states.join(", "), ...(excluded.length ? [`not ${excluded.join(", ")}`] : [])].filter(Boolean).join(" · ");
+        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(filters ? [`filter · ${filters}`] : []), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
       } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
       else if (action === "profiles") {
         const profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];

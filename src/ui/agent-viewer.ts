@@ -22,7 +22,6 @@ export class AgentViewer implements Component {
   private treeOffset = 0;
   private offsets = new Map<string, number>();
   private messagePages = new Map<string, number>();
-  private seenMessages = new Map<string, number>();
   private history?: AgentHistoryPage;
   private historyAgentId?: string;
   private historyCursors: (string | undefined)[] = [undefined];
@@ -31,20 +30,31 @@ export class AgentViewer implements Component {
   private historyError?: string;
   private historyStale = false;
   private expandedDetails = false;
+  private showClosed: boolean;
   private unsubscribe: () => void;
   private disposed = false;
 
   constructor(private state: StateCore, private selfId: string, private historical: boolean, private theme: Theme, private keys: Pick<KeybindingsManager, "matches" | "getKeys">, private requestRender: () => void, private rows: () => number, private done: () => void) {
     this.selectedId = selfId;
+    // A fork can be entirely closed; hiding closed nodes there would leave nothing to browse.
+    this.showClosed = historical;
     this.unsubscribe = state.subscribe(() => { this.historyStale = true; this.requestRender(); });
   }
   invalidate(): void {}
   dispose(): void { if (this.disposed) return; this.disposed = true; this.unsubscribe(); }
   close(): void { this.dispose(); this.done(); }
   private agents(): AgentRecord[] { return this.state.getAgents(); }
+  /** Closed nodes are pruned unless they still lead to a visible agent or hold the selection. */
   private treeRows(): AgentTreeRow[] {
     const agents = this.agents();
-    const visit = (parent: string | null, depth: number): AgentTreeRow[] => agents.filter((agent) => agent.parentAgentId === parent).flatMap((agent) => [{ agent, depth }, ...(this.collapsed.has(agent.agentId) ? [] : visit(agent.agentId, depth + 1))]);
+    const pinned = new Set<string>();
+    for (let agent = this.state.getAgent(this.selectedId); agent; agent = agent.parentAgentId ? this.state.getAgent(agent.parentAgentId) : undefined) pinned.add(agent.agentId);
+    const hidden = (agent: AgentRecord) => !this.showClosed && agent.state === "closed" && !pinned.has(agent.agentId);
+    const visit = (parent: string | null, depth: number): AgentTreeRow[] => agents.filter((agent) => agent.parentAgentId === parent).flatMap((agent) => {
+      if (this.collapsed.has(agent.agentId)) return hidden(agent) ? [] : [{ agent, depth }];
+      const descendants = visit(agent.agentId, depth + 1);
+      return hidden(agent) && !descendants.length ? [] : [{ agent, depth }, ...descendants];
+    });
     return visit(null, 0);
   }
   private offsetKey(): string { return `${this.selectedId}:${this.tab}:${this.tab === 1 ? this.messagePages.get(this.selectedId) ?? 0 : this.tab === 2 ? this.historyPage : 0}`; }
@@ -52,7 +62,6 @@ export class AgentViewer implements Component {
   private select(id: string): void {
     if (this.selectedId === id) return;
     this.selectedId = id;
-    if (!this.seenMessages.has(id)) this.seenMessages.set(id, this.state.countMessages(id));
     if (this.tab === 2) this.loadHistory(true);
   }
   private loadHistory(restorePosition: boolean): void {
@@ -89,12 +98,10 @@ export class AgentViewer implements Component {
     else if (["1", "2", "3"].includes(data)) {
       this.tab = Number(data) - 1; this.focus = "detail";
       if (this.tab === 2 && this.historyAgentId !== this.selectedId) this.loadHistory(true);
-      if (!this.seenMessages.has(this.selectedId)) this.seenMessages.set(this.selectedId, this.state.countMessages(this.selectedId));
-    } else if (data === "r") {
-      if (this.tab === 2) this.loadHistory(false);
-      this.seenMessages.set(this.selectedId, this.state.countMessages(this.selectedId));
-    } else if (data === "n" || data === "p") this.page(data === "n" ? 1 : -1);
+    } else if (data === "r" && this.tab === 2) this.loadHistory(false);
+    else if (data === "n" || data === "p") this.page(data === "n" ? 1 : -1);
     else if (data === "e") this.expandedDetails = !this.expandedDetails;
+    else if (data === "c") this.showClosed = !this.showClosed;
     else if (this.focus === "tree") {
       const rows = this.treeRows(), index = rows.findIndex((row) => row.agent.agentId === this.selectedId);
       if (match("tui.select.up")) this.select(rows[Math.max(0, index - 1)]?.agent.agentId ?? this.selectedId);
@@ -130,8 +137,7 @@ export class AgentViewer implements Component {
     if (this.tab === 1) {
       const count = this.state.countMessages(agent.agentId), page = this.messagePages.get(agent.agentId) ?? 0;
       const messages = this.state.getMessages(agent.agentId, { offset: page * 10, limit: 10 });
-      const fresh = Math.max(0, count - (this.seenMessages.get(agent.agentId) ?? count));
-      return [`Messages: ${count} · page ${page + 1}/${Math.max(1, Math.ceil(count / 10))}${fresh ? ` · ${fresh} new (r to clear)` : ""}`, ...messages.map((message) => `\n${agentMessageLines(message, labels, this.expandedDetails, width, this.theme).join("\n")}`), ...(messages.length ? [] : ["No messages"])].join("\n");
+      return [`Messages: ${count} · page ${page + 1}/${Math.max(1, Math.ceil(count / 10))}`, ...messages.map((message) => `\n${agentMessageLines(message, labels, this.expandedDetails, width, this.theme).join("\n")}`), ...(messages.length ? [] : ["No messages"])].join("\n");
     }
     if (this.historyError) return agentDisplayText(this.historyError);
     if (!this.history) return "Press 3 to load history";
@@ -166,12 +172,12 @@ export class AgentViewer implements Component {
     const hint = (key: Parameters<KeybindingsManager["getKeys"]>[0]) => this.keys.getKeys(key).join("/");
     const selectedLabel = labels.get(this.selectedId);
     const lines = [
-      this.theme.fg("accent", agentClipLine(`Agents${!wide && this.focus === "detail" && selectedLabel ? ` · ${selectedLabel}` : ""}`, width)),
+      this.theme.fg("accent", agentClipLine(`Agents${!wide && this.focus === "detail" && selectedLabel ? ` · ${selectedLabel}` : ""} · closed ${this.showClosed ? "shown" : "hidden"}`, width)),
       agentClipLine(`${this.historical ? "Historical" : "Read-only"} · ${this.focus === "tree" ? "[Tree]" : "Tree"} · ${(width < 70 ? ["Info", "Msgs", "Log"] : ["Info", "Messages", "History"]).map((name, index) => `${index + 1} ${this.tab === index ? `[${name}]` : name}`).join("  ")} · ${offset + 1}/${detail.length}`, width),
       ...body,
       this.theme.fg("dim", agentClipLine(`${hint("tui.select.up")}/${hint("tui.select.down")} ${this.focus === "tree" ? "select" : "scroll"} · ${hint("tui.input.tab")} focus · ${hint("tui.select.cancel")} ${this.focus === "tree" ? "close" : "back"}`, width)),
       this.theme.fg("dim", agentClipLine(this.focus === "tree" ? `${hint("tui.editor.cursorLeft")}/${hint("tui.editor.cursorRight")} tree · ${hint("tui.select.confirm")} details` : `${hint("tui.select.pageUp")}/${hint("tui.select.pageDown")} scroll page`, width)),
-      this.theme.fg("dim", agentClipLine("1/2/3 tabs · n/p pages · r refresh · e details", width)),
+      this.theme.fg("dim", agentClipLine(`1/2/3 tabs · n/p pages${this.tab === 2 ? " · r refresh" : ""} · c closed · e details`, width)),
     ].map((line) => agentClipLine(line, width));
     if (!framed) return lines;
     const edge = (text: string) => this.theme.fg("border", text);
