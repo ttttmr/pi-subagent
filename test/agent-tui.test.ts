@@ -11,10 +11,11 @@ import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWid
 import { agentToolRenderers, registerAgentMessageRenderer, registerCoordinationMessageRenderers, registerDeliveryReceiptRenderer, registerTurnErrorRenderer } from "../src/ui/agent-renderers.ts";
 import { agentMessageLines } from "../src/ui/agent-messages.ts";
 import { AgentViewer } from "../src/ui/agent-viewer.ts";
+import { AgentDetail } from "../src/ui/agent-detail.ts";
 import { AgentTuiController } from "../src/ui/agent-tui.ts";
 
 initTheme("dark", false);
-const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text } as Theme;
+const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } as Theme;
 function fixture() {
   const port = new FakeNativeStatePort({ rootSessionId: "test" });
   const state = new StateCore(port);
@@ -268,8 +269,8 @@ test("widget hides unregistered and standalone agents, but shows either relation
   const childWidget = agentWidgetLines(state.getAgents(), "a", false, 100).join("\n");
   assert.match(childWidget, /Root \(parent\)/);
   assert.doesNotMatch(childWidget, /\p{Script=Han}/u);
-  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
-  for (const tab of ["1", "2", "3"]) { view.handleInput(tab); assert.doesNotMatch(view.render(120).join("\n"), /\p{Script=Han}/u); }
+  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {}, () => {});
+  assert.doesNotMatch(view.render(120).join("\n"), /\p{Script=Han}/u);
   view.dispose();
   // A closed-only relation no longer keeps the overview alive, but the parent still anchors Self.
   state.markClosed("a");
@@ -372,22 +373,24 @@ test("turn-error cards come from System and keep the child name in the body", ()
   assertWidth(lines, 80);
 });
 
-test("viewer navigates tree, narrow details, messages and missing history without mutations", () => {
+test("viewer navigates the tree and delegates details without mutations", () => {
   const { state, port, child } = fixture(); child("a"); child("b", "a");
-  let closed = 0, redraws = 0;
+  let closed = 0, redraws = 0; const opened: string[] = [];
   const keys = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": "j" });
-  const view = new AgentViewer(state, "root_test", true, theme, keys, () => redraws++, () => 30, () => closed++);
+  const view = new AgentViewer(state, "root_test", true, theme, keys, () => redraws++, () => 30, (agentId) => opened.push(agentId), () => closed++);
   const before = port.readEntries().length;
-  assert.match(view.render(120).join("\n"), /Historical/);
+  assert.match(view.render(120).join("\n"), /historical/);
+  assert.match(view.render(120).join("\n"), /Self ·/);
   view.handleInput("j"); view.handleInput("\r");
-  assert.match(view.render(60).join("\n"), /Agents · 检查中文 a/);
-  assertWidth(view.render(30), 30);
-  view.handleInput("2"); assert.match(view.render(100).join("\n"), /No messages/);
-  view.handleInput("3"); assert.match(view.render(100).join("\n"), /History file missing/);
-  view.handleInput("\x1b"); assert.equal(closed, 0);
-  view.handleInput("\x1b"); assert.equal(closed, 1);
+  assert.deepEqual(opened, ["a"]);
+  assertWidth(view.render(30), 30); assertWidth(view.render(60), 60);
+  view.handleInput("j"); view.handleInput("\r");
+  assert.deepEqual(opened, ["a", "b"]);
   assert.equal(port.readEntries().length, before);
-  const count = redraws; state.markStarted("a", { observedAt: "now" }); assert.equal(redraws, count);
+  // Live state changes redraw the open tree (the registry write is markStarted's own).
+  const count = redraws; state.markStarted("a", { observedAt: "now" }); assert.equal(redraws, count + 1);
+  view.handleInput("\x1b"); assert.equal(closed, 1);
+  view.dispose();
 });
 
 test("viewer filters by state through the panel, keeps matches reachable and reports an empty result", () => {
@@ -399,7 +402,7 @@ test("viewer filters by state through the panel, keeps matches reachable and rep
   const roles: [string, string][] = [];
   const recording = { fg: (role: string, text: string) => { roles.push([role, text]); return text; }, bg: (_role: string, text: string) => text } as Theme;
   let closed = 0;
-  const view = new AgentViewer(state, "root_test", false, recording, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => closed++);
+  const view = new AgentViewer(state, "root_test", false, recording, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {}, () => closed++);
   const text = (width = 80) => { const lines = view.render(width); assertWidth(lines, width); return lines.join("\n"); };
   const roleOf = (label: string) => roles.filter(([, line]) => line.includes(label)).map(([role]) => role);
   // Default filter hides closed; a hidden state survives only as dim context for a visible descendant.
@@ -435,41 +438,91 @@ test("viewer filters by state through the panel, keeps matches reachable and rep
   view.dispose();
 });
 
-test("viewer merges delivery updates without read state, selection or scroll", () => {
+test("detail merges delivery updates into one message row without duplication", () => {
   const { state, child } = fixture(); child("a");
-  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
-  view.handleInput("2");
-  const before = view.render(100).join("\n");
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+  const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 20, () => {});
   const msg = state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: "第一条" });
+  detail.refresh();
   state.markMessageDelivery(msg.messageId, "delivered");
-  const text = view.render(100).join("\n");
-  assert.match(text, /Messages: 1/); assert.match(text, /delivered/);
-  assert.doesNotMatch(text, /new|read|unread/);
+  detail.refresh();
+  const text = detail.render(100).join("\n");
+  assert.match(text, /delivered/); assert.doesNotMatch(text, /accepted|unread/);
+  // The delivery envelope collapses into the message row; the body renders once.
   assert.equal(text.split("第一条").length, 2);
-  assert.match(before, /No messages/);
-  view.handleInput("r"); assert.match(view.render(100).join("\n"), /Messages: 1/);
-  view.dispose();
+  detail.dispose();
 });
 
-test("viewer loads paginated visible native history only on demand, filters reasoning, preserves page on refresh", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-agent-viewer-"));
+test("detail opens at the latest entries, backfills older pages at the top and filters reasoning", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-detail-"));
   try {
     const { state } = fixture(), path = join(dir, "child.jsonl");
     state.createAgent({ agentId: "a", name: "history", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
     const entries = Array.from({ length: 40 }, (_, index) => ({ type: "message", id: `m${index}`, message: { role: "assistant", content: [{ type: "thinking", thinking: "HIDDEN_REASONING" }, { type: "text", text: `答案${index}` }] } }));
     writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-    const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40, () => {});
-    view.handleInput("\x1b[B"); view.handleInput("3");
-    // Newest-first default: page 1 opens on the newest entry (答案39).
-    const first = view.render(120).join("\n"); assert.match(first, /答案39/); assert.doesNotMatch(first, /答案0/); assert.doesNotMatch(first, /HIDDEN_REASONING/);
-    view.handleInput("n"); assert.match(view.render(120).join("\n"), /答案9/);
-    assert.match(view.render(120).join("\n"), /page 2/);
-    view.handleInput("r"); assert.match(view.render(120).join("\n"), /page 2/);
-    view.handleInput("\t"); view.handleInput("\x1b[A"); view.handleInput("\x1b[B"); view.handleInput("\t");
-    assert.match(view.render(120).join("\n"), /page 2/);
-    view.handleInput("p"); assert.match(view.render(120).join("\n"), /page 1/);
-    view.dispose();
+    const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+    const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 40, () => {});
+    const first = detail.render(120).join("\n");
+    assert.match(first, /答案39/); assert.doesNotMatch(first, /答案0|HIDDEN_REASONING/);
+    assert.match(first, /↑ earlier/);
+    // Home jumps to the top; reaching the boundary loads the previous page in place.
+    detail.handleInput("\x1b[H");
+    const older = detail.render(120).join("\n");
+    assert.match(older, /答案0/); assert.doesNotMatch(older, /答案39|↑ earlier/);
+    // Refresh preserves the backfilled window instead of snapping back to the tail.
+    detail.refresh();
+    assert.match(detail.render(120).join("\n"), /答案0/);
+    detail.dispose();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail tail-follows while working and reports new entries when scrolled up", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-detail-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "live", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    const append = (texts: string[]) => writeFileSync(path, texts.map((text, index) => JSON.stringify({ type: "message", id: `n${index}_${text}`, message: { role: "assistant", content: [{ type: "text", text }] } })).join("\n") + "\n", { flag: "a" });
+    append(Array.from({ length: 12 }, (_, index) => `早期${index}`));
+    state.markStarted("a", { observedAt: "now" }); state.markActivity("a", "tool");
+    const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+    // A viewport shorter than the conversation so scrolling actually matters.
+    const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 12, () => {});
+    const first = detail.render(100).join("\n");
+    assert.match(first, /早期11/); assert.match(first, /live/);
+    // New output while pinned stays glued to the tail.
+    append(["滚动输出"]);
+    detail.refresh();
+    assert.match(detail.render(100).join("\n"), /滚动输出/);
+    // Scrolled up, new arrivals keep position and surface a counter instead of yanking the view.
+    detail.handleInput("\x1b[H");
+    append(["更新输出"]);
+    detail.refresh();
+    const scrolled = detail.render(100).join("\n");
+    assert.doesNotMatch(scrolled, /更新输出/); assert.match(scrolled, /↓ 1 new/);
+    detail.handleInput("\x1b[F");
+    assert.match(detail.render(100).join("\n"), /更新输出/);
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail shows identity, model and relations, drops activity churn and survives missing files", () => {
+  const { state, child } = fixture();
+  child("a", "root_test", "Worker"); state.markStarted("a", { observedAt: "now", model: { provider: "openai-codex", id: "gpt-5.6-luna" } });
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+  const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 30, () => {});
+  const text = detail.render(100).join("\n");
+  assert.match(text, /Worker ·/); assert.match(text, /ID: a/); assert.match(text, /Parent: Self/); assert.match(text, /Cwd: \/project/);
+  // Activity flips write observation envelopes but never enter the dialog.
+  state.markActivity("a", "generating"); state.markActivity("a", "tool");
+  detail.refresh();
+  const churn = detail.render(100).join("\n");
+  // The spawn milestone stays; per-activity observations never enter the dialog.
+  assert.equal(churn.split("agent_observation").length, 2); assert.match(churn, /Worker · tool/);
+  // Missing history file is an explicit read error, not a crash.
+  state.createAgent({ agentId: "ghost", name: "ghost", parentAgentId: "root_test", cwd: "/project", childSessionFile: "/missing/ghost.jsonl" });
+  const missing = new AgentDetail(state, "root_test", "ghost", theme, keys, () => {}, () => 30, () => {});
+  assert.match(missing.render(100).join("\n"), /history file missing/);
+  missing.dispose(); detail.dispose();
 });
 
 test("controller is a no-op in RPC and print even when hasUI is true", async () => {
@@ -502,16 +555,158 @@ test("controller coalesces idle-root background redraws and releases subscriptio
   assert.equal(renders, 1); assert.equal(cleared, 2);
 });
 
-test("viewer retains detail scroll across background updates and tree navigation", () => {
+test("detail retains scroll across background updates and closes back to the tree", () => {
   const { state, child } = fixture(); child("a"); state.markStarted("a", { observedAt: "now" });
   state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: Array.from({ length: 40 }, (_, n) => `行号 ${n}`).join("\n") });
-  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 18, () => {});
-  view.handleInput("2"); view.render(100); view.handleInput("\x1b[6~");
-  const before = view.render(100).join("\n"); assert.match(before, /行号 5/);
+  let closed = 0;
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+  const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 24, () => closed++);
+  detail.render(100); detail.handleInput("\x1b[6~");
+  const range = (text: string) => text.match(/\d+-\d+\/\d+/)?.[0];
+  const before = detail.render(100).join("\n"); assert.match(before, /行号 5/);
   state.markActivity("a", "tool");
-  const after = view.render(100).join("\n");
-  assert.equal(after.replace("· tool", "· idle"), before);
-  view.handleInput("\t"); view.handleInput("\x1b[B"); view.handleInput("\x1b[A"); view.handleInput("\t");
-  assert.equal(view.render(100).join("\n"), after);
-  view.dispose();
+  detail.refresh();
+  const after = detail.render(100).join("\n");
+  // The status moved to tool, but the scrolled viewport stayed anchored.
+  assert.match(after, /检查中文 · tool/); assert.equal(range(after), range(before)); assert.match(after, /行号 5/);
+  detail.handleInput("\x1b"); assert.equal(closed, 1);
+});
+
+test("detail renders user and assistant entries through Pi's native message components", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-native-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "Native", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    writeFileSync(path, [
+      { type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "请检查 `README`\n\n- 一" }] } },
+      { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "## 结论\n\n```ts\nconst x = 1;\n```" }] } },
+      { type: "message", id: "a2", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: { command: "ls -la" } }] } },
+      { type: "message", id: "t1", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", isError: false, content: [{ type: "text", text: "output-line" }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    state.markStarted("a", { observedAt: "now" });
+    const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40, () => {});
+    const lines = detail.render(80);
+    const text = agentDisplayText(lines.join("\n"));
+    // Assistant Markdown and the user message render as content, not as raw history headers.
+    assert.match(text, /结论/); assert.match(text, /const x = 1;/); assert.match(text, /请检查/);
+    assert.doesNotMatch(text, /^assistant$/m); assert.doesNotMatch(text, /^user$/m);
+    // A tool call and its result share one card: the title appears once, then args and output.
+    assert.equal(text.split("bash").length, 2);
+    assert.match(text, /bash[\s\S]*"command": "ls -la"[\s\S]*output-line/);
+    // Blocks are separated by blank lines, matching Pi's transcript spacing. Strip the frame so
+    // the assertion sees content lines only.
+    const content = lines.map((line) => agentDisplayText(line).replace(/^\s*│\s?/, "").replace(/\s*│\s*$/, ""));
+    const between = (from: RegExp, to: RegExp) => {
+      const start = content.findIndex((line) => from.test(line));
+      const end = content.findIndex((line, index) => index > start && to.test(line));
+      return content.slice(start + 1, end).some((line) => line.trim() === "");
+    };
+    assert.ok(between(/请检查 README/, /结论/), "user turn and assistant turn are separated");
+    assert.ok(between(/const x = 1;/, /bash/), "assistant turn and tool card are separated");
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail keeps chronological order across multi-page bursts and backfill", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-order-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "Order", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    const line = (index: number) => JSON.stringify({ type: "message", id: `m${index}`, message: { role: "assistant", content: [{ type: "text", text: `MSG-${index}` }] } }) + "\n";
+    writeFileSync(path, Array.from({ length: 100 }, (_, index) => line(index)).join(""));
+    state.markStarted("a", { observedAt: "now" });
+    const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
+    const internals = detail as unknown as { items: { type: string; text?: string }[]; hasMoreOlder: boolean };
+    const sequence = () => internals.items.filter((item) => item.type === "assistant").map((item) => Number(String(item.text).replace("MSG-", "")));
+    const assertAscending = (label: string) => {
+      const values = sequence();
+      assert.ok(values.every((value, index) => index === 0 || value > values[index - 1]!), `${label} must be strictly ascending`);
+      assert.equal(new Set(values).size, values.length, `${label} must not duplicate entries`);
+    };
+    assertAscending("initial window");
+    // A burst larger than one page used to append later pages past earlier ones.
+    writeFileSync(path, Array.from({ length: 100 + 65 }, (_, index) => line(index)).join(""));
+    detail.refresh();
+    assertAscending("after 65-entry burst");
+    assert.equal(sequence().at(-1), 164, "the newest entry must survive the burst");
+    // Repeated backfill to the oldest page used to reverse page order.
+    for (let pass = 0; pass < 6 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[H"); detail.render(80); assertAscending(`backfill pass ${pass}`); }
+    assert.equal(internals.hasMoreOlder, false, "backfill should reach the oldest entry");
+    assert.equal(sequence()[0], 0);
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail pairs each tool result with the call carrying its toolCallId", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-parallel-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "Parallel", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    // Two calls in one assistant turn, then both results — positional pairing mismatches these.
+    writeFileSync(path, [
+      { type: "message", id: "a1", message: { role: "assistant", content: [
+        { type: "toolCall", id: "tc1", name: "read", arguments: { path: "/a" } },
+        { type: "toolCall", id: "tc2", name: "read", arguments: { path: "/b" } },
+      ] } },
+      { type: "message", id: "r1", message: { role: "toolResult", toolCallId: "tc1", toolName: "read", isError: false, content: [{ type: "text", text: "RESULT-A" }] } },
+      { type: "message", id: "r2", message: { role: "toolResult", toolCallId: "tc2", toolName: "read", isError: false, content: [{ type: "text", text: "RESULT-B" }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    state.markStarted("a", { observedAt: "now" });
+    const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40, () => {});
+    const text = agentDisplayText(detail.render(80).join("\n"));
+    const callA = text.indexOf('"/a"');
+    const callB = text.indexOf('"/b"');
+    const resultA = text.indexOf("RESULT-A");
+    const resultB = text.indexOf("RESULT-B");
+    // Each result must follow its own call and precede the other result.
+    assert.ok(callA < resultA && resultA < callB, `call /a then RESULT-A then call /b, got ${callA},${resultA},${callB}`);
+    assert.ok(callB < resultB, "call /b precedes RESULT-B");
+    assert.equal(text.split("read").length, 3, "each call renders one card");
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail backfill still reaches the oldest entry after dropped churn inflates coverage", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-churn-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "Churn", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    writeFileSync(path, Array.from({ length: 90 }, (_, index) => JSON.stringify({ type: "message", id: `m${index}`, message: { role: "assistant", content: [{ type: "text", text: `MSG-${index}` }] } })).join("\n") + "\n");
+    state.markStarted("a", { observedAt: "now" });
+    const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
+    const internals = detail as unknown as { items: { type: string; text?: string }[]; hasMoreOlder: boolean };
+    const sequence = () => internals.items.filter((item) => item.type === "assistant").map((item) => Number(String(item.text).replace("MSG-", "")));
+    detail.handleInput("\x1b[H"); detail.render(80);
+    detail.handleInput("\x1b[H"); detail.render(80);
+    assert.equal(sequence()[0], 0, "two backfills should reach the oldest entry");
+    // Dropped activity observations advance covered positions without adding rows.
+    for (let index = 0; index < 120; index++) state.markActivity("a", index % 2 ? "generating" : "tool");
+    detail.refresh();
+    assert.equal(internals.hasMoreOlder, true, "churn alone must not claim the oldest entry is loaded");
+    // Coverage-based paging must still notice there is nothing older and clear the hint.
+    for (let pass = 0; pass < 4 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[H"); detail.render(80); }
+    assert.equal(internals.hasMoreOlder, false, "backfill must not stall once every entry is loaded");
+    assert.equal(sequence()[0], 0);
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("detail re-labels cached rows when a same-named sibling appears", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-label-"));
+  try {
+    const { state } = fixture(), path = join(dir, "child.jsonl");
+    state.createAgent({ agentId: "a", name: "Review", parentAgentId: "root_test", cwd: dir, childSessionFile: path });
+    writeFileSync(path, JSON.stringify({ type: "message", id: "m1", message: { role: "assistant", content: [{ type: "text", text: "hello" }] } }) + "\n");
+    state.markStarted("a", { observedAt: "now" });
+    state.acceptMessage({ fromAgentId: "a", toAgentId: "root_test", text: "第一条" });
+    const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {});
+    const rows = () => agentDisplayText(detail.render(80).join("\n")).split("\n").filter((line) => line.includes("→"));
+    assert.match(rows()[0]!, /Review → Self/, "the only agent needs no disambiguation suffix");
+    // A same-named sibling must re-render the cached message row with the short-ID suffix.
+    state.createAgent({ agentId: "b", name: "Review", parentAgentId: "root_test", cwd: dir, childSessionFile: join(dir, "b.jsonl") });
+    state.markStarted("b", { observedAt: "now" });
+    detail.refresh();
+    assert.match(rows()[0]!, /Review a → Self/, "cached rows must pick up the new disambiguated label");
+    detail.dispose();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

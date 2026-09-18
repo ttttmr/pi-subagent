@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StateCore } from "../../src/core/state.ts";
@@ -17,12 +17,24 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
   } }));
   registerAgentMessageRenderer(pi);
   let timer: ReturnType<typeof setInterval> | undefined;
+  let outputTimer: ReturnType<typeof setInterval> | undefined;
+  let dir = join(process.cwd(), ".local", "tui-preview");
   pi.on("session_start", (_event, ctx) => {
-    const dir = join(ctx.cwd, ".local", "tui-preview"); mkdirSync(dir, { recursive: true });
+    dir = join(ctx.cwd, ".local", "tui-preview"); mkdirSync(dir, { recursive: true });
     state.registerRoot({ name: "Root", agentId: "root_preview", cwd: "/project", childSessionFile: join(dir, "root.jsonl") });
     for (const [agentId, parentAgentId, name] of [["agent_abcd11", "root_preview", "实现"], ["agent_abcd12", "root_preview", "检查"], ["agent_repro", "agent_abcd12", "复现中文边界"], ["agent_archived", "root_preview", "归档旧任务"]] as const) {
       const path = join(dir, `${agentId}.jsonl`);
-      writeFileSync(path, Array.from({ length: 45 }, (_, index) => JSON.stringify({ type: "message", id: `preview-${index}`, timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: `可见对话 ${index + 1}：核对恢复行为与中文宽度。` }, { type: "thinking", thinking: "PREVIEW_HIDDEN_REASONING" }] } })).join("\n") + "\n");
+      // One agent gets a realistic mixed transcript so the native message components are visible.
+      const transcript = agentId === "agent_abcd12"
+        ? [
+          { type: "message", id: "preview-u1", timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "请检查恢复边界，**不要**修改文件。\n\n- 启动顺序\n- 错误传播" }] } },
+          { type: "message", id: "preview-a1", timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: "## 检查结论\n\n发现两处边界问题：\n\n```ts\nif (!owner) throw new StateError(\"FORK_READ_ONLY\");\n```" }, { type: "thinking", thinking: "PREVIEW_HIDDEN_REASONING" }] } },
+          { type: "message", id: "preview-a2", timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "toolCall", id: "preview-tc1", name: "bash", arguments: { command: "ls -la /tmp | head -5" } }] } },
+          { type: "message", id: "preview-t1", timestamp: "2026-01-01T00:00:00Z", message: { role: "toolResult", toolCallId: "preview-tc1", toolName: "bash", isError: false, content: [{ type: "text", text: "lrwxr-xr-x@ 1 root  wheel  11 May  1 03:33 /tmp -> private/tmp" }] } },
+          ...Array.from({ length: 40 }, (_, index) => ({ type: "message", id: `preview-${index}`, timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: `可见对话 ${index + 1}：核对恢复行为与中文宽度。` }, { type: "thinking", thinking: "PREVIEW_HIDDEN_REASONING" }] } })),
+        ]
+        : Array.from({ length: 45 }, (_, index) => ({ type: "message", id: `preview-${index}`, timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: `可见对话 ${index + 1}：核对恢复行为与中文宽度。` }, { type: "thinking", thinking: "PREVIEW_HIDDEN_REASONING" }] } }));
+      writeFileSync(path, transcript.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
       state.createAgent({ agentId, parentAgentId, name, cwd: "/project", childSessionFile: path, model: { provider: "preview", id: "no-model-called" }, thinkingLevel: "high" });
       state.markStarted(agentId!, { observedAt: "2026-01-01T00:00:00Z" });
     }
@@ -84,5 +96,14 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
     let count = 0;
     timer = setInterval(() => { state.markActivity("agent_abcd11", ++count % 2 ? "generating" : "tool"); }, 1500);
   } });
-  pi.on("session_shutdown", () => { clearInterval(timer); tui.dispose(); });
+  pi.registerCommand("preview_output", { description: "Toggle synthetic dialog output for a working child", handler: async () => {
+    if (outputTimer) { clearInterval(outputTimer); outputTimer = undefined; return; }
+    let count = 45;
+    outputTimer = setInterval(() => {
+      count += 1;
+      state.markActivity("agent_abcd11", "generating");
+      appendFileSync(join(dir, "agent_abcd11.jsonl"), JSON.stringify({ type: "message", id: `preview-live-${count}`, timestamp: "2026-01-01T00:00:00Z", message: { role: "assistant", content: [{ type: "text", text: `新增输出 ${count}：自动刷新可见。` }] } }) + "\n");
+    }, 1500);
+  } });
+  pi.on("session_shutdown", () => { clearInterval(timer); clearInterval(outputTimer); tui.dispose(); });
 }

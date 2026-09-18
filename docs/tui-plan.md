@@ -1,6 +1,6 @@
 # Agent TUI 可观察性设计与实施计划
 
-状态：用户已批准并实现极简展示及八工具专用模板。验证结果见[验证记录](validation/tui.md)。功能基线为 `9492e3c`，批准计划为 `3c2b0c0`。协调合同以 [Agent-only 设计](design.md) 为准。
+状态：用户已批准并实现极简展示、八工具专用模板，以及树 / 叠加详情两级查看器。验证结果见[验证记录](validation/tui.md)。功能基线为 `9492e3c`，批准计划为 `3c2b0c0`。协调合同以 [Agent-only 设计](design.md) 为准。
 
 ## 目标与边界
 
@@ -62,29 +62,40 @@ Self → Review                              accepted
 
 调用未完成时使用 creating/sending/checking 等进行时；失败显示原因，旧版缺少 details 时回退文本。原始参数和结构化结果仅在展开时显示，模型工具合同不变。工具调用的名称与回执为该调用的展示快照；reload 在注册表恢复前构建组件时，允许补齐尚未解析的名称，不改写已知名称或回执。不会用最新执行状态改写旧记录；查看器和概览显示最新状态。
 
-## 三、`/agents` 查看器
+## 三、`/agents` 两级查看器
 
-宽屏树和详情并排，窄屏在树与详情间切换。标题不再重复 self/view 身份；树选中项标记当前查看对象，窄屏详情标题保留所选名称。Self 始终绑定当前会话，而非当前选中节点。
+`/agents` 先打开一个只读关系树面板；选中节点按 `Enter`，在树面板之上叠加第二个详情面板。两个面板都是 Pi overlay，详情关闭后焦点自动回到树，树的状态在后台继续刷新。树选中项标记当前查看对象，Self 始终绑定当前会话，而非当前选中节点。
 
-| 页 | 默认内容 | `e` 展开 |
+### 树面板
+
+- 每行显示名称、缩进树线和状态（`open` 显示 activity，否则显示生命周期），状态按既有语义着色；selected/self 行用 accent，结构行 dim。
+- 高度自适应内容并受终端行数约束；无匹配时显示 `No agents match the filter · f to change`，空注册表显示 `No agents`。
+- 使用注入 keybindings：`↑↓` 选择，`←→` 折叠或跳到父/子，`Enter` 打开详情，`f` 打开筛选，`Esc` 关闭。
+
+### 详情面板（叠加）
+
+上下结构：上方是基础信息，下方是只读对话列表。
+
+| 区域 | 默认内容 | `e` 展开 |
 | --- | --- | --- |
-| Info | 一个状态、存在的父子关系、退出原因 | 完整 ID、模型、思考级别、目录、观察时间、session 路径 |
-| Messages | 收发方向、正文、最新收据及失败原因 | ID、时间、模式、完整正文 |
-| History | 可见 user/assistant、工具调用/结果、事件 | 工具 payload、历史时间及消息技术信息 |
+| 基础信息 | 名称与状态、ID、模型/思考/Profile、父子关系、Cwd，存在的退出原因与最近回合错误 | session 路径、创建/观察/关闭时间 |
+| 对话列表 | 合并时间线中的 user/assistant、工具调用/结果、事件、协调消息 | 工具 payload、历史时间及消息技术信息 |
 
 不显示 `Parent: none`、`Children: none`、`Stop reason: none` 等空字段。
 
-- 使用注入 keybindings：方向键导航或滚动，Tab 切换区域，Esc 返回/关闭；1/2/3 页签、n/p 分页、r 刷新、e 详情、f 筛选。
-- 保留选择、各 Agent 浏览位置和编辑器草稿；新消息不抢滚动位置。查看器不跟踪已读/未读，只展示状态与收据；`r` 仅用于重读对话页。
-- 消息每页 10 条并按 messageId 合并收据；历史每页 30 项，按需读取，仅缓存一页正文。
-- 保留 closed/stopped 节点记录；tree 默认只在 `closed: hide` 下裁剪，fork 标记 historical 且默认不筛。缺失历史、读取错误、截断均显式呈现。
+- user/assistant 条目直接复用 Pi 导出的原生消息组件（`UserMessageComponent`、`AssistantMessageComponent`），所以 Markdown、代码高亮、用户消息背景卡片和 thinking 可见性与 Pi 主对话一致；工具条目用 Pi 的标题/输出样式（`toolTitle` 粗体 + `toolOutput` 正文，默认折叠 10 行，`e` 展开完整 payload），工具结果紧贴其调用。协调消息与事件保留本扩展自己的方向+收据布局，因为 Pi 没有对应语义。
+- 列表按时间顺序展示，打开时锚定最新；`↑↓` 逐行滚动，`PageUp/PageDown` 翻页，`Home/End` 跳到最早/最新，`e` 展开技术字段，`r` 立即重读，`Esc` 返回树。Pi 的 regular TUI 模式下 `PageUp/PageDown` 可能被终端自身滚动缓冲或 tmux copy-mode 截走，此时用 `↑↓` 滚动。
+- 每页 30 项按需读取；滚动到顶部时自动回填更早的一页并保持视觉锚点。对话内容不可编辑，也没有发送或生命周期入口。
+- 合并语义：`agent_message` 按 messageId 折叠，投递状态更新就地改写同一行而不是重复正文；活动心跳类 `agent_observation`（open 下的 generating/tool 等）不进入对话，`starting/closing/stopped/closed/unknown` 等生命周期里程碑与 stopReason 保留。
+- 自动刷新：state 订阅（注册表写入防抖合并）加 1.5s 轮询；轮询用文件 mtime/size 与注册表条数门控，正在工作的 Agent 无条件重读。贴底时新消息自动跟随；已向上滚动时保持位置，并在状态行显示 `↓ N new`。
 - 不显示 hidden reasoning 或原始 RPC；可见工具文本可能含用户打印的敏感信息，不宣称全面脱敏。
+- 保留 closed/stopped 节点记录；tree 默认只在 `closed: hide` 下裁剪，fork 标记 historical 且默认不筛。缺失历史、读取错误、截断均显式呈现。
 
 ### 状态筛选
 
-筛选只作用于关系树，不改 Messages/History 页，不做排序。六个生命周期状态各有一个三态值 `any / only / hide`，与 `agent_list` 的 `states`（选择）和 `excludeStates`（排除）同一语义；三态单行不会产生“同时只选又排除”的矛盾条件。
+筛选只作用于关系树，不改对话列表，不做排序。六个生命周期状态各有一个三态值 `any / only / hide`，与 `agent_list` 的 `states`（选择）和 `excludeStates`（排除）同一语义；三态单行不会产生“同时只选又排除”的矛盾条件。
 
-- `f` 打开筛选面板（复用 Pi 的 SettingsList 与主题），空格/回车循环当前行，`x` 一键清空，Esc 返回树。宽屏面板占详情栏、树保留在左栏以实时看到筛选效果；窄屏面板替换正文。面板以 `[Filter]` 标记焦点。标题显示 `filter · hide closed`、`filter · only open` 之类的固定顺序标签，为空时显示 `filter · all`。
+- `f` 打开筛选面板（复用 Pi 的 SettingsList 与主题），空格/回车循环当前行，`x` 一键清空，Esc 返回树。面板固定显示在树行下方，筛选变化即时反映到上方树。面板以 `[Filter]` 标记焦点。标题显示 `filter · hide closed`、`filter · only open` 之类的固定顺序标签，为空时显示 `filter · all`。
 - 默认值：live 会话 `closed: hide`（与之前 `c` 的行为一致），fork 全 `any`。筛选随查看器打开存在，不落盘、不传给模型工具。
 - 结构行：自身不匹配但有可见后代的节点以 dim 保留，`only` 筛选不会让匹配项变成孤儿；折叠只隐藏后代，不会把整棵有匹配的子树拿走。
 - 选中项：改筛选条件时选中项先迁移到自身、最近的匹配祖先或首个可见匹配行，所以树里看到的就是筛选结果；节点自身发生状态变化时不隐藏，直到选中项移开。没有任何匹配时显示 `No agents match the filter · f to change`，选中项保留供右侧详情继续使用。
@@ -94,10 +105,10 @@ Self → Review                              accepted
 1. 状态订阅及只读投影 → 提交后通知、异常隔离、收据去重、释放订阅。
 2. 消息与八工具模板 → 部分参数、失败/旧结果、名称冲突、调用结果去重、快照稳定、中文宽度。
 3. 概览 → 四种父子关系组合、隐藏兄弟/孙级、无计数、有限行高、后台刷新。
-4. 查看器 → 导航、折叠/展开、分页、滚动保留、只读历史、异常提示、状态筛选与选中迁移。
+4. 查看器 → 树导航、叠加详情、回填与滚动保留、自动刷新与 `↓ N new`、只读历史、异常提示、状态筛选与选中迁移。
 5. `npm run typecheck`、`npm test`，以及 tmux 中的真实 Pi TUI 宽窄布局、消息、原生工具容器验收。
 6. 更新 README 和验证记录；原始捕获和合成会话只写忽略的 `.local/`。
 
-代码集中在 `src/ui/agent-format.ts`、`agent-messages.ts`、`agent-renderers.ts`、`agent-tui.ts`、`agent-viewer.ts`。core 只增加状态订阅及消息计数/分页查询。`ctx.mode === "tui"` 保护交互 UI；session shutdown/reload/switch 释放订阅、计时器及查看器。
+代码集中在 `src/ui/agent-format.ts`、`agent-messages.ts`、`agent-renderers.ts`、`agent-tui.ts`、`agent-viewer.ts`、`agent-detail.ts`。core 只增加状态订阅及消息计数/分页查询。`ctx.mode === "tui"` 保护交互 UI；session shutdown/reload/switch 释放订阅、计时器、详情与查看器。
 
 本轮不重跑真实模型协作；合成树只验证 UI，不作为进程协调证据。Linux、四进程组合及历史整文件读取限制仍保留。

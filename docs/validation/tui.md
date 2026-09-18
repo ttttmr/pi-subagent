@@ -134,10 +134,66 @@ Pi 0.85.1 的自定义消息 renderer 直接替换默认消息容器；原实现
 
 真机无模型预览（增删重复的 closed/stopped 节点）证据：`.local/tui-filter-widget.txt` 概览仍不显示 closed；`.local/tui-filter-tree-wide.txt` 默认 `filter · hide closed` 且底部提示为 `f filter`；`.local/tui-filter-panel-wide.txt` 宽屏面板与左栏树共存；`.local/tui-filter-panel-cycled.txt`、`.local/tui-filter-panel-only.txt` 证明循环 `hide→any→only` 后标题与树同步变化、选中项迁移到唯一的 closed 匹配；`.local/tui-filter-cleared.txt` 为 `x` 清空；`.local/tui-filter-panel-narrow.txt`、`.local/tui-filter-tree-narrow.txt` 为 60 列下面板与树的切换。预览进程正常退出，本轮只发送 UI 按键，没有模型调用。
 
+## 两级查看器与对话自动刷新修订
+
+本轮把 `/agents` 从单面板三页签改为两级：先打开只读关系树，`Enter` 在树之上叠加详情面板（基础信息 + 只读对话列表）。详情用第二个 `ctx.ui.custom({ overlay: true })`，关闭时 Pi overlay 栈把焦点还给树。`Tab`、`1/2/3`、`n/p` 页签式导航被移除，Messages/History 合并为一条按时间顺序的对话。
+
+- 列表按需分页（每页 30 项），打开锚定最新；滚到顶部自动回填上一页并保持视觉锚点。
+- `agent_message` 按 messageId 折叠，投递状态更新就地改写同一行；活动心跳 `agent_observation` 不进入对话，`starting/closing/stopped/closed/unknown` 与 stopReason 保留。
+- 自动刷新 = state 订阅（防抖 120ms）+ 1.5s 轮询；轮询用文件 mtime/size 与注册表条数门控，工作中的 Agent 无条件重读。贴底跟随新消息，向上滚动时保持位置并显示 `↓ N new`。
+- 筛选面板固定显示在树行下方，筛选变化即时反映到上方树。
+- 只读保证不变：无编辑、发送或生命周期入口。
+
+实现拆分为 `src/ui/agent-viewer.ts`（树）、`src/ui/agent-detail.ts`（叠加详情）与 `src/ui/agent-tui.ts`（两级 overlay 编排）；`agentHistoryText` 抽出单项 `agentHistoryItemText` 供对话列表复用。类型检查和全部 164 项测试通过（重写/新增 6 项查看器与详情用例，覆盖回填、折叠、自动跟随、`↓ N new`、活动心跳过滤与缺失文件提示）。
+
+真机无模型预览（Pi 0.85.1、tmux、`test/fixtures/tui-preview.ts`，新增 `/preview_output` 只追加合成输出）验收：
+
+| 检查 | 结果 |
+| --- | --- |
+| 树面板 | 140 列下自适应高度，显示名称、树线与状态（`实现 · tool`、`检查 · idle`） |
+| 叠加详情 | `Enter` 后在树之上显示基础信息（ID、Model/Thinking、Parent、Cwd）与对话列表 |
+| 回填 | `Home` 后行数从 89 增到 137，显示最早条目且 `↑ earlier` 消失 |
+| 自动刷新 | 详情打开期间新输出持续出现并贴底跟随（89 → 113 行） |
+| 滚动保留 | 滚到顶部后新输出不抢视口，状态行显示 `↓ 2 new` |
+| 筛选同屏 | `f` 后树行与筛选面板共存，切换后标题变为 `filter · only starting · hide closed` |
+| 层级返回 | `Esc` 从详情回树，再 `Esc` 关闭，编辑器草稿不受影响 |
+
+预览进程正常退出，本轮只发送 UI 按键与合成输出，没有模型调用。
+
+## 原生消息展示与行滚动修订
+
+用户反馈两点：详情面板的消息展示不像 Pi 主对话，且 `PageUp/PageDown` 按不了。
+
+展示侧改为复用 Pi 导出的原生组件，新增 `src/ui/agent-history-view.ts`：
+
+- `user` → `UserMessageComponent`（`userMessageBg` 卡片、Markdown、`outputPad` 1）；`assistant` → `AssistantMessageComponent`（Markdown、代码高亮、thinking 按 Pi 设置隐藏）；两者剥离 OSC 133 区域标记，因为那属于主转录而非 overlay。
+- 工具调用与其结果合并为 Pi 的同一张卡片：`toolTitle` 粗体标题、`toolPendingBg`/`toolSuccessBg`/`toolErrorBg` 背景，默认 10 行、`e` 展开；只有调用或只有结果时仍单独渲染。
+- `agent_message`/`event` 保留方向+收据/事件布局，Pi 没有对应语义。
+- 间距按 Pi 的 chat 容器规则：每个块一个前导空行、首块除外；user 的前导空行由面板补，assistant 与工具组件自带。工具调用与结果之间不再插入额外空行。
+- `agent-detail.ts` 的行缓存从“文本行”改为“组件渲染结果”，仍按宽度与展开状态失效；回填与滚动锚点改用合并前后 `bodyLines` 的行数差，避免配对/间距改变后估算失真。`agentHistoryItemText`/`agentHistoryText` 保留给 `agent_read` 工具卡片。
+
+按键侧：用户反馈 `Shift+↑/↓` 与普通 `↑↓` 行为无差别（都逐行），因此不保留重复绑定，只保留 `↑↓`、`PageUp/PageDown`、`Home/End`。Pi 的 `tuiMode: regular` 用主屏，滚动交给终端自身，`PageUp/PageDown` 可能被终端滚动缓冲或 tmux copy-mode 截走（`tmux send-keys` 注入字节能过，因为它绕过 key table，所以这是环境行为而非代码缺陷）；此时用 `↑↓` 滚动。
+
+`npm run typecheck` 通过，全部 165 项测试通过（新增 1 项原生组件渲染与间距用例）。
+
+真机无模型预览（Pi 0.85.1、tmux、`test/fixtures/tui-preview.ts` 为“检查”Agent 增加了 user/Markdown/工具样本）：
+
+| 检查 | 结果 |
+| --- | --- |
+| user 消息 | `userMessageBg` 背景卡片、加粗 Markdown、列表正常 |
+| assistant 消息 | `## 检查结论`、```ts 代码块与语法高亮、中文正常 |
+| 工具卡片 | 调用与结果合并为一张 `toolSuccessBg` 卡片，标题出现一次 |
+| 条目间距 | 块之间有空行，与 Pi 主对话一致 |
+| 协调消息 | 仍为 `检查 → Self  delivered` 方向+收据布局 |
+| `e` | 展开后行数增加，状态显示 `expanded` |
+
+预览进程正常退出，本轮只发送 UI 按键，没有模型调用。
+
 ## 保留的边界
 
 - 实机渲染证据来自终端文本与 ANSI 捕获，不包含跨终端应用、Linux 或所有自定义主题的视觉验收。
 - fork 标识、异常路径、八工具分支由自动化覆盖；没有把合成预览当作真实模型协作或实际 fork 所有权恢复证据。
-- 原生历史仍整文件读取。查看器只按需读取所选 Agent，每次缓存一页正文，不轮询 session 文件；可见文本仍受原有截断与过滤边界限制。
-- 旧 `display: false` 来信不改写、不重投，通过消息页读取。工具结果是调用时快照，不随实时收据变化。
+- 原生历史仍整文件读取。详情面板只按需读取所选 Agent，并缓存已渲染条目；只有工作中的 Agent 才轮询，且用文件 mtime/size 与注册表条数门控。可见文本仍受原有截断与过滤边界限制。
+- 详情面板复用 Pi 原生消息组件，因此跟随全局主题与 `outputPad` 默认值；扩展无法读取用户的 `outputPad` 设置，目前固定为 1。
+- 旧 `display: false` 来信不改写、不重投，通过对话列表读取。工具结果是调用时快照，不随实时收据变化。
 - 当前 UI 只读，不能发送消息或执行 interrupt、close、resume；现有工具合同保持不变。空闲与投递状态都不表示业务成功。

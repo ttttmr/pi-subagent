@@ -15,15 +15,18 @@ function messageView(data: Record<string, unknown>): AgentMessageView {
   return { fromAgentId: String(data.fromAgentId ?? "unknown sender"), toAgentId: String(data.toAgentId ?? "unknown recipient"), text: String(data.text ?? ""), status: String(data.status ?? "unknown"), delivery: data.delivery as string | undefined, messageId: data.messageId as string | undefined, createdAt: data.createdAt as string | undefined, error: data.error as string | undefined };
 }
 
+/** One visible history entry; agent messages share the message card layout and accept theme colors. */
+export function agentHistoryItemText(item: Record<string, unknown>, expanded: boolean, labels: ReadonlyMap<string, string> = new Map(), width = 100, theme?: Theme): string {
+  if (item.type === "agent_message") return agentMessageLines(messageView(item), labels, expanded, width, theme).join("\n");
+  const header = `${agentDisplayText(item.type)}${item.name ? ` · ${agentDisplayText(item.name)}` : ""}${expanded && item.timestamp ? ` · ${agentDisplayText(item.timestamp)}` : ""}`;
+  if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}`;
+  if ((item.type === "tool_call" || item.type === "tool_result") && !expanded && !item.isError) return `${header}\n[tool details hidden]`;
+  return `${header}${item.isError ? " · failed" : ""}\n${agentDisplayText(item.text ?? item.arguments ?? item.event ?? item)}`;
+}
+
 /** Render only visible history; technical tool payloads require explicit expansion. */
 export function agentHistoryText(items: readonly Record<string, unknown>[], expanded: boolean, labels: ReadonlyMap<string, string> = new Map(), width = 100): string {
-  return items.map((item) => {
-    if (item.type === "agent_message") return agentMessageLines(messageView(item), labels, expanded, width).join("\n");
-    const header = `${agentDisplayText(item.type)}${item.name ? ` · ${agentDisplayText(item.name)}` : ""}${expanded && item.timestamp ? ` · ${agentDisplayText(item.timestamp)}` : ""}`;
-    if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}`;
-    if ((item.type === "tool_call" || item.type === "tool_result") && !expanded && !item.isError) return `${header}\n[tool details hidden]`;
-    return `${header}${item.isError ? " · failed" : ""}\n${agentDisplayText(item.text ?? item.arguments ?? item.event ?? item)}`;
-  }).join("\n\n");
+  return items.map((item) => agentHistoryItemText(item, expanded, labels, width)).join("\n\n");
 }
 
 /** Calls and results share one component so the transcript contains one immutable receipt. */
