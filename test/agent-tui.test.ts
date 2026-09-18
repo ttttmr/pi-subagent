@@ -89,6 +89,16 @@ test("tool calls share one receipt and freeze identity across later state change
   assert.doesNotMatch(text, /Private root|root_id|child_id|Changed|followUp/); assert.deepEqual(result.render(80), []);
 });
 
+test("send receipts name the kind of wait an unread message is in", () => {
+  const renderer = agentToolRenderers("agent_send", () => ({ selfId: "root_id", agents: [{ agentId: "root_id", name: "Root" }, { agentId: "child_id", name: "Review" }] }));
+  const render = (readState: string) => renderer.renderResult({ content: [], details: { fromAgentId: "root_id", toAgentId: "child_id", text: "Body", status: "accepted", delivery: "followUp", readState } }, { expanded: false, isPartial: false }, theme, { state: {} }).render(100).join("\n");
+  // A busy queue and an idle non-flush are different problems, so they read differently.
+  assert.match(render("queued"), /Queued behind the recipient's current turn/);
+  assert.match(render("unconfirmed"), /unread by an idle recipient/);
+  // A confirmed read needs no extra explanation.
+  assert.doesNotMatch(render("read"), /Queued behind|unread by an idle/);
+});
+
 test("create receipts resolve duplicate names and omit redundant initial-message direction", () => {
   const renderer = agentToolRenderers("agent_create", () => ({ selfId: "root", agents: [{ agentId: "a", name: "Review" }] })), state = {};
   const call = renderer.renderCall({ name: "Review" }, theme, { state });

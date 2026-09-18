@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
-import { READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
+import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
@@ -18,6 +18,12 @@ export interface NativeProcessRuntimeOptions {
   /** Pi-native session file of the direct parent, recorded as the child header's `parentSession`. */
   parentSessionFile?: string;
   controlTimeoutMs?: number;
+  /**
+   * Interrupt waits for the child to become idle, which includes draining its queue, so a
+   * queued turn can outlast the control timeout. Give abort its own, longer budget; a timeout
+   * there means the pause is still settling, not that it was refused.
+   */
+  abortTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   /** Read-receipt hook: fired only for reads that arrive after the send settled
    * as queued-unread; in-window confirmations resolve the send directly. */
@@ -30,7 +36,7 @@ export interface NativeProcessRuntimeOptions {
 export interface AgentRpc {
   readonly pid?: number;
   readonly exited: boolean;
-  request(command: RpcCommand): Promise<RpcResponse>;
+  request(command: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
   onEvent(listener: (event: RpcEvent) => void): () => void;
   close(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
@@ -170,10 +176,23 @@ export class NativeProcessRuntime implements AgentRuntime {
   async abort(_agent: AgentRecord): Promise<RuntimeAbortResult> {
     if (!this.rpc || this.rpc.exited) return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" };
     try {
-      const queue = await this.rpc.request({ type: "clear_queue" });
-      const abort = await this.rpc.request({ type: "abort" });
-      return { accepted: queue.success && abort.success, observedAt: new Date().toISOString(), error: queue.success && abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
-    } catch (error) { return { accepted: false, observedAt: new Date().toISOString(), error: String(error) }; }
+      // Interrupt pauses the current turn only. Queued inbound messages stay in the
+      // native queue, matching Pi's own abort semantics, so an interrupted agent still
+      // reads what was already sent to it. clear_queue belongs to Esc-to-discard, which
+      // this control does not express.
+      const abort = await this.rpc.request({ type: "abort" }, this.options.abortTimeoutMs ?? ABORT_TIMEOUT_MS);
+      return { accepted: abort.success, observedAt: new Date().toISOString(), error: abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
+    } catch (error) {
+      // Interrupt waits for the child to drain, so a timeout is not a refusal: the request went
+      // out and the pause is most likely settling. Report it as accepted because claiming
+      // failure would make callers retry a pause that already landed. The wording stays at what
+      // is actually known — the request was sent, completion is unconfirmed — since a timeout
+      // cannot distinguish "draining" from "the child stopped responding".
+      const timeout = error instanceof Error && /RPC request timeout/.test(error.message);
+      return timeout
+        ? { accepted: true, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_PENDING: pause requested, completion unconfirmed; inspect with agent_status" }
+        : { accepted: false, observedAt: new Date().toISOString(), error: String(error) };
+    }
   }
   async close(_agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
     if (!this.rpc) return { exited: true, observedAt: new Date().toISOString() };

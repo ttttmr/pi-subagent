@@ -65,3 +65,45 @@
 - 当前 README/需求/设计/路线/实施索引已同步，旧报告已标历史；当前 Markdown 本地链接及两个实际验证脚本语法检查通过。该轮验证没有 commit/push/npm 发布、进一步全局配置改动或其它项目修改。
 
 未覆盖/不承诺：四进程兄弟组合、Linux；所有模型都遵守消息语义；真实模型下 steer 的完整时序组合（沿用 Pi 原生交付语义、合同/路由测试覆盖）；所有自动压缩/重试组合。读取仍整文件解析，非超大历史流式索引；可见文本不保证通用脱敏；跨文件/延迟追加不提供全局因果排序。原生 append 不保证 fsync/exactly-once。资源有每树 128 Agent/2048 Message 上限，不自动淘汰历史。
+
+## 中断语义与待读投递修订
+
+用户遇到一个真实问题：给正在长跑（20+ 分钟回合）的子 Agent 发 `followUp` 催办，消息从未送达，直到中断时被标 `dropped`。定位到四层原因并修复：
+
+1. **`agent_send` 无法区分两种未确认**：接收方忙碌排队（稍后会读到）与空闲却未冲刷（异常）。新增 `ReadState`（`read`/`queued`/`unconfirmed`/`rejected`/`dropped`/`unknown`），由 `manager.readState` 按接收方 activity 判定，工具卡片对 `queued`/`unconfirmed` 给出不同提示。
+2. **工具描述误导**：原文只写「Waits up to ~5s for a read confirmation」，让人以为超时即稍后送达。已改写根侧/子侧描述与 `SKILL.md`，说明 `followUp` 会等整个回合结束。
+3. **`agent_status` 不暴露待读消息**：新增 `pendingInbound`，只统计**入站**（`countInbound`），与既有双向 `messageCount` 分开。
+4. **中断丢弃排队消息（语义变更）**：依据 Pi 源码 `abort()` 只中止当前 run、`clear_queue()` 才清队列。`NativeProcessRuntime.abort` 不再发 `clear_queue`，`manager.interrupt` 不再调 `dropUndeliveredInbound`，并删除只服务于旧语义的 `inputEpoch` 机制。`close`/`exit`/`spawn_failed` 仍丢弃。
+
+### 真实原生验证（脚本，需模型）
+
+`PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:interrupt`（`scripts/actual-interrupt-check.mjs`）驱动真实 `pi --mode rpc`：
+
+| 场景 | 结果 |
+| --- | --- |
+| 回合中排队 `follow_up` → `abort` | 标记消息**被消费**，`pendingMessageCount` 归零 |
+| 负向对照：`clear_queue` → `abort`（旧行为） | 标记消息**被丢弃**，不出现在会话 |
+
+负向对照是必要的：没有它，正向通过可能只是碰巧。两者一起证明脚本能区分新旧语义。
+
+`PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:interrupt-runtime`（`scripts/actual-interrupt-runtime-check.mjs`）走**扩展自己的** `NativeProcessRuntime` 与 bridge：子进程跑长 bash，期间排队消息，`runtime.abort` 中断，确认标记消息仍被写入子会话（`markerSeen: true`）。
+
+### 由真实验证发现的一个新风险
+
+`abort` 要等子进程变为 idle（包含排空队列），实测一次 `sleep 20` + 一个排队回合约 25 秒。队列较长时会超过 RPC 默认超时，原实现会把「暂停已生效」误报为 `PI_SUBAGENT_ABORT_REJECTED`。已修复：`abort` 用独立的 `ABORT_TIMEOUT_MS`（120s），且超时返回 `accepted: true` + `PI_SUBAGENT_ABORT_PENDING`（暂停已生效、队列仍在排空），不再误报失败。单元测试用 `spawnRpc` 接缝锁定两种错误路径（超时 vs 传输失败）。
+
+### 覆盖
+
+`npm run typecheck` 通过，`npm test` 181 项通过。新增/改写：`readState` 四态与 `pendingInbound` 的入站语义、中断保留排队消息、中断窗口内并发 send 被 `AGENT_INTERRUPTING` 拒绝、`abort` 只发 `abort` 不发 `clear_queue`、abort 超时的两种错误路径、`ABORT_PENDING` 不标 idle、子侧 interrupt 桥接超时长于普通请求。每个关键测试都做了反向验证（回退修复后确实失败）。
+
+注：`npm test` 在并行执行且机器负载高时，少数真实进程/RPC 测试（`child-runtime`、`extension-load`、`native-owner`、`native-root-gate`、`root-boundaries`）可能因启动超时而偶发失败；单独运行或空闲时重复运行均稳定通过，与本次改动无关。若看到失败数不为 0，先确认是否属于这批进程启动超时。
+
+### 子侧 interrupt 的超时不对称
+
+root 侧 `abort` 用 `ABORT_TIMEOUT_MS`（120s），但子 Agent 经 bridge 调 `agent_interrupt` 原本共用 30s 请求超时。中断要等目标排空队列，30s 会在正常路径上先超时并报 `PI_SUBAGENT_REQUEST_UNKNOWN`，而中断实际已生效。已修：`child_action` 的 `interrupt` 分支用 `BRIDGE_INTERRUPT_TIMEOUT_MS`（`ABORT_TIMEOUT_MS + 30s`），普通请求仍为 30s，两者均有测试锁定。
+
+`ABORT_PENDING` 时不再把子 Agent 标为 idle（它仍在排空队列），避免后续 `readState` 把忙目标误报为 `unconfirmed`。文案也从「pause acknowledged」改为「pause requested, completion unconfirmed」，只陈述已知事实。
+
+文档已同步：README 中英、`docs/design.md`、`docs/requirements.md`、`SKILL.md`。
+
+已知边界：`abort` 的等待时间随队列长度增长；队列极长时调用方看到 `ABORT_PENDING` 后应通过 `agent_status` 观察，而不是重试中断。

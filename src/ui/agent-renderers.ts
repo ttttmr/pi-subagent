@@ -64,6 +64,10 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       if (value.selfId) labels.set(value.selfId, "Self");
       if (value.error) { message.status = "failed"; message.error = textParts(value.result?.content); }
       const lines = agentMessageLines(message, labels, expanded, width, theme);
+      // An accepted send is not necessarily readable soon: say which kind of wait this is.
+      const readState = typeof data.readState === "string" ? data.readState : undefined;
+      if (readState === "queued") lines.push(...agentContentLines(theme.fg("dim", "Queued behind the recipient's current turn; steer reaches it sooner."), width));
+      else if (readState === "unconfirmed") lines.push(...agentContentLines(theme.fg("warning", "Accepted but unread by an idle recipient; inspect before resending."), width));
       if (value.result && !Object.keys(data).length && !value.error) lines.push(...agentContentLines(agentDisplayText(textParts(value.result.content)), width));
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
       return lines;

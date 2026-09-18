@@ -1,13 +1,13 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_STATES } from "../core/types.ts";
-import type { AgentReadType, MessageDelivery, MessageStatus } from "../core/types.ts";
+import type { AgentReadType, MessageDelivery, MessageStatus, ReadState } from "../core/types.ts";
 
 export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
-  | { type: "message_result"; messageId: string; status: MessageStatus; error?: string }
+  | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "turn_error"; toAgentId: string; childAgentId: string; childName?: string; error: string; observedAt: string }
@@ -41,7 +41,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     case "hello": return id("agentId") && id("connectionId") && id("token");
     case "hello_ack": return id("connectionId");
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
-    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && text("error", true);
+    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true);
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
     case "delivery_receipt": return id("messageId") && id("toAgentId") && id("peerAgentId") && oneOf("outcome", ["delivered", "dropped"]) && text("observedAt") && text("senderName", true, 256) && text("peerName", true, 256) && text("error", true);
     case "turn_error": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && text("error") && text("observedAt");

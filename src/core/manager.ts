@@ -2,8 +2,9 @@ import { randomIds, systemClock } from "./ids.ts";
 import { StateCore, StateError } from "./state.ts";
 import type {
   AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
-  OutcomeReceipt, RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, NativeStatePort,
+  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort,
 } from "./types.ts";
+import { BUSY_ACTIVITIES } from "./types.ts";
 
 /** Synchronous state transitions never hold a global lock across native runtime I/O. */
 export class AgentManager {
@@ -12,7 +13,6 @@ export class AgentManager {
   private readonly starts = new Map<string, Promise<RuntimeObservation>>();
   private readonly stops = new Map<string, Promise<void>>();
   private readonly interrupts = new Set<string>();
-  private readonly inputEpoch = new Map<string, number>();
   private lifecycleFailure?: Error;
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
@@ -38,18 +38,17 @@ export class AgentManager {
     return { agent: this.requireAgent(agent.agentId), observation: this.requireAgent(agent.agentId).lastObservation! };
   }
 
-  async send(input: SendInput): Promise<MessageRecord> {
+  async send(input: SendInput): Promise<SendResult> {
     this.assertHealthy();
     if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
     const message = this.state.acceptMessage(input);
-    return this.deliver(message, this.inputEpoch.get(input.toAgentId) ?? 0);
+    return this.deliver(message);
   }
-  private async deliver(message: MessageRecord, epoch: number): Promise<MessageRecord> {
+  private async deliver(message: MessageRecord): Promise<SendResult> {
     let result: { delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string };
     try {
       await this.wakeChain(message.toAgentId);
       this.state.assertOpenChain(message.toAgentId);
-      if (epoch !== (this.inputEpoch.get(message.toAgentId) ?? 0)) return this.state.markMessageDelivery(message.messageId, "failed", "AGENT_INTERRUPTED: message not submitted to native queue");
       const agent = this.requireAgent(message.toAgentId);
       result = await this.runtimeFor(agent).send(agent, message);
     } catch (error) { result = { delivered: false, error: String(error) }; }
@@ -57,22 +56,44 @@ export class AgentManager {
     // Queued without a read acknowledgement stays accepted; only the delivered
     // lifecycle event upgrades it. Rejections and queue failures stay hard states.
     const status = !result.delivered ? (rejected ? "failed" : "unknown") : result.readConfirmed === false ? "accepted" : "delivered";
-    return this.state.markMessageDelivery(message.messageId, status, result.error);
+    const stored = this.state.markMessageDelivery(message.messageId, status, result.error);
+    return { ...stored, readState: this.readState(stored) };
   }
 
-  /** Esc semantics apply to this process, not its descendants or prior side effects. */
+  /**
+   * Explain why an accepted message has no read acknowledgement yet. A busy recipient
+   * queues it behind the current turn, which can take arbitrarily long; an idle one
+   * should have flushed it, so an overdue ack there is worth surfacing separately.
+   */
+  private readState(message: MessageRecord): ReadState {
+    if (message.status === "delivered") return "read";
+    if (message.status === "failed") return "rejected";
+    if (message.status === "dropped") return "dropped";
+    if (message.status !== "accepted") return "unknown";
+    const recipient = this.state.getAgent(message.toAgentId);
+    return recipient && BUSY_ACTIVITIES.includes(recipient.activity) ? "queued" : "unconfirmed";
+  }
+
+  /**
+   * Interrupt pauses the current turn and nothing else. Queued inbound messages stay in
+   * the native queue, so an interrupted agent still reads what was already sent to it and
+   * the sender keeps a live message rather than a dropped one. Closing or exiting the
+   * reader is what makes queued messages undeliverable, and those paths still drop them.
+   */
   async interrupt(agentId: string) {
     this.assertHealthy();
     this.state.assertOpenChain(agentId);
     if (this.interrupts.has(agentId)) throw new StateError("AGENT_INTERRUPTING", agentId);
     this.interrupts.add(agentId);
-    this.inputEpoch.set(agentId, (this.inputEpoch.get(agentId) ?? 0) + 1);
     try {
       await this.starts.get(agentId)?.catch(() => {});
       this.state.assertOpenChain(agentId);
       const runtime = this.runtimes.get(agentId);
       const result = runtime ? await runtime.abort(this.requireAgent(agentId)) : { accepted: true, observedAt: new Date().toISOString() };
-      if (result.accepted) { this.state.markActivity(agentId, "idle"); this.dropUndeliveredInbound(agentId, "reader-interrupted"); }
+      // A pending interrupt means the child is still draining its queue, so its own activity
+      // events keep describing reality. Marking idle here would make readState call a
+      // still-busy recipient "unconfirmed" and invite a resend.
+      if (result.accepted && !result.error) this.state.markActivity(agentId, "idle");
       return { agent: this.requireAgent(agentId), ...result };
     } finally { this.interrupts.delete(agentId); }
   }

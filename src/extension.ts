@@ -198,7 +198,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       ...(params.model ? { model: parseModel(params.model) } : {}),
     }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. Default followUp waits for the recipient's current turn to end; steer uses a safe boundary. Waits up to ~5s for a read confirmation.", parameters: AgentSendParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy, message waits behind its turn), or unconfirmed (idle recipient did not flush it).", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
   } });
@@ -211,7 +211,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async () => {
     requireRuntime(true); return textResult({ profiles: profileCatalog?.list() ?? [] });
   } });
-  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success.", interrupt: "Clear queued input and abort a descendant turn, keeping its session and children.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
+  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action, ...params }));
@@ -274,7 +274,7 @@ export async function handleBridgeMessage(message: BridgeMessage, socket: import
     if (peer !== message.fromAgentId) return;
     try {
       const result = await manager.send({ ...message, fromAgentId: peer });
-      bridge.send(socket, { type: "message_result", messageId: result.messageId, status: result.status, error: result.error });
+      bridge.send(socket, { type: "message_result", messageId: result.messageId, status: result.status, readState: result.readState, error: result.error });
     } catch (error) { bridge.send(socket, { type: "message_result", messageId: message.messageId, status: "failed", error: String(error) }); }
   } else if (message.type === "child_create" || message.type === "child_action") {
     if (message.type === "child_create" && peer !== message.parentAgentId) return;

@@ -12,7 +12,7 @@ Agent 是可持续复用的独立协作者，不是一次模型调用。父可�
 - model/thinking 创建时继承调用者快照，允许创建时覆盖，此后固定；不可静默回退模型。
 - send 默认 followUp，可选 steer；忙碌时仍可接收，控制操作不等待模型任务完成。
 - list 展示自己、直接父与子/后代；closed/stopped 记录仍可查询。read 即时分页获取自己/后代的六类可见原生记录，不读祖先私聊。
-- interrupt 是 Esc 语义，只清队列并中断指定后代，不关闭它或它的后代；close 关闭指定后代整树，resume 显式重开 closed，同 ID/session/config，无模型回合。
+- interrupt 只暂停指定后代的当前回合，不关闭它或它的后代，也不丢弃已排队但未读的入站消息；close 关闭指定后代整树，resume 显式重开 closed，同 ID/session/config，无模型回合。
 - restore 恢复关系而非进程。send 到 stopped 才逐层唤醒同一祖先链与目标；closed 须先 resume，unknown 不可猜测为可启动。
 - 任意父进程死亡必须使全部后代退出；idle、模型回合结束都不算进程退出。
 

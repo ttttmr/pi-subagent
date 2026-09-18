@@ -176,6 +176,12 @@ export class StateCore {
     for (const message of this.messages.values()) if ((agentId === undefined || message.fromAgentId === agentId || message.toAgentId === agentId) && (status === undefined || message.status === status)) count++;
     return count;
   }
+  /** Messages addressed to this agent, unlike countMessages which counts both directions. */
+  countInbound(agentId: string, status?: MessageRecord["status"]): number {
+    let count = 0;
+    for (const message of this.messages.values()) if (message.toAgentId === agentId && (status === undefined || message.status === status)) count++;
+    return count;
+  }
 
   /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
   listAgents(callerId: string, options: { limit?: number; page?: number; order?: "newest" | "oldest"; recursive?: boolean; states?: readonly string[]; excludeStates?: readonly string[] } = {}) {
@@ -208,7 +214,13 @@ export class StateCore {
   }
   agentStatus(agentId: string) {
     const agent = this.requireAgent(agentId);
-    return { agent, messageCount: this.getMessages(agentId).length };
+    return {
+      agent,
+      messageCount: this.countMessages(agentId),
+      // Messages addressed TO this agent that it has not read yet; a non-zero value
+      // behind a busy agent means input is waiting, not lost.
+      pendingInbound: this.countInbound(agentId, "accepted"),
+    };
   }
 
   registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord {

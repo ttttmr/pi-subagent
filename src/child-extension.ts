@@ -5,6 +5,7 @@ import { BridgeClient } from "./bridge/server.ts";
 import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
+import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
 async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -45,10 +46,13 @@ export default function childExtension(pi: ExtensionAPI): void {
     signal?.throwIfAborted();
     if (!bridge) throw new Error("PI_SUBAGENT_BRIDGE_UNAVAILABLE");
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // An interrupt waits for the target to drain its queue, which can far outlast an ordinary
+    // request; a shorter budget would report a timeout for a pause that already took effect.
+    const timeoutMs = message.type === "child_action" && message.action === "interrupt" ? BRIDGE_INTERRUPT_TIMEOUT_MS : BRIDGE_REQUEST_TIMEOUT_MS;
     try {
       const response = new Promise<Extract<BridgeMessage, { type: "child_result" }>>((resolve, reject) => {
         requests.set(message.requestId, resolve);
-        timer = setTimeout(() => reject(new Error("PI_SUBAGENT_REQUEST_UNKNOWN: request timed out; inspect state before retrying")), 30_000);
+        timer = setTimeout(() => reject(new Error("PI_SUBAGENT_REQUEST_UNKNOWN: request timed out; inspect state before retrying")), timeoutMs);
       });
       bridge.send(message);
       const result = await waitForBridgeResult(response, signal);
@@ -135,7 +139,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. followUp queues after the recipient's current turn; steer uses a safe boundary. Waits up to ~5s for a read confirmation.",
+    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it).",
     parameters: AgentSendParameters,
     execute: async (_toolCallId, params, signal) => {
       signal?.throwIfAborted();
@@ -165,7 +169,7 @@ export default function childExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_read", identity), name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog. Ordering (newest first by default, oldest for chronological) and paging are independent; page 1 shows the latest activity. types filters by entry type.", parameters: AgentReadParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
   for (const action of ["status", "interrupt", "close", "resume"] as const) {
-    const descriptions = { status: "Observe execution, not work success. Parent status is compact metadata only.", interrupt: "Clear queued input and abort a descendant turn; keep its session and children.", close: "Close a descendant subtree, retaining all history.", resume: "Explicitly reopen a closed descendant without a model turn. Reopen closed ancestors first." };
+    const descriptions = { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining all history.", resume: "Explicitly reopen a closed descendant without a model turn. Reopen closed ancestors first." };
     pi.registerTool({ ...agentToolRenderers(`agent_${action}`, identity), name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: AgentIdParameters,
       execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...params }, signal) });
   }

@@ -62,3 +62,49 @@ test("child tools release local bridge waits on native turn interruption", async
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
 });
+
+test("a child interrupt request waits longer than an ordinary bridge request", async () => {
+  const dir = await mkdtemp("/tmp/pi-subagent-child-timeout-");
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const env = {
+    PI_SUBAGENT_AGENT_ID: "a", PI_SUBAGENT_PARENT_AGENT_ID: "r", PI_SUBAGENT_AGENT_NAME: "a", PI_SUBAGENT_PARENT_PID: String(process.pid),
+    PI_SUBAGENT_PARENT_IDENTITY: getProcessIdentity(process.pid)!,
+    PI_SUBAGENT_BRIDGE_PATH: server.path, PI_SUBAGENT_CONNECTION_ID: "a-1",
+    PI_SUBAGENT_BRIDGE_SECRET: server.authorizeAgentConnection("a", "a-1"),
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>();
+  const tools = new Map<string, { execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }>();
+  childExtension({
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
+    registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> }) { tools.set(tool.name, tool); },
+    registerCommand() {}, registerMessageRenderer() {}, getSessionName() { return "a"; }, setSessionName() {},
+  } as unknown as ExtensionAPI);
+  const observed: { action: string; timeoutMs: number }[] = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  try {
+    await server.listen();
+    await handlers.get("session_start")!({}, {} as ExtensionContext);
+    // Record the timeout each bridge request arms, then answer immediately so the tool resolves.
+    globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+      const timer = originalSetTimeout(handler, ms);
+      if (ms && ms >= 30_000) observed.push({ action: "armed", timeoutMs: ms });
+      return timer;
+    }) as typeof setTimeout;
+    const unsubscribe = server.onMessage((message, socket) => {
+      if (message.type === "child_action") server.send(socket, { type: "child_result", requestId: message.requestId, ok: true, data: {} });
+    });
+    await tools.get("agent_interrupt")!.execute("t1", { agentId: "c" }, new AbortController().signal);
+    await tools.get("agent_read")!.execute("t2", { agentId: "a" }, new AbortController().signal);
+    unsubscribe();
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    await handlers.get("session_shutdown")!({}, {} as ExtensionContext);
+    await server.close(); await rm(dir, { recursive: true, force: true });
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+  // The interrupt must outlast the abort drain budget; an ordinary request keeps the short one.
+  assert.ok(observed.some((entry) => entry.timeoutMs > 120_000), `interrupt needs a longer budget, saw ${JSON.stringify(observed)}`);
+  assert.ok(observed.some((entry) => entry.timeoutMs === 30_000), `an ordinary request keeps the short budget, saw ${JSON.stringify(observed)}`);
+});

@@ -35,11 +35,11 @@ pi --extension . \
 | --- | --- |
 | `agent_create({name,cwd,profile?,model?,thinking?,message?})` | name 必填，不要求唯一；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照，之后不可修改 |
 | `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
-| `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。默认 `followUp` 等接收方当前回合结束；`steer` 在 Pi 安全边界插入，不中止正在执行的工具 |
+| `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。`steer` 在接收方下一个安全边界送达；默认 `followUp` 等接收方整个回合结束，长回合会无限期推迟它。最多等 ~5s 读取确认，并报告 `readState`：`read`、`queued`（接收方忙，消息排在它的回合后）或 `unconfirmed`（接收方空闲却没冲刷） |
 | `agent_read({agentId,types?,limit?,page?,order?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。排序与翻页独立：`order` 排序合并时间线（默认 newest，页 1 从最新活动开始；oldest 按时间正序），`page` 在该序列上翻页；重新读页 1 即可看到新增条目（含投递状态更新） |
 | `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})` | self/直接 parent 固定头部，children/descendants 按创建时间排序分页（默认 newest，`order: "oldest"` 反转）；可选 `states` 只保留给定生命周期状态，`excludeStates` 在分页前先排除这些状态，两者默认都不筛选、都作用于候选集合，因此页码不会被空页打断；self/parent 始终返回；保留已退出记录 |
-| `agent_status({agentId})` | 执行观察，不是工作成功或业务结果 |
-| `agent_interrupt({agentId})` | 指定后代执行 `clear_queue` + `abort`，保留进程、会话和后代；不撤销已发生副作用 |
+| `agent_status({agentId})` | 执行观察，不是工作成功或业务结果；另报告 `pendingInbound`，即目标尚未读取的排队消息数 |
+| `agent_interrupt({agentId})` | 暂停后代的当前回合，保留进程、会话、后代与排队输入。排队消息仍可读，被中断的 Agent 之后仍能读到已发给它的内容，并接着执行那个排队回合。因为它要等子 Agent 变为 idle，所以会在队列排空后才返回；排队回合很长时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认，用 `agent_status` 查看），而不是报失败。不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 
@@ -84,7 +84,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 
 用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
 
-- 消息状态：`accepted` = 已发送入队、未读（唯一非终态）；`delivered` = 接收方会话已 flush（读取确认）；`dropped` = 接收方在读之前结束（interrupt/close/exit）；`failed` = 硬失败（传输/拒绝）；`unknown` = 重启恢复或无法判定。send 最多等待 ~5s：窗口内读到返回 `delivered`，否则返回 `accepted`；硬失败 `failed` 同样内联返回。之后只有 `delivered` / `dropped` 会通过一条会唤醒发送方的投递回执系统消息送达（message id + 发送方 → 接收方 + outcome，不含正文）。只有 `unknown` 不自动重放，必须 inspect。
+- 消息状态：`accepted` = 已发送入队、未读（唯一非终态）；`delivered` = 接收方会话已 flush（读取确认）；`dropped` = 接收方在读之前结束（close/exit）；`failed` = 硬失败（传输/拒绝）；`unknown` = 重启恢复或无法判定。send 最多等待 ~5s：窗口内读到返回 `delivered`，否则返回 `accepted`；硬失败 `failed` 同样内联返回。之后只有 `delivered` / `dropped` 会通过一条会唤醒发送方的投递回执系统消息送达（message id + 发送方 → 接收方 + outcome，不含正文）。只有 `unknown` 不自动重放，必须 inspect。
 - 每个 child 就是 Pi 原生 session：id 与 `<timestamp>_<sessionId>.jsonl` 文件名都由 Pi 分配，位于 root session 目录；child `agentId` 就是这个 session id。header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下，原生 session 名为 `subagent: <name>`。这意味着子会话会出现在 session picker 与 `pi -c` 中；直接打开子会话是只读的——root 入口检测到 `parentSession` 就不会接管该 session。若子会话文件被删除后又被裸 append 重建（无 header），启动会以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。改动前创建的子会话保留它当时的 Pi session id 与旧路径；记录的 session 路径才是权威，因此 session id 不同不会阻止恢复，旧 child 仍可启动。启动时生成的 `<child>.system.md` 在旁边；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。

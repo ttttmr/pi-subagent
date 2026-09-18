@@ -1,10 +1,20 @@
 export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
 export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
 export const AGENT_STATES: readonly string[] = ["starting", "open", "closing", "stopped", "closed", "unknown"];
+/** Activity that makes a queued message wait for the recipient's current turn to end. */
+export const BUSY_ACTIVITIES: readonly AgentActivity[] = ["generating", "tool", "compacting", "retrying"];
 export type StopReason = "parent_exit" | "normal" | "spawn_failed" | "close" | "unknown";
 export type MessageDelivery = "steer" | "followUp";
 /** `accepted` is the only non-terminal state; `delivered` is authoritative and cannot be downgraded. */
 export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "unknown";
+/**
+ * Why an accepted message has no read acknowledgement yet. `queued` means the recipient is
+ * busy and the message waits behind its current turn; `unconfirmed` means an idle recipient
+ * has not flushed it, which is worth investigating rather than waiting on.
+ */
+export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
+/** A stored message plus the read explanation; the record itself is unchanged. */
+export type SendResult = MessageRecord & { readState: ReadState };
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 
 /** Bounds for the optional profile snapshot; profiles are config, not a permission boundary. */
@@ -15,6 +25,13 @@ export const AGENT_THINKING_LEVELS: readonly string[] = ["off", "minimal", "low"
 /** Sends wait this long for the recipient session to flush the message; an in-window
  * read is returned inline, a later read confirms via the delivered event plus a receipt. */
 export const READ_CONFIRM_TIMEOUT_MS = 5_000;
+
+/** Interrupt waits for the child to become idle, which includes draining its queue. */
+export const ABORT_TIMEOUT_MS = 120_000;
+
+/** A bridge request that waits on an interrupt must outlast the interrupt's own drain budget. */
+export const BRIDGE_REQUEST_TIMEOUT_MS = 30_000;
+export const BRIDGE_INTERRUPT_TIMEOUT_MS = ABORT_TIMEOUT_MS + 30_000;
 
 /** Frozen at creation from a compatible profile file; `prompt` is appended to the child system prompt. */
 export interface AgentProfileSnapshot {

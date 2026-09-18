@@ -122,19 +122,25 @@ test("universal read receipt: sender runtime is notified once on the read upgrad
   assert.equal(runtimes.get("a")!.receipts.length, 1);
 });
 
-test("interrupt drops queued messages and notifies the sender once", async () => {
+test("interrupt pauses the turn and keeps queued messages readable", async () => {
   const { manager, runtimes, create } = setup();
   await create("a"); await create("c", "a");
   runtimes.get("c")!.readConfirmed = false;
+  // A busy recipient is what makes an accepted message a queued one.
+  manager.state.markActivity("c", "tool");
   const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
   assert.equal(message.status, "accepted");
+  assert.equal(message.readState, "queued");
   await manager.interrupt("c");
-  const dropped = manager.state.getMessage(message.messageId);
-  assert.equal(dropped?.status, "dropped");
-  assert.equal(dropped?.error, "PI_SUBAGENT_DROPPED: reader-interrupted");
-  assert.deepEqual(runtimes.get("a")!.receipts.map((receipt) => ({ ...receipt, observedAt: undefined })), [
-    { toAgentId: "a", peerAgentId: "c", messageId: message.messageId, outcome: "dropped", observedAt: undefined, senderName: "a", peerName: "c", error: "PI_SUBAGENT_DROPPED: reader-interrupted" },
-  ]);
+  // The turn is paused, but the native queue still holds the message: it stays
+  // accepted and the sender keeps a live message instead of a dropped receipt.
+  const queued = manager.state.getMessage(message.messageId);
+  assert.equal(queued?.status, "accepted");
+  assert.equal(runtimes.get("a")!.receipts.length, 0);
+  // The interrupted agent reads it once its next turn flushes the queue.
+  runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "after-interrupt" } });
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
+  assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "delivered");
 });
 
 test("close drops queued messages for a confirmed closed Agent", async () => {
@@ -161,17 +167,57 @@ test("a runtime exit drops queued messages for that recipient", async () => {
   assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "dropped");
 });
 
-test("a read that lands after an interrupt drop still upgrades to delivered", async () => {
+test("an interrupt does not drop a message that a later read still confirms", async () => {
   const { manager, runtimes, create } = setup();
   await create("a"); await create("c", "a");
   runtimes.get("c")!.readConfirmed = false;
   const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
   await manager.interrupt("c");
-  assert.equal(manager.state.getMessage(message.messageId)?.status, "dropped");
-  // The recipient flushed the message before the queue was cleared: the read wins.
+  assert.equal(manager.state.getMessage(message.messageId)?.status, "accepted");
+  // The recipient flushed the message: the read wins and the sender is notified.
   runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
   assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
   assert.equal(runtimes.get("a")!.receipts.at(-1)?.outcome, "delivered");
+});
+
+test("readState separates a busy queue from an idle recipient that never flushed", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  // Busy recipient: the message waits behind its current turn.
+  manager.state.markActivity("c", "generating");
+  assert.equal((await manager.send({ fromAgentId: "a", toAgentId: "c", text: "one" })).readState, "queued");
+  // Idle recipient that still did not flush is a different, actionable signal.
+  manager.state.markActivity("c", "idle");
+  assert.equal((await manager.send({ fromAgentId: "a", toAgentId: "c", text: "two" })).readState, "unconfirmed");
+  // A read upgrades the state, so a later look reports read instead.
+  runtimes.get("c")!.readConfirmed = true;
+  assert.equal((await manager.send({ fromAgentId: "a", toAgentId: "c", text: "three" })).readState, "read");
+  // A rejected send is its own state, never an unconfirmed wait.
+  runtimes.get("c")!.sendError = "target rejected: closed";
+  assert.equal((await manager.send({ fromAgentId: "a", toAgentId: "c", text: "four" })).readState, "rejected");
+});
+
+test("status reports queued inbound separately from total messages", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.readConfirmed = false;
+  manager.state.markActivity("c", "tool");
+  await manager.send({ fromAgentId: "a", toAgentId: "c", text: "waiting" });
+  const status = manager.state.agentStatus("c");
+  assert.equal(status.messageCount, 1);
+  assert.equal(status.pendingInbound, 1);
+  runtimes.get("c")!.readConfirmed = true;
+  await manager.send({ fromAgentId: "a", toAgentId: "c", text: "read now" });
+  const after = manager.state.agentStatus("c");
+  assert.equal(after.messageCount, 2);
+  assert.equal(after.pendingInbound, 1, "only the still-unread message counts as pending");
+  // pendingInbound is inbound-only: a message the agent sent out is not its pending input.
+  runtimes.get("a")!.readConfirmed = false;
+  await manager.send({ fromAgentId: "c", toAgentId: "a", text: "report" });
+  assert.equal(manager.state.getMessage(manager.state.getMessages("c").at(-1)!.messageId)?.status, "accepted", "the outbound message must stay unread for this check");
+  assert.equal(manager.state.agentStatus("c").pendingInbound, 1, "an outbound unread message must not count");
+  assert.equal(manager.state.agentStatus("c").messageCount, 3, "messageCount keeps counting both directions");
 });
 
 test("a rejected send is returned inline and never becomes a receipt", async () => {
@@ -187,13 +233,16 @@ test("restore keeps definite outcomes and only flips accepted to unknown", async
   const { manager, port, runtimes, create } = setup();
   await create("a"); await create("c", "a");
   runtimes.get("c")!.readConfirmed = false;
-  const dropped = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
-  await manager.interrupt("c");
-  assert.equal(manager.state.getMessage(dropped.messageId)?.status, "dropped");
-  const accepted = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "still queued" });
+  // A confirmed close makes queued input permanently undeliverable, so it drops.
+  const closed = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
+  await manager.close("c");
+  assert.equal(manager.state.getMessage(closed.messageId)?.status, "dropped");
+  // A second message queued behind an open agent stays accepted across a restore.
+  runtimes.get("a")!.readConfirmed = false;
+  const accepted = await manager.send({ fromAgentId: "a", toAgentId: "a", text: "still queued" });
   assert.equal(accepted.status, "accepted");
   const restored = new AgentManager(port, { create() { throw new Error("restore must not spawn"); } });
-  assert.equal(restored.state.getMessage(dropped.messageId)?.status, "dropped");
+  assert.equal(restored.state.getMessage(closed.messageId)?.status, "dropped");
   assert.equal(restored.state.getMessage(accepted.messageId)?.status, "unknown");
 });
 
@@ -259,5 +308,23 @@ test("dead or replaced owner markers are reclaimed on resume", async () => {
     assert.equal(await readFile(path, "utf8"), foreign);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readState only classifies messages whose recipient is reachable", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  // A closed recipient is rejected before any readState exists.
+  await manager.close("c");
+  await assert.rejects(manager.send({ fromAgentId: "a", toAgentId: "c", text: "gone" }), /AGENT_CLOSED/);
+  // Every activity a live recipient can report maps to exactly one wait kind.
+  runtimes.get("a")!.readConfirmed = false;
+  for (const activity of ["generating", "tool", "compacting", "retrying"] as const) {
+    manager.state.markActivity("a", activity);
+    assert.equal((await manager.send({ fromAgentId: "r", toAgentId: "a", text: activity })).readState, "queued", `${activity} is a busy wait`);
+  }
+  for (const activity of ["idle", "unknown"] as const) {
+    manager.state.markActivity("a", activity);
+    assert.equal((await manager.send({ fromAgentId: "r", toAgentId: "a", text: activity })).readState, "unconfirmed", `${activity} is an unconfirmed wait`);
   }
 });

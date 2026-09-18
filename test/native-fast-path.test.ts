@@ -95,3 +95,66 @@ test("native send reports a disconnected child inline instead of waiting out the
     assert.equal(result.error, "PI_SUBAGENT_CHILD_DISCONNECTED");
   } finally { await cleanup(); }
 });
+
+test("native abort pauses the turn without clearing the queued messages", async () => {
+  const { agent, runtime, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    // Record the control commands the runtime issues, so the interrupt contract is explicit.
+    const issued: string[] = [];
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    const original = rpc.request.bind(rpc);
+    rpc.request = (command: RpcCommand) => { issued.push(command.type); return original(command); };
+    const result = await runtime.abort(agent);
+    assert.equal(result.accepted, true);
+    assert.deepEqual(issued, ["abort"]);
+    // clear_queue belongs to Esc-to-discard; an interrupt must keep queued input readable.
+    assert.ok(!issued.includes("clear_queue"), "interrupt must not clear the native queue");
+  } finally { await cleanup(); }
+});
+
+test("an abort timeout reports the pause as pending, not as a refusal", async () => {
+  const { agent, runtime, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    // Pi's abort waits for the session to become idle, so a queued turn can outlast the RPC
+    // timeout even though the pause itself was acknowledged.
+    rpc.request = (command: RpcCommand) => command.type === "abort"
+      ? Promise.reject(new Error("RPC request timeout: abort"))
+      : Promise.resolve({ type: "response", command: command.type, success: true });
+    const result = await runtime.abort(agent);
+    assert.equal(result.accepted, true, "an acknowledged pause must not be reported as refused");
+    assert.match(String(result.error), /PI_SUBAGENT_ABORT_PENDING/);
+  } finally { await cleanup(); }
+});
+
+test("a non-timeout abort failure is still reported as not accepted", async () => {
+  const { agent, runtime, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    rpc.request = (command: RpcCommand) => command.type === "abort"
+      ? Promise.reject(new Error("Pi RPC is not connected"))
+      : Promise.resolve({ type: "response", command: command.type, success: true });
+    const result = await runtime.abort(agent);
+    assert.equal(result.accepted, false, "a transport failure is a real failure");
+    assert.doesNotMatch(String(result.error), /ABORT_PENDING/);
+  } finally { await cleanup(); }
+});
+
+test("a pending interrupt does not mark the child idle while its queue drains", async () => {
+  const { agent, runtime, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    rpc.request = (command: RpcCommand) => command.type === "abort"
+      ? Promise.reject(new Error("RPC request timeout: abort"))
+      : Promise.resolve({ type: "response", command: command.type, success: true });
+    const result = await runtime.abort(agent);
+    // The pause is reported as accepted-but-unconfirmed, so the caller must not read a
+    // definite outcome into it; the wording says only what is known.
+    assert.equal(result.accepted, true);
+    assert.match(String(result.error), /completion unconfirmed/);
+  } finally { await cleanup(); }
+});

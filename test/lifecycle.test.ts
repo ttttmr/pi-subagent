@@ -68,14 +68,18 @@ test("acceptance is persisted before lazy startup and only flips to unknown on r
   await sending;
 });
 
-test("interrupt before native dispatch rejects pending input without closing Agent", async () => {
+test("interrupt does not discard a message already in flight", async () => {
   const { manager, runtimes, create, send } = setup();
   await create("a");
-  const sending = send();
-  await manager.interrupt("a");
-  assert.equal((await sending).status, "failed");
-  assert.equal(runtimes.get("a")!.sends, 0);
+  // Hold the send inside the runtime so the interrupt lands while it is in flight.
+  const gate = deferred<{ delivered: boolean }>(); runtimes.get("a")!.sendGate = gate.promise;
+  const sending = send(); await runtimes.get("a")!.sendEntered.promise;
+  assert.equal((await manager.interrupt("a")).accepted, true);
   assert.equal(runtimes.get("a")!.aborts, 1);
+  gate.resolve({ delivered: true });
+  // Interrupt pauses the turn, not the delivery: the in-flight send still lands.
+  assert.equal((await sending).status, "delivered");
+  assert.equal(runtimes.get("a")!.sends, 1);
   assert.equal(manager.state.getAgent("a")?.state, "open");
   assert.equal((await send("later")).status, "delivered");
 });
@@ -250,5 +254,42 @@ test("new native activity supersedes earlier settlement without a task correlati
   runtime.listener?.({ type: "activity", activity: "compacting", observation: observation() });
   assert.equal(manager.state.getAgent("a")?.activity, "compacting");
   runtime.listener?.({ type: "settled", observation: observation() });
+  assert.equal(manager.state.getAgent("a")?.activity, "idle");
+});
+
+test("a send during the interrupt window is rejected, and succeeds once it settles", async () => {
+  const { manager, runtimes, create, send } = setup();
+  await create("a");
+  // Hold the abort open so the interrupt window is observable.
+  let releaseAbort!: () => void;
+  const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve; });
+  runtimes.get("a")!.abort = async () => { await abortGate; runtimes.get("a")!.aborts++; return { accepted: true, observedAt: observation().observedAt }; };
+  const interrupting = manager.interrupt("a");
+  // The window is open: a new send must not enter the registry while the turn is being paused.
+  await assert.rejects(send("during"), /AGENT_INTERRUPTING/);
+  releaseAbort();
+  assert.equal((await interrupting).accepted, true);
+  // Once the interrupt settles, the same send path works again.
+  assert.equal((await send("after")).status, "delivered");
+});
+
+test("a pending interrupt keeps the child's own activity instead of claiming idle", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  // The child reports busy, then the interrupt times out while its queue is still draining.
+  manager.state.markActivity("a", "tool");
+  runtime.abort = async () => ({ accepted: true, observedAt: observation().observedAt, error: "PI_SUBAGENT_ABORT_PENDING: pause requested, completion unconfirmed" });
+  const result = await manager.interrupt("a");
+  assert.equal(result.accepted, true);
+  assert.equal(manager.state.getAgent("a")?.activity, "tool", "a draining child is still busy, so readState keeps saying queued");
+});
+
+test("a settled interrupt marks the child idle", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  manager.state.markActivity("a", "tool");
+  const result = await manager.interrupt("a");
+  assert.equal(result.accepted, true);
   assert.equal(manager.state.getAgent("a")?.activity, "idle");
 });

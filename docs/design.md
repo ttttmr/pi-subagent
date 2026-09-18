@@ -32,13 +32,13 @@ Message `status`：accepted/delivered/dropped/failed/unknown。
 
 创建记录先写入，再启动并验证实际配置。无初始 message 不触发模型；有初始消息按普通 send 投递。配置在创建时快照，不存在后续 configure/assign。
 
-send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted；终态 delivered/dropped/failed 只能前进不能倒退（delivered 最强）。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（interrupt/close/exit/spawn_failed）时，其名下仍 accepted 的入站消息记为 dropped。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；代次隔离避免旧连接回执污染新 runtime；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
+send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退（delivered 最强）。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
 ## 生命周期
 
-interrupt 对一个后代执行 clear_queue + abort，并使尚未提交的旧输入失效，排队未读的入站消息记为 dropped；保留身份、会话、进程及后代。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
+interrupt 对一个后代执行 abort，只暂停它的当前回合；保留身份、会话、进程、后代及排队未读的入站消息。消息继续保留在原生队列中，接收方在下一次处理输入时读到，并接着执行那个排队回合。abort 要等子进程变为 idle，因此会在队列排空后才返回；排队回合过长可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认），不报失败。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
 
 close 先标记整棵后代树 closing，等待启动边界，逐进程确认退出后标记 closed；退出不能证明则 unknown。即使 beginClose 写入失败，也必须按先前持有的后代快照尝试 teardown，随后报告持久化失败。
 
