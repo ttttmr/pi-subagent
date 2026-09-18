@@ -36,7 +36,7 @@ pi --extension . \
 | `agent_create({name,cwd,profile?,model?,thinking?,message?})` | name 必填，不要求唯一，同时设置原生 session 名；同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照，之后不可修改 |
 | `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
 | `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。默认 `followUp` 等接收方当前回合结束；`steer` 在 Pi 安全边界插入，不中止正在执行的工具 |
-| `agent_read({agentId,types?,cursor?,limit?,tail?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。`tail: true` 从活动末尾开始，返回最新匹配条目（页内旧→新），返回的 cursor 可继续盯增量；不传 tail 则从最旧开始翻页 |
+| `agent_read({agentId,types?,limit?,page?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。页码锚定在最新端：页 1（默认）是止于活动末尾的时间窗口，页 2 为其前一窗；重新读页 1 即可看到新增条目（含投递状态更新） |
 | `agent_list({recursive?,states?,excludeStates?,cursor?,limit?})` | self/直接 parent 固定头部，分页直接 children 或全部 descendants；可选 `states` 只保留给定生命周期状态，`excludeStates` 在分页前先排除这些状态，两者默认都不筛选、都作用于候选集合，因此页码不会被空页打断；self/parent 始终返回；保留已退出记录 |
 | `agent_status({agentId})` | 执行观察，不是工作成功或业务结果 |
 | `agent_interrupt({agentId})` | 指定后代执行 `clear_queue` + `abort`，保留进程、会话和后代；不撤销已发生副作用 |

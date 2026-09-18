@@ -10,24 +10,28 @@ function setup() {
   manager.state.createAgent({ name: "a", agentId: "a", parentAgentId: "r", cwd: "/tmp", childSessionFile: "a.jsonl" });
   manager.state.createAgent({ name: "c", agentId: "c", parentAgentId: "a", cwd: "/tmp", childSessionFile: "c.jsonl" });
   const accept = (messageId: string, text = "hello") => manager.state.acceptMessage({ messageId, fromAgentId: "r", toAgentId: "a", text });
-  const read = (options: { cursor?: string; limit?: number } = {}) => readAgentHistory(manager.state, "r", "a", { types: ["agent_message"], ...options });
+  const read = (options: { limit?: number; page?: number } = {}) => readAgentHistory(manager.state, "r", "a", { types: ["agent_message"], ...options });
   return { manager, accept, read };
 }
 
-test("history pages bound count and text with no silent invalid cursor reset", () => {
-  const { manager, accept, read } = setup();
+test("history pages bound count and text with pages anchored at the newest end", () => {
+  const { accept, read } = setup();
   for (let i = 0; i < 5; i++) accept(`m${i}`, "x".repeat(65_536));
   const first = read({ limit: 2 });
   assert.equal(first.items.length, 2);
   assert.equal(first.hasMore, true);
   assert.ok(JSON.stringify(first).length < 40_000);
-  const second = read({ cursor: first.nextCursor, limit: 1 });
-  assert.equal(second.items[0]?.messageId, "m2");
-  const rest = read({ cursor: second.nextCursor });
-  assert.equal(rest.items.length, 2);
-  assert.equal(read({ cursor: rest.nextCursor }).items.length, 0);
-  assert.throws(() => read({ cursor: "invalid" }), /CURSOR_INVALID/);
+  // Registry envelopes arrive in append order, so the newest page ends at m4.
+  assert.deepEqual(first.items.map((item) => item.messageId), ["m3", "m4"]);
+  const second = read({ limit: 2, page: 2 });
+  assert.deepEqual(second.items.map((item) => item.messageId), ["m1", "m2"]);
+  const rest = read({ limit: 2, page: 3 });
+  assert.deepEqual(rest.items.map((item) => item.messageId), ["m0"]);
+  assert.equal(rest.hasMore, false);
+  assert.equal(read({ limit: 2, page: 4 }).items.length, 0);
+  assert.throws(() => read({ page: 0 }), /QUERY_PAGE_INVALID/);
   assert.throws(() => read({ limit: 101 }), /QUERY_LIMIT_INVALID/);
+  const { manager } = setup();
   assert.throws(() => readAgentHistory(manager.state, "r", "missing"), /AGENT_NOT_FOUND/);
 });
 
@@ -42,14 +46,12 @@ test("recursive child pages retain stopped/closed Agents without spawning", () =
   assert.throws(() => manager.state.listAgents("r", { cursor: "invalid" }), /QUERY_CURSOR_INVALID/);
 });
 
-test("read returns immediately and its empty cursor observes later appends", () => {
+test("read returns the newest page and picks up later appends on a fresh read", () => {
   const { accept, read } = setup();
   const empty = read();
   assert.equal(empty.items.length, 0);
   accept("wake");
-  const next = read({ cursor: empty.nextCursor });
-  assert.equal(next.items[0]?.messageId, "wake");
-  assert.equal(read({ cursor: next.nextCursor }).items.length, 0);
+  assert.equal(read().items[0]?.messageId, "wake");
 });
 
 test("status is a bounded execution summary rather than message history or business status", () => {

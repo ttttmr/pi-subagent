@@ -43,18 +43,17 @@ test("native history separates text/tool calls/results, omits reasoning, pages w
       { type: "message", id: "3", message: { role: "toolResult", toolCallId: "call", toolName: "read", content: [{ type: "text", text: "result" }] } },
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     const types = ["user", "assistant", "tool_call", "tool_result"] as const;
-    const items = []; let cursor: string | undefined;
-    for (let i = 0; i < 4; i++) {
-      const page = readAgentHistory(state, "r", "a", { types: [...types], cursor, limit: 1 });
-      items.push(...page.items); cursor = page.nextCursor;
+    const items = [];
+    for (let page = 1; page <= 4; page++) {
+      const result = readAgentHistory(state, "r", "a", { types: [...types], limit: 1, page });
+      items.unshift(...result.items);
     }
     assert.deepEqual(items.map((item) => item.type), types);
     assert.equal(items[2]?.toolCallId, items[3]?.toolCallId);
     assert.equal(JSON.stringify(items).includes("hidden secret"), false);
     assert.equal(JSON.stringify(items).includes("private"), false);
-    assert.equal(readAgentHistory(state, "r", "a", { types: [...types], cursor }).items.length, 0);
     appendFileSync(path, JSON.stringify({ type: "message", id: "4", message: { role: "assistant", content: "appended" } }) + "\n");
-    assert.equal(readAgentHistory(state, "r", "a", { types: [...types], cursor }).items[0]?.text, "appended");
+    assert.equal(readAgentHistory(state, "r", "a", { types: [...types], limit: 1 }).items[0]?.text, "appended");
   } finally { cleanup(); }
 });
 test("history bounds deeply nested tool arguments", () => {
@@ -78,24 +77,22 @@ test("history bounds wide tool arguments across sibling values", () => {
     assert.ok(JSON.stringify(page.items[0]).length < 34_000);
   } finally { cleanup(); }
 });
-test("same Message ID delivery updates appear after an end cursor, not lost to deduplication", () => {
+test("same Message ID delivery updates are appended entries that show up on the next page-1 read", () => {
   const { state, cleanup } = fixture();
   try {
     const message = state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: "hello" });
     const first = readAgentHistory(state, "r", "a", { types: ["agent_message"] });
     assert.equal(first.items[0]?.status, "accepted");
     state.markMessageDelivery(message.messageId, "delivered");
-    const next = readAgentHistory(state, "r", "a", { types: ["agent_message"], cursor: first.nextCursor });
-    assert.equal(next.items[0]?.messageId, message.messageId);
-    assert.equal(next.items[0]?.status, "delivered");
+    const next = readAgentHistory(state, "r", "a", { types: ["agent_message"] });
+    // Both envelopes are in the page; the appended delivered update is the newest.
+    assert.equal(next.items.at(-1)?.messageId, message.messageId);
+    assert.equal(next.items.at(-1)?.status, "delivered");
   } finally { cleanup(); }
 });
-test("history rejects ancestor dialog and cursor reuse across target/filter", () => {
+test("history rejects ancestor dialog", () => {
   const { state, cleanup } = fixture();
   try {
     assert.throws(() => readAgentHistory(state, "a", "r"), /HISTORY_FORBIDDEN/);
-    const page = readAgentHistory(state, "r", "a");
-    assert.throws(() => readAgentHistory(state, "r", "r", { cursor: page.nextCursor }), /CURSOR_INVALID/);
-    assert.throws(() => readAgentHistory(state, "r", "a", { cursor: page.nextCursor, types: ["assistant"] }), /CURSOR_INVALID/);
   } finally { cleanup(); }
 });

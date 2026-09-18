@@ -26,9 +26,8 @@ export class AgentViewer implements Component {
   private messagePages = new Map<string, number>();
   private history?: AgentHistoryPage;
   private historyAgentId?: string;
-  private historyCursors: (string | undefined)[] = [undefined];
   private historyPage = 0;
-  private historyPositions = new Map<string, { cursors: (string | undefined)[]; page: number }>();
+  private historyPositions = new Map<string, number>();
   private historyError?: string;
   private historyStale = false;
   private expandedDetails = false;
@@ -73,15 +72,15 @@ export class AgentViewer implements Component {
   }
   private loadHistory(restorePosition: boolean): void {
     if (restorePosition || this.historyAgentId !== this.selectedId) {
-      if (this.historyAgentId) this.historyPositions.set(this.historyAgentId, { cursors: this.historyCursors, page: this.historyPage });
-      const saved = this.historyPositions.get(this.selectedId);
-      this.historyCursors = saved?.cursors ?? [undefined]; this.historyPage = saved?.page ?? 0;
+      if (this.historyAgentId) this.historyPositions.set(this.historyAgentId, this.historyPage);
+      this.historyPage = this.historyPositions.get(this.selectedId) ?? 0;
     }
     this.historyAgentId = this.selectedId; this.history = undefined; this.historyError = undefined;
     const agent = this.state.getAgent(this.selectedId);
     if (!agent) { this.historyError = "No agent registered yet"; return; }
     if (!existsSync(agent.childSessionFile)) { this.historyError = "History file missing"; return; }
-    try { this.history = readAgentHistory(this.state, this.selfId, this.selectedId, { types: dialogTypes, cursor: this.historyCursors[this.historyPage], limit: 30 }); }
+    // Pages are anchored at the newest end; page index 0 maps to read page 1.
+    try { this.history = readAgentHistory(this.state, this.selfId, this.selectedId, { types: dialogTypes, limit: 30, page: this.historyPage + 1 }); }
     catch (error) { this.historyError = `History read failed: ${String(error)}`; }
     this.historyStale = false;
   }
@@ -91,7 +90,7 @@ export class AgentViewer implements Component {
       const last = Math.max(0, Math.ceil(this.state.countMessages(this.selectedId) / 10) - 1);
       this.messagePages.set(this.selectedId, Math.max(0, Math.min(last, page + direction)));
     } else if (this.tab === 2) {
-      if (direction > 0 && this.history?.hasMore) { this.historyCursors[this.historyPage + 1] = this.history.nextCursor; this.historyPage++; this.loadHistory(false); }
+      if (direction > 0 && this.history?.hasMore) { this.historyPage++; this.loadHistory(false); }
       else if (direction < 0 && this.historyPage > 0) { this.historyPage--; this.loadHistory(false); }
     }
   }
