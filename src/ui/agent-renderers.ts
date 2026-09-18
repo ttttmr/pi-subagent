@@ -138,8 +138,9 @@ export function registerTurnErrorRenderer(pi: ExtensionAPI): void {
     const childAgentId = String(details.childAgentId ?? "unknown agent");
     const error = String(details.error ?? "no reason recorded");
     const observedAt = String(details.observedAt ?? "");
-    const view = messageView({ fromAgentId: childAgentId, toAgentId: "Self", status: "failed", text: "turn ended with an error", error: `${error} · ${observedAt}` });
-    const labels = agentLabels([{ agentId: childAgentId, name: String(details.childName ?? childAgentId) }], childAgentId);
+    // System sends this notification on the child's behalf; the body keeps the child's identity.
+    const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} turn ended with an error`, error: `${error} · ${observedAt}` });
+    const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
     card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
     return card;

@@ -8,7 +8,7 @@ import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@ea
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines, agentWidgetCardLines } from "../src/ui/agent-format.ts";
-import { agentToolRenderers, registerAgentMessageRenderer, registerCoordinationMessageRenderers, registerDeliveryReceiptRenderer } from "../src/ui/agent-renderers.ts";
+import { agentToolRenderers, registerAgentMessageRenderer, registerCoordinationMessageRenderers, registerDeliveryReceiptRenderer, registerTurnErrorRenderer } from "../src/ui/agent-renderers.ts";
 import { agentMessageLines } from "../src/ui/agent-messages.ts";
 import { AgentViewer } from "../src/ui/agent-viewer.ts";
 import { AgentTuiController } from "../src/ui/agent-tui.ts";
@@ -359,6 +359,17 @@ test("delivery receipts share the incoming card frame and never carry the body",
   assert.doesNotMatch(lines.join("\n"), /─/);
   const host = new CustomMessageComponent(message, render);
   for (const width of [20, 40, 120]) { host.setExpanded(false); assertWidth(host.render(width), width); }
+});
+
+test("turn-error cards come from System and keep the child name in the body", () => {
+  let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+  registerTurnErrorRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
+  const message = { role: "custom" as const, customType: "pi-subagent-turn-error", content: "Agent turn error: worker (a) · fetch failed (t)", display: true, details: { toAgentId: "r", childAgentId: "a", childName: "worker", error: "fetch failed", observedAt: "t" }, timestamp: 0 };
+  const lines = render(message, { expanded: false, outputPad: 1 }, theme)!.render(80);
+  assert.match(lines[1]!, /^ System → Self/); assert.match(lines[1]!, /failed\s*$/);
+  assert.match(lines.join("\n"), /worker turn ended with an error/);
+  assert.doesNotMatch(lines.join("\n"), /Self → Self/);
+  assertWidth(lines, 80);
 });
 
 test("viewer navigates tree, narrow details, messages and missing history without mutations", () => {
