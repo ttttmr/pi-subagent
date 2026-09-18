@@ -2,7 +2,7 @@ import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
-import { DELIVERY_RECEIPT_TYPE } from "../core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
@@ -128,6 +128,22 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
 export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
   registerAgentMessageRenderer(pi);
   registerDeliveryReceiptRenderer(pi);
+  registerTurnErrorRenderer(pi);
+}
+
+/** Turn-end error notifications share the arrival card frame; identifiers and the reason only. */
+export function registerTurnErrorRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer(TURN_ERROR_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const childAgentId = String(details.childAgentId ?? "unknown agent");
+    const error = String(details.error ?? "no reason recorded");
+    const observedAt = String(details.observedAt ?? "");
+    const view = messageView({ fromAgentId: childAgentId, toAgentId: "Self", status: "failed", text: "turn ended with an error", error: `${error} · ${observedAt}` });
+    const labels = agentLabels([{ agentId: childAgentId, name: String(details.childName ?? childAgentId) }], childAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
+    return card;
+  });
 }
 
 /** Terminal outcome receipts share the incoming-arrival card frame; identifiers only, never the body. */

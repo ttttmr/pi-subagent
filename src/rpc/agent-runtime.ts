@@ -6,7 +6,7 @@ import type { BridgeServer } from "../bridge/server.ts";
 import { READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText } from "../tool-contract.ts";
-import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
+import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -93,6 +93,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       }
       const args = childRpcArgs(agent, { childExtensionPath: this.options.childExtensionPath, skillPath: fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)), systemPromptFile });
       const spawnRpc = this.options.spawnRpc ?? ((options: RpcSpawnOptions) => RpcClient.spawn(options));
+      let turnError: { error: string } | undefined;
       this.rpc = spawnRpc({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
         ...process.env, ...this.options.env,
         PI_SUBAGENT_AGENT_ID: agent.agentId, PI_SUBAGENT_PARENT_AGENT_ID: agent.parentAgentId ?? "",
@@ -104,7 +105,27 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.rpc.onEvent((event) => {
         const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
         if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, observation: this.observation(agent) });
-        if (event.type === "agent_settled") this.emit({ type: "settled", observation: this.observation(agent) });
+        // Pi forwards the settled run's messages on agent_end; the last assistant
+        // carries stopReason/errorMessage. Buffer it so agent_settled can tell a
+        // silent model/provider death apart from an ordinary idle return.
+        if (event.type === "agent_end" && Array.isArray(event.messages)) {
+          const messages = event.messages as Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
+          for (let index = messages.length - 1; index >= 0; index--) {
+            const message = messages[index];
+            if (message?.role !== "assistant") continue;
+            turnError = message.stopReason === "error" ? { error: message.errorMessage ?? "model request failed without a reason" } : undefined;
+            break;
+          }
+        }
+        if (event.type === "agent_settled") {
+          this.emit({ type: "settled", observation: this.observation(agent) });
+          // Settled fires after auto-retries are exhausted, so a buffered error
+          // is terminal for that turn; wake the parent instead of leaving it silent-idle.
+          if (turnError) {
+            this.emit({ type: "turn_error", error: turnError.error, observation: this.observation(agent) });
+            turnError = undefined;
+          }
+        }
         if (event.type === "rpc_exit") {
           this.submitted.clear();
           this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
@@ -164,5 +185,8 @@ export class NativeProcessRuntime implements AgentRuntime {
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
   deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
     this.options.bridge.sendToAgent(receipt.toAgentId, { type: "delivery_receipt", ...receipt });
+  }
+  deliverTurnError(receipt: TurnErrorReceipt): void {
+    this.options.bridge.sendToAgent(receipt.toAgentId, { type: "turn_error", ...receipt });
   }
 }

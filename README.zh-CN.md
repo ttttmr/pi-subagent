@@ -43,7 +43,7 @@ pi --extension . \
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 
-生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。设了 profile 的 Agent，`agent_status` 返回冻结的快照，`agent_list` 显示 profile 名。
+生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。当子级 settle 的回合以模型/provider 错误结束时（自动重试耗尽后的 `fetch failed` 等），父级会话会收到一条 turn-error 系统消息（带唤醒触发），包含子级 ID、错误原因和时间戳；`agent_status` 也会以 `lastTurnError` 字段暴露同一原因。设了 profile 的 Agent，`agent_status` 返回冻结的快照，`agent_list` 显示 profile 名。
 
 身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`；设置 profile 时追加第三行 `Agent Profile: <name>`。只包含这些标识，消息正文保持原样。root 每回合在 `before_agent_start` 追加；child 在启动时通过 `--append-system-prompt <file>` 注入，因为消息触发的回合不会触发 `before_agent_start`。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
 

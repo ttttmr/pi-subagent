@@ -136,6 +136,11 @@ export class AgentManager {
       if (!wasDelivered) this.notifyOutcome(message, "delivered", event.observation.observedAt);
     } else if (event.type === "settled") {
       this.state.markActivity(agentId, "idle", event.observation);
+    } else if (event.type === "turn_error") {
+      // A settled turn ended with a model/provider error: the child cannot report
+      // for itself, so record the reason and wake the parent with a notification.
+      this.state.markTurnError(agentId, event.error, event.observation);
+      this.notifyTurnError(agentId, event);
     } else if (event.type === "activity") {
       this.state.markActivity(agentId, event.activity, event.observation);
     } else {
@@ -154,6 +159,14 @@ export class AgentManager {
     const sender = this.state.getAgent(message.fromAgentId), peer = this.state.getAgent(message.toAgentId);
     try { this.runtimes.get(message.fromAgentId)?.deliverOutcomeReceipt?.({ toAgentId: message.fromAgentId, peerAgentId: message.toAgentId, messageId: message.messageId, outcome, observedAt, ...(sender?.name ? { senderName: sender.name } : {}), ...(peer?.name ? { peerName: peer.name } : {}), ...(error ? { error } : {}) }); }
     catch { /* receipts are best-effort bookkeeping, never lifecycle failures */ }
+  }
+
+  /** One notification per errored turn into the parent's own session; best-effort like receipts. */
+  private notifyTurnError(agentId: string, event: Extract<RuntimeLifecycleEvent, { type: "turn_error" }>): void {
+    const agent = this.requireAgent(agentId);
+    if (!agent.parentAgentId) return;
+    try { this.runtimes.get(agent.parentAgentId)?.deliverTurnError?.({ toAgentId: agent.parentAgentId, childAgentId: agentId, ...(agent.name ? { childName: agent.name } : {}), error: event.error, observedAt: event.observation.observedAt }); }
+    catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
   }
 
   /** A recipient that ended before reading cannot read queued messages; record and report that. */

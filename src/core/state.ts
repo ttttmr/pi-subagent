@@ -56,6 +56,8 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
   if (item.stopReason !== undefined && !["parent_exit", "normal", "spawn_failed", "close", "unknown"].includes(String(item.stopReason))) return;
   const observation = objectRecord(item.lastObservation);
   if (item.lastObservation !== undefined && (!observation || !validText(observation.observedAt))) return;
+  const turnError = objectRecord(item.lastTurnError);
+  if (item.lastTurnError !== undefined && (!turnError || !validText(turnError.error) || !validText(turnError.observedAt))) return;
   if (item.closedAt !== undefined && !validText(item.closedAt)) return;
   const profileItem = objectRecord(item.profile);
   if (item.profile !== undefined && (!profileItem || !validText(profileItem.name, AGENT_PROFILE_NAME_MAX) ||
@@ -73,6 +75,7 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
     stopReason: item.stopReason as StopReason | undefined,
     createdAt: item.createdAt, updatedAt: item.updatedAt,
     lastObservation: observation ? clone(observation) as unknown as RuntimeObservation : undefined,
+    lastTurnError: turnError ? { error: String(turnError.error), observedAt: String(turnError.observedAt) } : undefined,
     closedAt: item.closedAt as string | undefined,
   };
 }
@@ -257,6 +260,9 @@ export class StateCore {
   }
   markStopped(agentId: string, reason: StopReason, observation?: RuntimeObservation): AgentRecord {
     return this.updateAgent(agentId, { state: "stopped", activity: "idle", stopReason: reason, lastObservation: observation });
+  }
+  markTurnError(agentId: string, error: string, observation?: RuntimeObservation): AgentRecord {
+    return this.updateAgent(agentId, { activity: "idle", lastTurnError: { error, observedAt: this.clock.now() }, lastObservation: observation ?? this.requireAgent(agentId).lastObservation });
   }
   markCloseUnconfirmed(agentId: string, observation?: RuntimeObservation): AgentRecord {
     return this.updateAgent(agentId, { state: "unknown", activity: "unknown", stopReason: "unknown", lastObservation: observation });

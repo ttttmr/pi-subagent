@@ -4,7 +4,7 @@ import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentL
 import { BridgeClient } from "./bridge/server.ts";
 import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
-import { DELIVERY_RECEIPT_TYPE, outcomeReceiptMessage } from "./core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
 async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -83,6 +83,14 @@ export default function childExtension(pi: ExtensionAPI): void {
         try {
           const { content, details } = outcomeReceiptMessage({ toAgentId: message.toAgentId, peerAgentId: message.peerAgentId, messageId: message.messageId, outcome: message.outcome, observedAt: message.observedAt, ...(message.senderName ? { senderName: message.senderName } : {}), ...(message.peerName ? { peerName: message.peerName } : {}), ...(message.error ? { error: message.error } : {}) });
           pi.sendMessage({ customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+        } catch { /* best-effort */ }
+      }
+      if (message.type === "turn_error" && message.toAgentId === agentId) {
+        // A descendant's settled turn ended with a model/provider error; wake this
+        // session so it can nudge or inspect instead of waiting for a silent child.
+        try {
+          const { content, details } = turnErrorMessage(message);
+          pi.sendMessage({ customType: TURN_ERROR_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
         } catch { /* best-effort */ }
       }
     });

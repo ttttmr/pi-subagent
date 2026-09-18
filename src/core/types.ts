@@ -36,6 +36,8 @@ export interface AgentRecord {
   state: AgentState;
   activity: AgentActivity;
   stopReason?: StopReason;
+  /** Reason of the most recent settled turn that ended with a model/provider error. */
+  lastTurnError?: { error: string; observedAt: string };
   createdAt: string;
   updatedAt: string;
   lastObservation?: RuntimeObservation;
@@ -68,7 +70,8 @@ export type RuntimeLifecycleEvent =
   | { type: "exit"; reason: StopReason; observation: RuntimeObservation }
   | { type: "delivered"; messageId: string; observation: RuntimeObservation }
   | { type: "activity"; activity: AgentActivity; observation: RuntimeObservation }
-  | { type: "settled"; observation: RuntimeObservation };
+  | { type: "settled"; observation: RuntimeObservation }
+  | { type: "turn_error"; error: string; observation: RuntimeObservation };
 
 export interface RuntimeAbortResult {
   accepted: boolean;
@@ -141,6 +144,19 @@ export interface AgentRuntime {
   /** Best-effort terminal outcome pushed into the sender's own session; it wakes the
    * sender, so it is only sent for outcomes the synchronous send could not return. */
   deliverOutcomeReceipt?(receipt: OutcomeReceipt): void;
+  /** Best-effort error turn-end notification pushed into the parent's own session; it
+   * wakes the parent, so a child that died mid-report never waits for input alone. */
+  deliverTurnError?(receipt: TurnErrorReceipt): void;
+}
+
+/** One settled child turn that ended with a model/provider error, addressed to the parent's own session. */
+export interface TurnErrorReceipt {
+  /** Parent Agent ID; the notification is injected into this Agent's session. */
+  toAgentId: string;
+  childAgentId: string;
+  childName?: string;
+  error: string;
+  observedAt: string;
 }
 
 /** One terminal outcome for one message, addressed to the sender's own session. */
