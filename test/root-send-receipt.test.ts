@@ -16,7 +16,7 @@ test("root send finishes as confirmed when the read lands inside the fast-path w
   let runtime!: RootRuntime;
   runtime = new RootRuntime({
     sendMessage: async () => { runtime.recordDelivery("m1", { observedAt: "t" }); },
-  } as never, { observedAt: "t" }, () => "name", 1_000);
+  } as never, { observedAt: "t" }, () => "name", 1_000, { windowMs: 0 });
   runtime.onLifecycleEvent((event) => events.push(event));
   const result = await runtime.send(fakeAgent(), message("m1"));
   assert.equal(result.delivered, true);
@@ -46,6 +46,7 @@ test("root outcome receipt wakes the sender with identifiers only", () => {
     sendMessage: (message: Record<string, unknown>, options: Record<string, unknown>) => { calls.push({ message, options }); },
   } as never, { observedAt: "t" }, () => "name", 10);
   runtime.deliverOutcomeReceipt({ toAgentId: "root-test", peerAgentId: "child", messageId: "m1", outcome: "dropped", observedAt: "t", error: "PI_SUBAGENT_DROPPED: reader-exited" });
+  runtime.box.flush();
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.message.customType, "pi-subagent-delivery-receipt");
   assert.equal(calls[0]!.options.triggerTurn, true);

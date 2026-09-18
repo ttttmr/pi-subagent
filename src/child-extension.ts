@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
+import { MessageBox } from "./core/message-box.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
@@ -39,6 +40,8 @@ export default function childExtension(pi: ExtensionAPI): void {
 
   let bridge: BridgeClient | undefined;
   let watchdog: ParentWatchdog | undefined;
+  /** Last-mile coalescing for everything injected into this child session. */
+  let box: MessageBox | undefined;
   let forceExitTimer: ReturnType<typeof setTimeout> | undefined;
   let shuttingDown = false;
   const requests = new Map<string, (message: Extract<BridgeMessage, { type: "child_result" }>) => void>();
@@ -75,6 +78,8 @@ export default function childExtension(pi: ExtensionAPI): void {
       ctx.abort();
       ctx.shutdown();
     };
+    box?.dispose();
+    box = new MessageBox((payload, options) => pi.sendMessage(payload, options));
     watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
     watchdog.start();
     bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID);
@@ -84,18 +89,26 @@ export default function childExtension(pi: ExtensionAPI): void {
       if (message.type === "child_result") requests.get(message.requestId)?.(message);
       if (message.type === "inbound_message") {
         // Business delivery from the parent; the ack is the queue acknowledgement the
-        // sender waits on, so it only goes out after sendMessage accepts the injection.
+        // sender waits on, so it only goes out once the message box accepts the item.
         if (message.toAgentId !== agentId || shuttingDown) {
           try { bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: false, error: "PI_SUBAGENT_MESSAGE_INVALID: invalid message target or the session is shutting down" }); } catch { /* best-effort */ }
           return;
         }
         try {
-          pi.sendMessage({
-            customType: "pi-subagent-message",
-            content: agentMessageText(message.fromAgentId, message.text),
-            display: false,
-            details: { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery },
-          }, { triggerTurn: true, deliverAs: message.delivery });
+          // Enqueue is the acceptance point: the ack tells the parent the message entered
+          // the inbound pipeline; the session read still arrives via the delivered event
+          // once the batch is injected and flushed. A missing box means the session never
+          // started, so refuse instead of pretending to accept.
+          if (!box) throw new Error("PI_SUBAGENT_MESSAGE_BOX_UNAVAILABLE");
+          box.enqueue({
+            message: {
+              customType: "pi-subagent-message",
+              content: agentMessageText(message.fromAgentId, message.text),
+              display: false,
+              details: { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery },
+            },
+            deliverAs: message.delivery,
+          });
           bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: true });
         } catch (error) {
           try { bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: false, error: String(error) }); } catch { /* best-effort */ }
@@ -104,6 +117,7 @@ export default function childExtension(pi: ExtensionAPI): void {
       if (message.type === "close_request") {
         // Same teardown the retired /pi_subagent_close command performed.
         shuttingDown = true;
+        box?.dispose();
         watchdog?.stop();
         bridge?.send({ type: "close", agentId, reason: "normal" });
         bridge?.close();
@@ -113,7 +127,7 @@ export default function childExtension(pi: ExtensionAPI): void {
         // Identifier-only outcome that wakes the sender's own session.
         try {
           const { content, details } = outcomeReceiptMessage({ toAgentId: message.toAgentId, peerAgentId: message.peerAgentId, messageId: message.messageId, outcome: message.outcome, observedAt: message.observedAt, ...(message.senderName ? { senderName: message.senderName } : {}), ...(message.peerName ? { peerName: message.peerName } : {}), ...(message.error ? { error: message.error } : {}) });
-          pi.sendMessage({ customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+          box?.enqueue({ message: { customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, deliverAs: "followUp" });
         } catch { /* best-effort */ }
       }
       if (message.type === "turn_error" && message.toAgentId === agentId) {
@@ -121,7 +135,7 @@ export default function childExtension(pi: ExtensionAPI): void {
         // session so it can nudge or inspect instead of waiting for a silent child.
         try {
           const { content, details } = turnErrorMessage(message);
-          pi.sendMessage({ customType: TURN_ERROR_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+          box?.enqueue({ message: { customType: TURN_ERROR_TYPE, content, display: true, details }, deliverAs: "followUp" });
         } catch { /* best-effort */ }
       }
     });
@@ -186,6 +200,8 @@ export default function childExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", () => {
     shuttingDown = true;
+    box?.dispose();
+    box = undefined;
     watchdog?.stop();
     bridge?.close();
   });

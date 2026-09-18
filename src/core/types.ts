@@ -33,6 +33,10 @@ export const ABORT_TIMEOUT_MS = 120_000;
 export const BRIDGE_REQUEST_TIMEOUT_MS = 30_000;
 export const BRIDGE_INTERRUPT_TIMEOUT_MS = ABORT_TIMEOUT_MS + 30_000;
 
+/** Receiver-side coalescing: one flush window puts a burst into a single turn. */
+export const MESSAGE_BOX_WINDOW_MS = 200;
+export const MESSAGE_BOX_CAPACITY = 8;
+
 /** Frozen at creation from a compatible profile file; `prompt` is appended to the child system prompt. */
 export interface AgentProfileSnapshot {
   name: string;

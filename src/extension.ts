@@ -20,6 +20,7 @@ import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
+import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
@@ -41,7 +42,11 @@ export class RootRuntime implements AgentRuntime {
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   private readonly submitted = new Set<string>();
   private readonly waiting = new Map<string, (confirmed: boolean) => void>();
-  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined, private readonly readConfirmTimeoutMs: number = READ_CONFIRM_TIMEOUT_MS) {}
+  /** Last-mile coalescing for everything injected into the root session. */
+  readonly box: MessageBox;
+  constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined, private readonly readConfirmTimeoutMs: number = READ_CONFIRM_TIMEOUT_MS, boxOptions: MessageBoxOptions = {}) {
+    this.box = new MessageBox((message, options) => this.pi.sendMessage(message, options), boxOptions);
+  }
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   async start(): Promise<RuntimeObservation> { return this.observation; }
   async send(_agent: AgentRecord, message: MessageRecord) {
@@ -50,7 +55,7 @@ export class RootRuntime implements AgentRuntime {
     const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.pi.sendMessage({ customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, { triggerTurn: true, deliverAs: message.delivery });
+      this.box.enqueue({ message: { customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, deliverAs: message.delivery });
       // Idle recipients flush the injection within the short window and finish
       // here; busy recipients queue past it and confirm via the delivered event.
       const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.readConfirmTimeoutMs); })]);
@@ -62,6 +67,7 @@ export class RootRuntime implements AgentRuntime {
   }
   async abort() { return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_INTERRUPT_SCOPE: root uses native Esc" }; }
   async close() {
+    this.box.dispose();
     for (const resolve of this.waiting.values()) resolve(false);
     this.waiting.clear(); this.submitted.clear();
     return { exited: true, observedAt: new Date().toISOString() };
@@ -78,13 +84,13 @@ export class RootRuntime implements AgentRuntime {
   deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
     try {
       const { content, details } = outcomeReceiptMessage(receipt);
-      this.pi.sendMessage({ customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+      this.box.enqueue({ message: { customType: DELIVERY_RECEIPT_TYPE, content, display: true, details }, deliverAs: "followUp" });
     } catch { /* receipts are best-effort bookkeeping */ }
   }
   deliverTurnError(receipt: TurnErrorReceipt): void {
     try {
       const { content, details } = turnErrorMessage(receipt);
-      this.pi.sendMessage({ customType: TURN_ERROR_TYPE, content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" });
+      this.box.enqueue({ message: { customType: TURN_ERROR_TYPE, content, display: true, details }, deliverAs: "followUp" });
     } catch { /* turn-error notifications are best-effort bookkeeping */ }
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }

@@ -140,18 +140,24 @@ test("inbound_message is acknowledged only after the session accepts the injecti
     });
     // A message addressed to a different agent is refused without touching the session.
     server.sendToAgent("a", { type: "inbound_message", messageId: "bad", fromAgentId: "r", toAgentId: "someone-else", text: "hi", delivery: "followUp" });
-    // The addressed one is injected as a pi-subagent-message and then acknowledged.
+    // The addressed ones are injected as pi-subagent-messages and then acknowledged; the
+    // injections land when the message-box window flushes, so wait past it.
     server.sendToAgent("a", { type: "inbound_message", messageId: "good", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp" });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    server.sendToAgent("a", { type: "inbound_message", messageId: "good-2", fromAgentId: "r", toAgentId: "a", text: "again", delivery: "followUp" });
+    // Poll past the 200ms box window instead of racing a fixed sleep on loaded machines.
+    const deadline = Date.now() + 2_000;
+    while (injected.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
     unsubscribe();
   } finally {
     await handlers.get("session_shutdown")!({}, {} as ExtensionContext);
     await server.close(); await rm(dir, { recursive: true, force: true });
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
-  assert.deepEqual(results, [{ messageId: "bad", accepted: false }, { messageId: "good", accepted: true }]);
-  assert.equal(injected.length, 1);
+  assert.deepEqual(results, [{ messageId: "bad", accepted: false }, { messageId: "good", accepted: true }, { messageId: "good-2", accepted: true }]);
+  // Both inbound messages coalesced into one batch: order preserved, only the last wakes a turn.
+  assert.equal(injected.length, 2);
   assert.equal(injected[0]!.message.customType, "pi-subagent-message");
   assert.equal(injected[0]!.options.deliverAs, "followUp");
-  assert.equal(injected[0]!.options.triggerTurn, true);
+  assert.equal(injected[0]!.options.triggerTurn, false);
+  assert.equal(injected[1]!.options.triggerTurn, true);
 });

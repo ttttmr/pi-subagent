@@ -32,6 +32,8 @@ Message `status`：accepted/delivered/dropped/failed/unknown。
 
 创建记录先写入，再启动并验证实际配置。无初始 message 不触发模型；有初始消息按普通 send 投递。配置在创建时快照，不存在后续 configure/assign。
 
+接收方最后一公里按会话合批（`core/message-box.ts`）：所有要注入本会话上下文的消息先进缓存窗，窗口从批内第一条起算（非 debounce，延迟有界），一批在一次 flush 中按序注入、只有最后一条带 triggerTurn，因此空闲接收方用同一个回合读到整批突发；满容量或 steer 立即 flush（steer 语义就是立刻到达当前回合，顺带带出已缓存消息）；单条注入失败不拖垮批内其它条目。关闭路径 dispose 后残余与后续到达一并丢弃。发送方不可见合批：ack/delivered 语义不变。
+
 send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退（delivered 最强）。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。

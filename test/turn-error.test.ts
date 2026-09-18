@@ -101,6 +101,7 @@ test("root runtime injects the turn-error card with a wake-up trigger", () => {
     sendMessage: (message: Record<string, unknown>, options: Record<string, unknown>) => { calls.push({ message, options }); },
   } as never, { observedAt: "t" }, () => "name", 10);
   runtime.deliverTurnError({ toAgentId: "r", childAgentId: "a", childName: "worker", error: "fetch failed", observedAt: "t" });
+  runtime.box.flush();
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.message.customType, "pi-subagent-turn-error");
   assert.equal(calls[0]!.options.triggerTurn, true);
