@@ -2,16 +2,15 @@ import { Type, type Static } from "typebox";
 import { AGENT_STATES } from "./core/types.ts";
 
 const id = Type.String({ minLength: 1 });
-const listQuery = { cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) };
-const readQuery = { limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), page: Type.Optional(Type.Integer({ minimum: 1 })) };
+const pageQuery = { limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), page: Type.Optional(Type.Integer({ minimum: 1 })), order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])) };
 const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
 export const AgentCreateParameters = Type.Object({ name: id, cwd: id, profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id) });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({});
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
 export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])) });
-export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...readQuery });
-export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...listQuery });
+export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...pageQuery });
+export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...pageQuery });
 export const AgentIdParameters = Type.Object({ agentId: id });
 export function parseModel(value: string): { provider: string; id: string } {
   const slash = value.indexOf("/");

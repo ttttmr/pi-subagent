@@ -91,7 +91,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
         const states = Array.isArray(args.states) ? args.states.map(String) : [];
         const excluded = Array.isArray(args.excludeStates) ? args.excludeStates.map(String) : [];
         const filters = [states.join(", "), ...(excluded.length ? [`not ${excluded.join(", ")}`] : [])].filter(Boolean).join(" · ");
-        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(filters ? [`filter · ${filters}`] : []), ...(data.hasMore ? ["… continue with cursor"] : [])].join("\n");
+        body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(filters ? [`filter · ${filters}`] : []), ...(data.hasMore ? ["… continue with page"] : [])].join("\n");
       } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
       else if (action === "profiles") {
         const profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
@@ -102,7 +102,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
     const initial = action === "create" ? record(data.message) : {};
     const heading = `${title}${action === "list" || action === "profiles" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
     const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
-    if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with cursor"), width));
+    if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with page"), width));
     if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));
     return lines;
   } });

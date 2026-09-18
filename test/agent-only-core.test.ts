@@ -54,9 +54,10 @@ test("caller-relative list has fixed self/parent headers and pages only descenda
   const { manager, create } = fixture(); await create("a"); await create("c", "a"); await create("d", "c"); await create("sibling");
   const page = manager.state.listAgents("a", { recursive: true, limit: 1 });
   assert.equal(page.self.agentId, "a"); assert.equal(page.parent?.agentId, "r");
-  assert.deepEqual(page.agents.map((agent) => [agent.agentId, agent.relation]), [["c", "child"]]);
-  const next = manager.state.listAgents("a", { recursive: true, limit: 1, cursor: page.nextCursor });
-  assert.deepEqual(next.agents.map((agent) => [agent.agentId, agent.relation]), [["d", "descendant"]]);
+  // Creation-time ordering, newest first: the grandchild d was created after c.
+  assert.deepEqual(page.agents.map((agent) => [agent.agentId, agent.relation]), [["d", "descendant"]]);
+  const next = manager.state.listAgents("a", { recursive: true, limit: 1, page: 2 });
+  assert.deepEqual(next.agents.map((agent) => [agent.agentId, agent.relation]), [["c", "child"]]);
   assert.equal(next.hasMore, false);
   await assert.rejects(manager.send({ fromAgentId: "c", toAgentId: "sibling", text: "forbidden" }), /MESSAGE_FORBIDDEN/);
 });

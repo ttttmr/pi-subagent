@@ -13,7 +13,7 @@ export class StateError extends Error {
   }
 }
 
-export interface QueryOptions { cursor?: string; limit?: number }
+export interface QueryOptions { limit?: number; page?: number; order?: "newest" | "oldest" }
 export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
 
 export function agentQueryLimit(options: QueryOptions): number {
@@ -178,7 +178,7 @@ export class StateCore {
   }
 
   /** Parent appears only as metadata; it never authorizes reading ancestor conversation. */
-  listAgents(callerId: string, options: QueryOptions & { recursive?: boolean; states?: readonly string[]; excludeStates?: readonly string[] } = {}) {
+  listAgents(callerId: string, options: { limit?: number; page?: number; order?: "newest" | "oldest"; recursive?: boolean; states?: readonly string[]; excludeStates?: readonly string[] } = {}) {
     const self = this.requireAgent(callerId);
     const parent = self.parentAgentId ? this.requireAgent(self.parentAgentId) : undefined;
     // Include and exclude filters shrink the candidate set before paging, so pages are never left short.
@@ -189,13 +189,17 @@ export class StateCore {
       (states === undefined || states.has(agent.state)) &&
       !(excludeStates?.has(agent.state) ?? false));
     const limit = agentQueryLimit(options);
-    const position = options.cursor === undefined ? -1 : candidates.findIndex((agent) => agent.agentId === options.cursor);
-    if (options.cursor !== undefined && position < 0) throw new StateError("QUERY_CURSOR_INVALID", options.cursor);
-    const agents = candidates.slice(position + 1, position + 1 + limit).map((agent) => ({ ...this.agentSummary(agent), relation: agent.parentAgentId === callerId ? "child" as const : "descendant" as const }));
+    if (options.page !== undefined && (!Number.isInteger(options.page) || options.page < 1)) throw new StateError("QUERY_PAGE_INVALID", "page must be a positive integer");
+    if (options.order !== undefined && options.order !== "newest" && options.order !== "oldest") throw new StateError("QUERY_ORDER_INVALID", "order must be newest or oldest");
+    // Creation time is the list's natural order; newest first aligns with agent_read's default.
+    candidates.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+    const sequence = options.order === "oldest" ? candidates : candidates.slice().reverse();
+    const start = ((options.page ?? 1) - 1) * limit;
+    const agents = sequence.slice(start, start + limit).map((agent) => ({ ...this.agentSummary(agent), relation: agent.parentAgentId === callerId ? "child" as const : "descendant" as const }));
     return {
       self: { ...this.agentSummary(self), relation: "self" as const },
       parent: parent ? { ...this.agentSummary(parent), relation: "parent" as const } : null,
-      agents, nextCursor: agents.at(-1)?.agentId ?? options.cursor, hasMore: position + 1 + agents.length < candidates.length,
+      agents, hasMore: start + limit < sequence.length,
     };
   }
 

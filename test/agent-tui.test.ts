@@ -449,9 +449,9 @@ test("viewer loads paginated visible native history only on demand, filters reas
     writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
     const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 40, () => {});
     view.handleInput("\x1b[B"); view.handleInput("3");
-    // Pages anchor at the newest end: page 1 ends at the live end (答案39), top of the window shows 答案10.
-    const first = view.render(120).join("\n"); assert.match(first, /答案10/); assert.doesNotMatch(first, /答案0/); assert.doesNotMatch(first, /HIDDEN_REASONING/);
-    view.handleInput("n"); assert.match(view.render(120).join("\n"), /答案0/);
+    // Newest-first default: page 1 opens on the newest entry (答案39).
+    const first = view.render(120).join("\n"); assert.match(first, /答案39/); assert.doesNotMatch(first, /答案0/); assert.doesNotMatch(first, /HIDDEN_REASONING/);
+    view.handleInput("n"); assert.match(view.render(120).join("\n"), /答案9/);
     assert.match(view.render(120).join("\n"), /page 2/);
     view.handleInput("r"); assert.match(view.render(120).join("\n"), /page 2/);
     view.handleInput("\t"); view.handleInput("\x1b[A"); view.handleInput("\x1b[B"); view.handleInput("\t");

@@ -21,10 +21,10 @@ test("history pages bound count and text with pages anchored at the newest end",
   assert.equal(first.items.length, 2);
   assert.equal(first.hasMore, true);
   assert.ok(JSON.stringify(first).length < 40_000);
-  // Registry envelopes arrive in append order, so the newest page ends at m4.
-  assert.deepEqual(first.items.map((item) => item.messageId), ["m3", "m4"]);
+  // Newest-first default: the newest page starts at m4.
+  assert.deepEqual(first.items.map((item) => item.messageId), ["m4", "m3"]);
   const second = read({ limit: 2, page: 2 });
-  assert.deepEqual(second.items.map((item) => item.messageId), ["m1", "m2"]);
+  assert.deepEqual(second.items.map((item) => item.messageId), ["m2", "m1"]);
   const rest = read({ limit: 2, page: 3 });
   assert.deepEqual(rest.items.map((item) => item.messageId), ["m0"]);
   assert.equal(rest.hasMore, false);
@@ -40,10 +40,12 @@ test("recursive child pages retain stopped/closed Agents without spawning", () =
   manager.state.markStopped("a", "normal"); manager.state.markClosed("c");
   assert.deepEqual(manager.state.listAgents("r").agents.map((agent) => agent.agentId), ["a"]);
   const first = manager.state.listAgents("r", { recursive: true, limit: 1 });
-  const last = manager.state.listAgents("r", { recursive: true, cursor: first.nextCursor });
-  assert.deepEqual(last.agents.map((agent) => agent.agentId), ["c"]);
-  assert.equal(last.agents[0]?.state, "closed");
-  assert.throws(() => manager.state.listAgents("r", { cursor: "invalid" }), /QUERY_CURSOR_INVALID/);
+  const last = manager.state.listAgents("r", { recursive: true, page: 2, limit: 1 });
+  assert.deepEqual(last.agents.map((agent) => agent.agentId), ["a"]);
+  // The newest-first default puts the later-created c on page 1 and closed a on page 2.
+  assert.equal(last.agents[0]?.state, "stopped");
+  assert.throws(() => manager.state.listAgents("r", { page: 0 }), /QUERY_PAGE_INVALID/);
+  assert.throws(() => manager.state.listAgents("r", { order: "sideways" as never }), /QUERY_ORDER_INVALID/);
 });
 
 test("read returns the newest page and picks up later appends on a fresh read", () => {
@@ -71,7 +73,7 @@ test("list state filter applies to children only and defaults to no filter", () 
   assert.deepEqual(manager.state.listAgents("r", { states: ["stopped"] }).agents.map((agent) => agent.agentId), ["a"]);
   assert.deepEqual(manager.state.listAgents("r", { states: ["open"] }).agents, []);
   assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["starting"] }).agents.map((agent) => agent.agentId), ["c"]);
-  assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["stopped", "starting"] }).agents.map((agent) => agent.agentId), ["a", "c"]);
+  assert.deepEqual(manager.state.listAgents("r", { recursive: true, states: ["stopped", "starting"] }).agents.map((agent) => agent.agentId), ["c", "a"]);
   const headers = manager.state.listAgents("a", { states: ["closed"] });
   assert.equal(headers.self.agentId, "a");
   assert.equal(headers.parent?.agentId, "r");

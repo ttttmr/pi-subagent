@@ -81,17 +81,19 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
 /**
  * Two append-only streams — the root registry (coordination messages and
  * lifecycle observations) and the Agent's own session file — merged by
- * timestamp into one timeline. Pages are anchored at the newest end:
- * page 1 is a chronological window ending at the live end, page 2 the
- * window before it, and so on. Newly appended entries shift older pages,
- * so every read is a fresh snapshot; delivery-status updates are new
- * appended envelopes and therefore show up on the next page-1 read.
+ * timestamp into one timeline. Ordering is independent of paging: `order`
+ * sorts the merged timeline ("newest" first by default, so page 1 shows the
+ * latest activity), and pages are consecutive windows over that sequence.
+ * Every read is a fresh snapshot: newly appended entries shift into page 1,
+ * and delivery-status updates are appended envelopes, so they show up on
+ * the next page-1 read.
  */
-export function readAgentHistory(state: StateCore, callerId: string, agentId: string, options: { types?: AgentReadType[]; limit?: number; page?: number } = {}) {
+export function readAgentHistory(state: StateCore, callerId: string, agentId: string, options: { types?: AgentReadType[]; limit?: number; page?: number; order?: "newest" | "oldest" } = {}) {
   const agent = state.getAgent(agentId);
   if (!agent) throw new StateError("AGENT_NOT_FOUND", agentId);
   if (callerId !== agentId && !state.isAncestor(callerId, agentId)) throw new StateError("HISTORY_FORBIDDEN", "cannot read ancestor or unrelated private dialog");
   if (options.page !== undefined && (!Number.isInteger(options.page) || options.page < 1)) throw new StateError("QUERY_PAGE_INVALID", "page must be a positive integer");
+  if (options.order !== undefined && options.order !== "newest" && options.order !== "oldest") throw new StateError("QUERY_ORDER_INVALID", "order must be newest or oldest");
   const wanted = new Set(options.types);
   const isRoot = agent.parentAgentId === null;
   const streams = { root: state.nativeEntries(), native: isRoot ? [] : nativeEntries(agent.childSessionFile) };
@@ -114,10 +116,10 @@ export function readAgentHistory(state: StateCore, callerId: string, agentId: st
     const takeRoot = !nativeItems[j] || (rootItems[i] && (rootItems[i]!.timestamp ?? "") <= (nativeItems[j]!.timestamp ?? ""));
     merged.push((takeRoot ? rootItems[i++] : nativeItems[j++])!);
   }
+  // Newest-first (default) reads the timeline backward; oldest reads it chronologically.
+  const sequence = options.order === "oldest" ? merged : merged.slice().reverse();
   const limit = agentQueryLimit(options);
   const page = options.page ?? 1;
-  const end = merged.length - (page - 1) * limit;
-  const start = Math.max(0, end - limit);
-  const items = end <= 0 ? [] : merged.slice(start, end);
-  return { agentId, name: agent.name, items, hasMore: start > 0 };
+  const start = (page - 1) * limit;
+  return { agentId, name: agent.name, items: sequence.slice(start, start + limit), hasMore: start + limit < sequence.length };
 }

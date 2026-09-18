@@ -85,9 +85,10 @@ test("same Message ID delivery updates are appended entries that show up on the 
     assert.equal(first.items[0]?.status, "accepted");
     state.markMessageDelivery(message.messageId, "delivered");
     const next = readAgentHistory(state, "r", "a", { types: ["agent_message"] });
-    // Both envelopes are in the page; the appended delivered update is the newest.
-    assert.equal(next.items.at(-1)?.messageId, message.messageId);
-    assert.equal(next.items.at(-1)?.status, "delivered");
+    // Newest-first default: the appended delivered update sits on top.
+    assert.equal(next.items[0]?.messageId, message.messageId);
+    assert.equal(next.items[0]?.status, "delivered");
+    assert.equal(next.items.length, 2);
   } finally { cleanup(); }
 });
 test("history rejects ancestor dialog", () => {
