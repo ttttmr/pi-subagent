@@ -14,11 +14,11 @@
 - `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。
 - `tool-contract.ts`、`skills/agent-coordination/`：共享九工具合同与轻量工作流说明。
 
-root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 存放在 root session 目录下的 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。
+root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
 
 ## 身份和上下文
 
-运行时追加身份：root 会话用每回合 `before_agent_start`；child 的 own/parent ID 与 profile 提示由 runtime 在启动时写入文件并用 `--append-system-prompt <file>` 注入基础系统提示（消息触发的回合不会触发 `before_agent_start`，不能用逐回合钩子）。每次有 profile 时追加第三行 `Agent Profile: <name>`。name 设置原生 session 名，恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
+运行时追加身份：root 会话用每回合 `before_agent_start`；child 的 own/parent ID 与 profile 提示由 runtime 在启动时写入文件并用 `--append-system-prompt <file>` 注入基础系统提示（消息触发的回合不会触发 `before_agent_start`，不能用逐回合钩子）。每次有 profile 时追加第三行 `Agent Profile: <name>`。原生 session 名固定为 `subagent: <name>`（注册表仍保存纯 name），恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
 
 可选的 agent profile 从 Pi 自己的资源目录读取：项目 `CONFIG_DIR_NAME/agents/**/*.md`（当前 `.pi/agents`）与从 cwd 到 git root 的 `.agents/agents/**/*.md`，用户 `getAgentDir()/agents/**/*.md`（跟随 `PI_CODING_AGENT_DIR`）与 `~/.agents/agents/**/*.md`；格式为标准 agent markdown，只适配 name（仅作选择键）/model/thinking/prompt：model 仅接受 `provider/id`，thinking 仅接受 Pi 支持的级别，prompt 追加在身份块之前且上限 32 KiB，其余字段忽略。Agent 的 name 始终由调用参数给出，一个 profile 可创建多个 Agent；显式 model/thinking 覆盖 profile，初始 message 作为用户消息追加、不覆盖 profile 提示。解析结果（profile name 与 prompt）在创建时写入 `AgentRecord.profile` 快照，resume 只读快照、不重读文件；profile 是可观察配置，不是工具/文件系统权限边界，也不引入角色状态机。`agent_profiles` 只读列举 profile 元信息。
 

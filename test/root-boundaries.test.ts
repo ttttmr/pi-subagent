@@ -24,6 +24,7 @@ for (const appendFails of [false, true]) {
       getSessionId: () => rootSessionId,
       getSessionFile: () => path,
       getEntries: () => port.readEntries(),
+      getHeader: () => null,
     } } as unknown as ExtensionContext;
     rootExtension({
       registerCommand() {},

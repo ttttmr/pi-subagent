@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
 import { READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
-import { agentIdentityText } from "../tool-contract.ts";
+import { agentIdentityText, childSessionName } from "../tool-contract.ts";
+import { ensureChildSessionFile } from "../native/child-session.ts";
 import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
@@ -14,6 +15,8 @@ export interface NativeProcessRuntimeOptions {
   bridge: BridgeServer;
   parentPid: number;
   parentIdentity: string;
+  /** Pi-native session file of the direct parent, recorded as the child header's `parentSession`. */
+  parentSessionFile?: string;
   controlTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   /** Read-receipt hook: fired only for reads that arrive after the send settled
@@ -67,6 +70,7 @@ export class NativeProcessRuntime implements AgentRuntime {
   async start(agent: AgentRecord): Promise<RuntimeObservation> {
     if (!this.rpc || this.rpc.exited) {
       mkdirSync(dirname(agent.childSessionFile), { recursive: true });
+      ensureChildSessionFile({ sessionFile: agent.childSessionFile, sessionId: agent.agentId, cwd: agent.cwd, ...(this.options.parentSessionFile ? { parentSession: this.options.parentSessionFile } : {}) });
       this.connectionId = randomUUID();
       const secret = this.options.bridge.authorizeAgentConnection(agent.agentId, this.connectionId);
       this.unsubscribeBridge?.();
@@ -143,7 +147,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     };
     if (agent.model && (observation.model?.provider !== agent.model.provider || observation.model.id !== agent.model.id)) throw new Error(`PI_SUBAGENT_MODEL_METADATA_MISMATCH: ${agent.agentId}`);
     if (agent.thinkingLevel && observation.thinkingLevel !== agent.thinkingLevel) throw new Error(`PI_SUBAGENT_THINKING_METADATA_MISMATCH: ${agent.agentId}`);
-    if (data?.sessionName !== agent.name) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
+    if (data?.sessionName !== childSessionName(agent.name)) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
     this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
     return observation;
   }

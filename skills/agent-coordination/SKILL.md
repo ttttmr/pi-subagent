@@ -33,4 +33,4 @@ When a descendant's settled turn ends with a model/provider error (for example `
 
 Close children when their retained sessions are no longer needed. Interrupt is not close, and neither operation rolls back work already done. These tools coordinate local processes; they do not provide a filesystem or network sandbox.
 
-Session files are runtime-owned: each Agent's native session lives under the root session directory in `pi-subagent/`, and the tree registry lives in the root session. Refer to Agents by ID through these tools; do not create, edit, move, or delete session files.
+Session files are runtime-owned: each Agent's native session is a Pi session stored directly in the root session directory, with its id equal to the Agent ID and a `parentSession` header, so it appears in Pi's session picker (and in `pi -c`). The tree registry lives in the root session. Refer to Agents by ID through these tools; do not create, edit, move, or delete session files.

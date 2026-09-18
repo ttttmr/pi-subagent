@@ -7,6 +7,7 @@ import { BridgeClient, BridgeServer } from "../src/bridge/server.ts";
 import { NativeProcessRuntime, type AgentRpc } from "../src/rpc/agent-runtime.ts";
 import type { RpcCommand, RpcEvent, RpcResponse, RpcSpawnOptions } from "../src/rpc/client.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
+import { childSessionName } from "../src/tool-contract.ts";
 import type { AgentRecord, MessageRecord, RuntimeLifecycleEvent } from "../src/core/types.ts";
 
 /** No real Pi process: the bridge ack is driven directly, so the window is deterministic. */
@@ -41,7 +42,7 @@ async function setup(readConfirmTimeoutMs: number) {
       client = new BridgeClient(bridge.path, agent.agentId, options.env!.PI_SUBAGENT_BRIDGE_SECRET!, options.env!.PI_SUBAGENT_CONNECTION_ID!);
       rpc.getState = (async () => {
         await client!.connect();
-        return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: agent.name } };
+        return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: childSessionName(agent.name) } };
       })();
       return rpc;
     },

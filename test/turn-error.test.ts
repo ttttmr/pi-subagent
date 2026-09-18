@@ -11,6 +11,7 @@ import { isBridgeMessage } from "../src/bridge/protocol.ts";
 import { NativeProcessRuntime, type AgentRpc } from "../src/rpc/agent-runtime.ts";
 import { RootRuntime } from "../src/extension.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
+import { childSessionName } from "../src/tool-contract.ts";
 import type { AgentRecord, AgentRuntime, TurnErrorReceipt, RuntimeLifecycleEvent } from "../src/core/types.ts";
 import type { RpcCommand, RpcEvent, RpcResponse, RpcSpawnOptions } from "../src/rpc/client.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
@@ -133,7 +134,7 @@ test("native runtime turns a settled error turn into a turn_error event, exactly
   };
   const rpc = new ErrorRpc(async () => {
     await client!.connect();
-    return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: agent.name } };
+    return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: childSessionName(agent.name) } };
   });
   let client: BridgeClient | undefined;
   const runtime = new NativeProcessRuntime({

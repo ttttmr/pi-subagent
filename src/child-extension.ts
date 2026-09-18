@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
@@ -59,7 +59,7 @@ export default function childExtension(pi: ExtensionAPI): void {
   const messageResults = new Map<string, (message: Extract<BridgeMessage, { type: "message_result" }>) => void>();
 
   pi.on("session_start", async (_event, ctx) => {
-    if (pi.getSessionName() !== name) pi.setSessionName(name);
+    if (pi.getSessionName() !== childSessionName(name)) pi.setSessionName(childSessionName(name));
     const parentLost = () => {
       if (shuttingDown) return;
       shuttingDown = true;

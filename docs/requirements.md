@@ -22,7 +22,7 @@ Agent 是可持续复用的独立协作者，不是一次模型调用。父可�
 2. 发送者由认证运行时确定。模型不提供 caller、密钥或消息身份；身份块只有 own/parent ID。
 3. accepted ≠ delivered ≠ 模型处理 ≠ 工作成功；不推测回复关联，不把 idle 当业务完成。
 4. 消息只追加、不因 read 删除；恢复不重放不确定操作。晚到投递更新仍能通过读取游标观察。
-5. 根原生 custom entries 是唯一注册表，子原生 session 保存对话；不创建第二持久事实来源。
+5. 根原生 custom entries 是唯一注册表，子原生 session 保存对话；不创建第二持久事实来源。新 child 的 `agentId` 等于其 Pi session id，child session 由 Pi `SessionManager` 命名并存于 root session 目录，header `parentSession` 指向直接父 Agent 的 session 文件。此对齐只作用于新会话；旧记录的 `childSessionFile` 路径仍是权威，恢复时按路径打开，不因 session id 不同而拒绝。
 6. 配置、关系、生命周期由代码管理，不依赖模型自述；权限检查按稳定树关系执行。
 7. 上下文隔离不是文件/OS 权限隔离；不复制父对话。子进程加载与父一致的全部扩展/skills/工程上下文，等同正常 Pi 会话。
 8. 持久化前提不成立时不产生 create/send 外部副作用；退出清理不因记录写入失败而全部跳过。

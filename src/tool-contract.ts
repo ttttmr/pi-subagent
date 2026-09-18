@@ -18,6 +18,8 @@ export function parseModel(value: string): { provider: string; id: string } {
   return { provider: value.slice(0, slash), id: value.slice(slash + 1) };
 }
 export function agentMessageText(senderId: string, text: string): string { return `[From Agent ${senderId}]\n${text}`; }
+/** Native session display name. The registry keeps the bare agent name; only Pi's session name is prefixed. */
+export function childSessionName(agentName: string): string { return `subagent: ${agentName}`; }
 export function agentIdentityText(agentId: string, parentAgentId: string | null, profileName?: string): string {
   const identity = `Your Agent ID: ${agentId}\nParent Agent ID: ${parentAgentId ?? "null"}`;
   return profileName ? `${identity}\nAgent Profile: ${profileName}` : identity;

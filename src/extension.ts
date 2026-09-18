@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -11,6 +12,7 @@ import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeRece
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
+import { createChildSessionFile } from "./native/child-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
@@ -29,6 +31,10 @@ function profileModel(value: string | undefined): { provider: string; id: string
 /** Profile thinking values outside Pi's levels are ignored. */
 function profileThinking(value: string | undefined): string | undefined {
   return value && AGENT_THINKING_LEVELS.includes(value) ? value : undefined;
+}
+/** A restored registry root keeps its recorded id, so old `root_<sessionId>` agents survive the prefix removal. */
+export function resolveRootAgentId(manager: AgentManager, fallbackSessionId: string): string {
+  return manager.state.getAgents(null)[0]?.agentId ?? fallbackSessionId;
 }
 
 export class RootRuntime implements AgentRuntime {
@@ -133,15 +139,22 @@ export default function rootExtension(pi: ExtensionAPI): void {
     context = ctx;
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
     const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
+    const treeRootSessionId = recordedRoot ?? sessionView.getSessionId();
     readOnlyFork = event.reason === "fork" || (recordedRoot !== undefined && recordedRoot !== sessionView.getSessionId());
-    rootAgentId = `root_${recordedRoot ?? sessionView.getSessionId()}`;
     profileCatalog = createAgentProfileCatalog(ctx.cwd);
+    // A child session opened directly (pi -c / --resume) has no child env and no registry.
+    // Taking it over would put a second writer on the same native session file.
+    if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
+      ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
+      agentTui.attach(ctx, undefined, "", false); return;
+    }
     if (readOnlyFork) {
-      manager = new AgentManager(new ExtensionStatePort(pi, sessionView, recordedRoot ?? sessionView.getSessionId()), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
+      manager = new AgentManager(new ExtensionStatePort(pi, sessionView, treeRootSessionId), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
+      rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       agentTui.attach(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) { agentTui.attach(ctx, undefined, rootAgentId, false); return; }
+    if (!rootSessionFile) { agentTui.attach(ctx, undefined, "", false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
@@ -157,15 +170,16 @@ export default function rootExtension(pi: ExtensionAPI): void {
         const parentPid = parent?.agentId === rootAgentId ? process.pid : parent?.lastObservation?.pid;
         const parentIdentity = parentPid ? getProcessIdentity(parentPid) : undefined;
         if (!parentPid || !parentIdentity) throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE: direct parent must be alive before child startup");
-        return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, parentPid, parentIdentity });
+        return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, parentPid, parentIdentity, ...(parent?.childSessionFile ? { parentSessionFile: parent.childSessionFile } : {}) });
       } });
+      rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
       agentTui.attach(ctx, manager.state, rootAgentId, false);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
       bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog).catch(() => { /* peer may exit during request */ }); });
     } catch (error) { await shutdown().catch(() => {}); throw error; }
   });
-  pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }));
+  pi.on("before_agent_start", (event) => rootAgentId ? ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }) : undefined);
   pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
   pi.on("tool_execution_start", () => rootRuntime?.recordActivity("tool"));
   pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
@@ -205,7 +219,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", shutdown);
 }
 
-async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string) {
+export async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string) {
   const parent = current.state.getAgent(parentAgentId);
   const profile = config.profile === undefined ? undefined : catalog?.resolve(config.profile);
   if (config.profile !== undefined && !profile) throw new StateError("PROFILE_NOT_FOUND", config.profile);
@@ -214,12 +228,21 @@ async function createChild(current: AgentManager, ctx: ExtensionContext, parentA
   if (profile?.prompt && Buffer.byteLength(profile.prompt) > AGENT_PROFILE_PROMPT_MAX) throw new StateError("PROFILE_PROMPT_TOO_LARGE", profile.name);
   const model = config.model ?? profileModel(profile?.model) ?? modelFallback ?? parent?.model;
   const thinkingLevel = config.thinkingLevel ?? profileThinking(profile?.thinking) ?? thinkingFallback ?? parent?.thinkingLevel;
-  const created = await current.create({
-    name, cwd: config.cwd, parentAgentId,
-    childSessionFile: join(ctx.sessionManager.getSessionDir(), "pi-subagent", `${parentAgentId}-${randomUUID()}.jsonl`),
-    ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
-  });
+  // Pi owns the child session id and file name; the agent id is that same session id.
+  const session = createChildSessionFile({ cwd: config.cwd, sessionDir: ctx.sessionManager.getSessionDir(), ...(parent?.childSessionFile ? { parentSession: parent.childSessionFile } : {}) });
+  let created: { agent: AgentRecord; observation: RuntimeObservation };
+  try {
+    created = await current.create({
+      agentId: session.sessionId, name, cwd: config.cwd, parentAgentId,
+      childSessionFile: session.sessionFile,
+      ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
+    });
+  } catch (error) {
+    // The registry write never landed: do not leave an orphan child session header behind.
+    if (!current.state.getAgent(session.sessionId)) { try { rmSync(session.sessionFile, { force: true }); } catch { /* keep the original creation error */ } }
+    throw error;
+  }
   const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText });
   return { agent: created.agent, message };
 }
