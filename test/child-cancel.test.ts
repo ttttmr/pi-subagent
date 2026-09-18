@@ -108,3 +108,50 @@ test("a child interrupt request waits longer than an ordinary bridge request", a
   assert.ok(observed.some((entry) => entry.timeoutMs > 120_000), `interrupt needs a longer budget, saw ${JSON.stringify(observed)}`);
   assert.ok(observed.some((entry) => entry.timeoutMs === 30_000), `an ordinary request keeps the short budget, saw ${JSON.stringify(observed)}`);
 });
+
+test("inbound_message is acknowledged only after the session accepts the injection", async () => {
+  const dir = await mkdtemp("/tmp/pi-subagent-child-inbound-");
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const env = {
+    PI_SUBAGENT_AGENT_ID: "a", PI_SUBAGENT_PARENT_AGENT_ID: "r", PI_SUBAGENT_AGENT_NAME: "a", PI_SUBAGENT_PARENT_PID: String(process.pid),
+    PI_SUBAGENT_PARENT_IDENTITY: getProcessIdentity(process.pid)!,
+    PI_SUBAGENT_BRIDGE_PATH: server.path, PI_SUBAGENT_CONNECTION_ID: "a-1",
+    PI_SUBAGENT_BRIDGE_SECRET: server.authorizeAgentConnection("a", "a-1"),
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>();
+  const injected: { message: Record<string, unknown>; options: Record<string, unknown> }[] = [];
+  childExtension({
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
+    registerTool() {},
+    registerCommand() {},
+    registerMessageRenderer() {},
+    getSessionName() { return "a"; },
+    setSessionName() {},
+    sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) { injected.push({ message, options }); },
+  } as unknown as ExtensionAPI);
+  const results: { messageId: string; accepted: boolean }[] = [];
+  try {
+    await server.listen();
+    await handlers.get("session_start")!({}, {} as ExtensionContext);
+    const unsubscribe = server.onMessage((message) => {
+      if (message.type === "inbound_result") results.push({ messageId: message.messageId, accepted: message.accepted });
+    });
+    // A message addressed to a different agent is refused without touching the session.
+    server.sendToAgent("a", { type: "inbound_message", messageId: "bad", fromAgentId: "r", toAgentId: "someone-else", text: "hi", delivery: "followUp" });
+    // The addressed one is injected as a pi-subagent-message and then acknowledged.
+    server.sendToAgent("a", { type: "inbound_message", messageId: "good", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    unsubscribe();
+  } finally {
+    await handlers.get("session_shutdown")!({}, {} as ExtensionContext);
+    await server.close(); await rm(dir, { recursive: true, force: true });
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+  assert.deepEqual(results, [{ messageId: "bad", accepted: false }, { messageId: "good", accepted: true }]);
+  assert.equal(injected.length, 1);
+  assert.equal(injected[0]!.message.customType, "pi-subagent-message");
+  assert.equal(injected[0]!.options.deliverAs, "followUp");
+  assert.equal(injected[0]!.options.triggerTurn, true);
+});

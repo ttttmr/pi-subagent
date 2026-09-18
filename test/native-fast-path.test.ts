@@ -17,6 +17,7 @@ class FakeRpc implements AgentRpc {
   getState: Promise<RpcResponse> = Promise.resolve({ type: "response", command: "get_state", success: true });
   private readonly listeners = new Set<(event: RpcEvent) => void>();
   onEvent(listener: (event: RpcEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  emit(event: RpcEvent): void { for (const listener of this.listeners) listener(event); }
   request(command: RpcCommand): Promise<RpcResponse> {
     if (command.type === "get_state") return this.getState;
     return Promise.resolve({ type: "response", command: command.type, success: true });
@@ -24,7 +25,7 @@ class FakeRpc implements AgentRpc {
   async close(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> { this.exited = true; return { code: 0, signal: null }; }
 }
 
-async function setup(readConfirmTimeoutMs: number) {
+async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
   const dir = await mkdtemp(join(tmpdir(), "pi-subagent-fastpath-"));
   const bridge = new BridgeServer({ path: join(dir, "bridge.sock") });
   await bridge.listen();
@@ -35,11 +36,18 @@ async function setup(readConfirmTimeoutMs: number) {
   };
   const rpc = new FakeRpc();
   let client: BridgeClient | undefined;
+  // The fake child answers inbound_message with inbound_result, like the real child extension.
+  let responder: (message: { messageId: string }) => { accepted: boolean; error?: string } | undefined = () => ({ accepted: true });
   const runtime = new NativeProcessRuntime({
     piCommand: "unused", childExtensionPath: "unused", bridge, parentPid: process.pid,
-    parentIdentity: getProcessIdentity(process.pid)!, readConfirmTimeoutMs,
+    parentIdentity: getProcessIdentity(process.pid)!, readConfirmTimeoutMs, controlTimeoutMs,
     spawnRpc: (options: RpcSpawnOptions): AgentRpc => {
       client = new BridgeClient(bridge.path, agent.agentId, options.env!.PI_SUBAGENT_BRIDGE_SECRET!, options.env!.PI_SUBAGENT_CONNECTION_ID!);
+      client.onMessage((frame) => {
+        if (frame.type !== "inbound_message") return;
+        const reply = responder(frame);
+        if (reply) client!.send({ type: "inbound_result", messageId: frame.messageId, ...reply });
+      });
       rpc.getState = (async () => {
         await client!.connect();
         return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: childSessionName(agent.name) } };
@@ -49,7 +57,7 @@ async function setup(readConfirmTimeoutMs: number) {
   });
   const message = (id: string): MessageRecord => ({ messageId: id, fromAgentId: "root", toAgentId: agent.agentId, text: "hello", delivery: "followUp", status: "accepted", createdAt: "t", updatedAt: "t" });
   const cleanup = async () => { await runtime.close(agent); client?.close(); await bridge.close(); await rm(dir, { recursive: true, force: true }); };
-  return { agent, runtime, message, cleanup, peer: () => client! };
+  return { agent, runtime, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
 
 test("native send resolves delivered when the child ack lands inside the fast-path window", async () => {
@@ -93,6 +101,60 @@ test("native send reports a disconnected child inline instead of waiting out the
     const result = await runtime.send(agent, message("m1"));
     assert.equal(result.delivered, false);
     assert.equal(result.error, "PI_SUBAGENT_CHILD_DISCONNECTED");
+  } finally { await cleanup(); }
+});
+
+test("a child rejection comes back as a refused send", async () => {
+  const { agent, runtime, message, cleanup, setResponder } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    setResponder(() => ({ accepted: false, error: "PI_SUBAGENT_MESSAGE_INVALID: invalid message target" }));
+    const result = await runtime.send(agent, message("m1"));
+    assert.equal(result.delivered, false);
+    assert.match(String(result.error), /^target rejected: /);
+  } finally { await cleanup(); }
+});
+
+test("an inbound ack that never arrives is an indeterminate send, not a refusal", async () => {
+  const { agent, runtime, message, cleanup, setResponder } = await setup(1_000, 100);
+  try {
+    await runtime.start(agent);
+    setResponder(() => undefined);
+    const result = await runtime.send(agent, message("m1"));
+    assert.equal(result.delivered, false);
+    assert.match(String(result.error), /PI_SUBAGENT_INBOUND_ACK_TIMEOUT/);
+    assert.doesNotMatch(String(result.error), /target rejected/);
+  } finally { await cleanup(); }
+});
+
+test("a child exiting mid-send reports the in-flight send as disconnected", async () => {
+  const { agent, runtime, message, cleanup, setResponder } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    setResponder(() => undefined);
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    const sending = runtime.send(agent, message("m1"));
+    rpc.emit({ type: "rpc_exit", code: 0, signal: null });
+    const result = await sending;
+    assert.equal(result.delivered, false);
+    assert.equal(result.error, "PI_SUBAGENT_CHILD_DISCONNECTED");
+  } finally { await cleanup(); }
+});
+
+test("a delivered frame that lands after an ack timeout still confirms the send", async () => {
+  const { agent, runtime, message, cleanup, setResponder, peer } = await setup(1_000, 100);
+  try {
+    await runtime.start(agent);
+    const events: RuntimeLifecycleEvent[] = [];
+    runtime.onLifecycleEvent((event) => events.push(event));
+    setResponder(() => undefined);
+    const result = await runtime.send(agent, message("m1"));
+    assert.match(String(result.error), /PI_SUBAGENT_INBOUND_ACK_TIMEOUT/);
+    // The submission is not forgotten on timeout, so a late read still lands as delivered.
+    peer().send({ type: "delivered", messageId: "m1", agentId: agent.agentId, observedAt: "late", sessionFile: agent.childSessionFile });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(events.length, 1);
+    assert.equal(events[0]!.type, "delivered");
   } finally { await cleanup(); }
 });
 

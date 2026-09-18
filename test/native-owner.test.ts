@@ -27,13 +27,13 @@ test("two native roots cannot acquire the same session owner (no model turns)", 
     assert.equal((await second.request({ type: "get_state" })).success, true);
     assert.match(JSON.stringify(events), /ROOT_OWNER_CONFLICT/);
     assert.equal(await readFile(`${sessionFile}.pi-subagent-owner`, "utf8"), ownerBefore);
-    const secondExit = await second.close(5_000, false);
+    const secondExit = await second.close(5_000);
     assert.equal(secondExit.code, 0);
     assert.equal(first.exited, false);
     assert.equal(await readFile(`${sessionFile}.pi-subagent-owner`, "utf8"), ownerBefore);
   } finally {
     for (const client of clients.reverse()) {
-      const exit = await client.close(5_000, false);
+      const exit = await client.close(5_000);
       assert.equal(exit.code, 0);
       assert.equal(exit.signal, null);
     }

@@ -60,6 +60,9 @@ export function childRpcArgs(agent: Pick<AgentRecord, "childSessionFile" | "mode
 }
 
 /** Owns one RPC process. Delivery acknowledges context, never model/business success. */
+/** Queue-ack outcome for one inbound_message: accepted, refused, disconnected, or timed out. */
+interface InboundAck { accepted: boolean; disconnected?: boolean; timeout?: boolean; error?: string }
+
 export class NativeProcessRuntime implements AgentRuntime {
   private rpc?: AgentRpc;
   private unsubscribeBridge?: () => void;
@@ -68,6 +71,8 @@ export class NativeProcessRuntime implements AgentRuntime {
   private configuration?: Pick<AgentRecord, "model" | "thinkingLevel">;
   private readonly submitted = new Set<string>();
   private readonly waiting = new Map<string, (confirmed: boolean) => void>();
+  /** In-flight inbound sends waiting for the child's queue acknowledgement. */
+  private readonly inboundWaiting = new Map<string, (ack: InboundAck) => void>();
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   constructor(private readonly options: NativeProcessRuntimeOptions) {}
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void {
@@ -81,6 +86,11 @@ export class NativeProcessRuntime implements AgentRuntime {
       const secret = this.options.bridge.authorizeAgentConnection(agent.agentId, this.connectionId);
       this.unsubscribeBridge?.();
       this.unsubscribeBridge = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
+        if (message.type === "inbound_result") {
+          const waiter = this.inboundWaiting.get(message.messageId);
+          if (waiter) { this.inboundWaiting.delete(message.messageId); waiter({ accepted: message.accepted, error: message.error }); }
+          return;
+        }
         if (message.type !== "delivered" || !this.submitted.delete(message.messageId)) return;
         // An in-flight send consumes the confirmation directly; a settled send
         // gets the delivered event plus an explicit read receipt.
@@ -138,6 +148,8 @@ export class NativeProcessRuntime implements AgentRuntime {
         }
         if (event.type === "rpc_exit") {
           this.submitted.clear();
+          for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+          this.inboundWaiting.clear();
           this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
         }
       });
@@ -160,18 +172,31 @@ export class NativeProcessRuntime implements AgentRuntime {
   async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }> {
     if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" };
     this.submitted.add(message.messageId);
-    const payload = Buffer.from(JSON.stringify({ messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery }), "utf8").toString("base64url");
     const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
+    // The inbound ack confirms the child accepted the message into its inbound path;
+    // the read confirmation still arrives later via the delivered event.
+    const acked = new Promise<InboundAck>((resolve) => this.inboundWaiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let ackTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const accepted = await this.rpc.request({ type: "prompt", message: `/pi_subagent_receive ${payload}` });
-      if (!accepted.success) { this.submitted.delete(message.messageId); return { delivered: false, error: `target rejected: ${accepted.error ?? "message rejected"}` }; }
+      const sent = this.options.bridge.sendToAgent(agent.agentId, { type: "inbound_message", messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery });
+      if (!sent) { this.submitted.delete(message.messageId); return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" }; }
+      const ack = await Promise.race([acked, new Promise<InboundAck>((resolve) => { ackTimer = setTimeout(() => resolve({ accepted: false, timeout: true }), this.options.controlTimeoutMs ?? 30_000); })]);
+      if (ack.disconnected) { this.submitted.delete(message.messageId); return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" }; }
+      if (!ack.accepted) {
+        // A real rejection is a hard failure and forgets the submission. An ack timeout
+        // proves nothing about the message, so keep tracking it: a late delivered frame
+        // still upgrades the outcome, and rpc_exit reclaims the entry either way.
+        if (ack.timeout) return { delivered: false, error: "PI_SUBAGENT_INBOUND_ACK_TIMEOUT: no acknowledgement from child" };
+        this.submitted.delete(message.messageId);
+        return { delivered: false, error: `target rejected: ${ack.error ?? "message rejected"}` };
+      }
       // Idle children ack within the short window and finish here; busy children
       // queue past it and confirm via the delivered event plus a read receipt.
       const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.options.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
       return read ? { delivered: true as const, observation: this.observation(agent) } : { delivered: true as const, readConfirmed: false as const, observation: this.observation(agent) };
     } catch (error) { this.submitted.delete(message.messageId); return { delivered: false, error: String(error) }; }
-    finally { clearTimeout(timer); this.waiting.delete(message.messageId); }
+    finally { clearTimeout(timer); clearTimeout(ackTimer); this.waiting.delete(message.messageId); this.inboundWaiting.delete(message.messageId); }
   }
   async abort(_agent: AgentRecord): Promise<RuntimeAbortResult> {
     if (!this.rpc || this.rpc.exited) return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" };
@@ -194,9 +219,14 @@ export class NativeProcessRuntime implements AgentRuntime {
         : { accepted: false, observedAt: new Date().toISOString(), error: String(error) };
     }
   }
-  async close(_agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
+  async close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
     if (!this.rpc) return { exited: true, observedAt: new Date().toISOString() };
     this.expectedClose = true;
+    // The graceful shutdown request travels over the data plane; a wedged child
+    // still falls through to the stdin EOF fallback inside rpc.close.
+    try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* EOF fallback handles it */ }
+    for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+    this.inboundWaiting.clear();
     const result = await this.rpc.close(this.options.controlTimeoutMs ?? 5_000);
     const exited = result.code !== null || result.signal !== null || this.rpc.exited;
     if (exited) this.unsubscribeBridge?.();

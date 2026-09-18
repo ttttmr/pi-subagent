@@ -19,7 +19,7 @@ test(`host entry ${entry} loads from a clean working directory without a model t
     assert.equal(commands.length > 0, true);
   } finally {
     try {
-      const exit = await client.close(5_000, false);
+      const exit = await client.close(5_000);
       assert.equal(exit.code, 0);
       assert.equal(exit.signal, null);
     } finally { await rm(cwd, { recursive: true, force: true }); }

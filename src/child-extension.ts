@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
-import { isBridgeMessage, type BridgeMessage } from "./bridge/protocol.ts";
+import type { BridgeMessage } from "./bridge/protocol.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
@@ -82,6 +82,33 @@ export default function childExtension(pi: ExtensionAPI): void {
     bridge.onMessage((message) => {
       if (message.type === "message_result") messageResults.get(message.messageId)?.(message);
       if (message.type === "child_result") requests.get(message.requestId)?.(message);
+      if (message.type === "inbound_message") {
+        // Business delivery from the parent; the ack is the queue acknowledgement the
+        // sender waits on, so it only goes out after sendMessage accepts the injection.
+        if (message.toAgentId !== agentId || shuttingDown) {
+          try { bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: false, error: "PI_SUBAGENT_MESSAGE_INVALID: invalid message target or the session is shutting down" }); } catch { /* best-effort */ }
+          return;
+        }
+        try {
+          pi.sendMessage({
+            customType: "pi-subagent-message",
+            content: agentMessageText(message.fromAgentId, message.text),
+            display: false,
+            details: { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery },
+          }, { triggerTurn: true, deliverAs: message.delivery });
+          bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: true });
+        } catch (error) {
+          try { bridge?.send({ type: "inbound_result", messageId: message.messageId, accepted: false, error: String(error) }); } catch { /* best-effort */ }
+        }
+      }
+      if (message.type === "close_request") {
+        // Same teardown the retired /pi_subagent_close command performed.
+        shuttingDown = true;
+        watchdog?.stop();
+        bridge?.send({ type: "close", agentId, reason: "normal" });
+        bridge?.close();
+        ctx.shutdown();
+      }
       if (message.type === "delivery_receipt" && message.toAgentId === agentId) {
         // Identifier-only outcome that wakes the sender's own session.
         try {
@@ -114,25 +141,6 @@ export default function childExtension(pi: ExtensionAPI): void {
       sessionFile: ctx.sessionManager.getSessionFile(),
       observedAt: new Date().toISOString(),
     });
-  });
-
-  pi.registerCommand("pi_subagent_receive", {
-    description: "Receive a correlated pi-subagent message from the authenticated parent bridge",
-    handler: async (args) => {
-      if (args.length > 100_000) throw new Error("PI_SUBAGENT_MESSAGE_INVALID: encoded envelope too large");
-      const decoded: unknown = JSON.parse(Buffer.from(args.trim(), "base64url").toString("utf8"));
-      if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) throw new Error("PI_SUBAGENT_MESSAGE_INVALID: expected object");
-      const payload = { ...decoded, type: "message" };
-      if (!isBridgeMessage(payload) || payload.type !== "message" || payload.toAgentId !== agentId) {
-        throw new Error("PI_SUBAGENT_MESSAGE_INVALID: invalid correlated message envelope or target");
-      }
-      pi.sendMessage({
-        customType: "pi-subagent-message",
-        content: agentMessageText(payload.fromAgentId, payload.text),
-        display: false,
-        details: { messageId: payload.messageId, fromAgentId: payload.fromAgentId, toAgentId: payload.toAgentId, delivery: payload.delivery },
-      }, { triggerTurn: true, deliverAs: payload.delivery });
-    },
   });
 
   pi.registerTool({
@@ -175,17 +183,6 @@ export default function childExtension(pi: ExtensionAPI): void {
   }
   pi.registerTool({ ...agentToolRenderers("agent_list", identity), name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. Agents are ordered by creation time, newest first by default (order: oldest flips it); page pages that sequence. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...params }, signal) });
-
-  pi.registerCommand("pi_subagent_close", {
-    description: "Close this child Pi session on parent request",
-    handler: async (_args, ctx) => {
-      shuttingDown = true;
-      watchdog?.stop();
-      bridge?.send({ type: "close", agentId, reason: "normal" });
-      bridge?.close();
-      ctx.shutdown();
-    },
-  });
 
   pi.on("session_shutdown", () => {
     shuttingDown = true;

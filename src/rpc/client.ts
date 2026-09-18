@@ -116,15 +116,9 @@ export class RpcClient {
     });
   }
 
-  async close(timeoutMs = 5_000, requestClose = true): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  /** The graceful close signal travels over the bridge; stdin EOF remains the fallback. */
+  async close(timeoutMs = 5_000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
     if (this.exited) return this.exitResult!;
-    if (requestClose) {
-      try {
-        await this.request({ type: "prompt", message: "/pi_subagent_close" }, Math.min(timeoutMs, 2_000));
-      } catch {
-        // Closing the input is the native disconnect/EOF fallback; the caller records the uncertainty.
-      }
-    }
     this.process.stdin.end();
     if (this.exited) return this.exitResult!;
     await new Promise<void>((resolve) => {

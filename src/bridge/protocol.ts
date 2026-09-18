@@ -8,6 +8,10 @@ export type BridgeMessage =
   | { type: "hello_ack"; connectionId: string }
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
   | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string }
+  // Parent → child business delivery; the separate type keeps the two directions distinct.
+  | { type: "inbound_message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
+  | { type: "inbound_result"; messageId: string; accepted: boolean; error?: string }
+  | { type: "close_request" }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "turn_error"; toAgentId: string; childAgentId: string; childName?: string; error: string; observedAt: string }
@@ -42,6 +46,9 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     case "hello_ack": return id("connectionId");
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
     case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true);
+    case "inbound_message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
+    case "inbound_result": return id("messageId") && bool("accepted") && text("error", true);
+    case "close_request": return true;
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
     case "delivery_receipt": return id("messageId") && id("toAgentId") && id("peerAgentId") && oneOf("outcome", ["delivered", "dropped"]) && text("observedAt") && text("senderName", true, 256) && text("peerName", true, 256) && text("error", true);
     case "turn_error": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && text("error") && text("observedAt");

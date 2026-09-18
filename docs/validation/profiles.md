@@ -27,7 +27,7 @@
 
 ## 本轮发现并修复的问题
 
-**`before_agent_start` 不会在消息驱动的回合触发。** child 的输入经 `pi_subagent_receive` 命令 → `pi.sendMessage({triggerTurn:true})` 投递；Pi 的 `sendCustomMessage(triggerTurn)` 直接调用 `_runAgentPrompt`，不经过会 emit `before_agent_start` 的 `prompt()` 路径。因此“在 child 的 `before_agent_start` 里追加 own/parent ID 与 profile 提示”实际上从未生效；此前的 A/C 真实验证依赖 Skill 指引查询 `agent_list` 获取 parent ID，所以没有暴露这一点。
+**`before_agent_start` 不会在消息驱动的回合触发。** child 的输入经 bridge `inbound_message` 帧 → `pi.sendMessage({triggerTurn:true})` 投递（更早版本经 `pi_subagent_receive` 命令）；Pi 的 `sendCustomMessage(triggerTurn)` 直接调用 `_runAgentPrompt`，不经过会 emit `before_agent_start` 的 `prompt()` 路径。因此“在 child 的 `before_agent_start` 里追加 own/parent ID 与 profile 提示”实际上从未生效；此前的 A/C 真实验证依赖 Skill 指引查询 `agent_list` 获取 parent ID，所以没有暴露这一点。
 
 修复：child 的身份与 profile 提示改为在启动时写入 `<childSessionFile>.system.md`，并通过 `--append-system-prompt <file>` 注入基础系统提示（`rpc/agent-runtime.ts` 的 `childSystemPromptAdditions` / `childRpcArgs`）。root 会话仍每回合走 `before_agent_start`。验证脚本直接读取该文件确认注入，并用行为标记确认模型确实读到了它。
 

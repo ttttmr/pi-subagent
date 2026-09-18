@@ -26,6 +26,23 @@ test("bridge rejects malformed JSON shapes before routing", () => {
   assert.equal(isBridgeMessage({ type: "read_receipt", messageId: "m", toAgentId: "a", readByAgentId: "b", observedAt: "t" }), false);
 });
 
+test("parent-to-child inbound frames validate their own shapes", () => {
+  // inbound_message carries a full business envelope; inbound_result is the queue ack;
+  // close_request is a bare shutdown signal. None reuse the child-to-parent `message` shape.
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp" }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "steer" }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "", delivery: "followUp" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "x".repeat(65_537), delivery: "followUp" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "nextTurn" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp", outcome: "dropped" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_result", messageId: "m", accepted: true }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_result", messageId: "m", accepted: false, error: "PI_SUBAGENT_MESSAGE_INVALID" }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_result", messageId: "m" }), false);
+  assert.equal(isBridgeMessage({ type: "inbound_result", messageId: "m", accepted: "yes" }), false);
+  assert.equal(isBridgeMessage({ type: "close_request" }), true);
+});
+
 test("oversized complete and partial lines use the malformed callback", () => {
   const errors: Error[] = [];
   const values: unknown[] = [];

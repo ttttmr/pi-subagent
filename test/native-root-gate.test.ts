@@ -22,7 +22,7 @@ test("real root tool rejects create before the native first-assistant persistenc
     assert.equal(result.after[0].modelId, "gpt-5.6-luna");
     assert.equal(result.after[1].thinkingLevel, "high");
   } finally {
-    const exit = await client.close(5_000, false);
+    const exit = await client.close(5_000);
     assert.equal(exit.code, 0);
     assert.equal(exit.signal, null);
     await rm(cwd, { recursive: true, force: true });
