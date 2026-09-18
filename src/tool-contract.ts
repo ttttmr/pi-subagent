@@ -9,7 +9,7 @@ export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({});
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
 export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])) });
-export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...query });
+export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), tail: Type.Optional(Type.Boolean()), ...query });
 export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...query });
 export const AgentIdParameters = Type.Object({ agentId: id });
 export function parseModel(value: string): { provider: string; id: string } {

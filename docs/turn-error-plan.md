@@ -43,4 +43,4 @@
 
 ## 后续
 
-`agent_read` 尾读（`tail` 参数，读窗口贴两条流末尾）另行实现——错误排查的"看最新现场"目前仍要从头翻页。
+`agent_read` 尾读已另行实现（`tail` 参数，读窗口贴两条流末尾）：`agent_read({agentId, types, limit, tail: true})` 返回最新匹配条目（页内旧→新），cursor 从最新已见位置继续前向盯增量，更早未展示条目视为已读；`tail` 与 cursor 互斥。见 `4985f29` 之后的提交。

@@ -188,7 +188,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery }));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates.", parameters: AgentReadParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; cursor includes appended updates. tail: true starts at the live end and returns the newest matching items (oldest first), with a cursor that resumes forward watching; without tail it pages from the oldest. Never combine tail with a cursor.", parameters: AgentReadParameters, execute: async (_id, params) => {
     const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "Self and immediate parent plus paged children; recursive includes descendants. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters, execute: async (_id, params) => {

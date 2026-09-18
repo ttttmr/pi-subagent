@@ -59,7 +59,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
         (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) &&
         !("tools" in fields) && !("instructions" in fields);
     }
-    case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles"]) && id("agentId", item.action === "list" || item.action === "profiles") && bool("recursive", true) && text("cursor", true, 4096) &&
+    case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles"]) && id("agentId", item.action === "list" || item.action === "profiles") && bool("recursive", true) && bool("tail", true) && text("cursor", true, 4096) &&
       (item.states === undefined || (Array.isArray(item.states) && item.states.length > 0 && item.states.every((state) => AGENT_STATES.includes(state)))) &&
       (item.excludeStates === undefined || (Array.isArray(item.excludeStates) && item.excludeStates.length > 0 && item.excludeStates.every((state) => AGENT_STATES.includes(state)))) &&
       (item.limit === undefined || (typeof item.limit === "number" && Number.isInteger(item.limit) && item.limit >= 1 && item.limit <= 100)) &&
