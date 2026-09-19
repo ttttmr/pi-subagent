@@ -1,7 +1,9 @@
-import type { OutcomeReceipt, TurnErrorReceipt } from "./types.ts";
+import { boundedText } from "./types.ts";
+import type { OutcomeReceipt, RuntimeFaultReceipt, TurnErrorReceipt } from "./types.ts";
 
 export const DELIVERY_RECEIPT_TYPE = "pi-subagent-delivery-receipt";
 export const TURN_ERROR_TYPE = "pi-subagent-turn-error";
+export const RUNTIME_FAULT_TYPE = "pi-subagent-runtime-fault";
 
 /** Identifier-only receipt text; the body never travels with the outcome. */
 export function outcomeReceiptMessage(receipt: OutcomeReceipt): { content: string; details: Record<string, unknown> } {
@@ -14,12 +16,25 @@ export function outcomeReceiptMessage(receipt: OutcomeReceipt): { content: strin
   };
 }
 
-/** Turn-end error notification; identifiers and the error reason only. */
+/** Turn-end error notification; identifiers and a bounded error reason only. */
 export function turnErrorMessage(receipt: TurnErrorReceipt): { content: string; details: Record<string, unknown> } {
-  const { toAgentId, childAgentId, childName, error, observedAt } = receipt;
+  const { toAgentId, childAgentId, childName, observedAt } = receipt;
   const name = childName ?? childAgentId;
+  const error = boundedText(receipt.error, 1024, "turn failed without a recorded reason");
   return {
     content: `Agent turn error: ${name} (${childAgentId}) · ${error} (${observedAt}) · send a message to continue or inspect with agent_read`,
     details: { toAgentId, childAgentId, error, observedAt, ...(childName ? { childName } : {}) },
+  };
+}
+
+/** Deterministic process/protocol fault notification; unlike behavior alerts, this is code evidence. */
+export function runtimeFaultMessage(receipt: RuntimeFaultReceipt): { content: string; details: Record<string, unknown> } {
+  const { toAgentId, childAgentId, childName, phase, observedAt } = receipt;
+  const name = childName ?? childAgentId;
+  const code = boundedText(receipt.code, 256, "PI_SUBAGENT_RUNTIME_FAULT");
+  const message = boundedText(receipt.message, 1024, "runtime fault");
+  return {
+    content: `Agent runtime fault: ${name} (${childAgentId}) · ${code} [${phase}] · ${message} (${observedAt}) · inspect with agent_status / agent_read`,
+    details: { toAgentId, childAgentId, code, phase, message, observedAt, ...(childName ? { childName } : {}) },
   };
 }

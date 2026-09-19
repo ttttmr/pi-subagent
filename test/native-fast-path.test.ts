@@ -15,6 +15,7 @@ class FakeRpc implements AgentRpc {
   exited = false;
   pid = 4242;
   getState: Promise<RpcResponse> = Promise.resolve({ type: "response", command: "get_state", success: true });
+  getStateOverride = false;
   state: { model?: { provider: string; id: string }; thinkingLevel?: string } = {};
   commands: RpcCommand[] = [];
   private readonly listeners = new Set<(event: RpcEvent) => void>();
@@ -56,16 +57,18 @@ async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
         const reply = responder(frame);
         if (reply) client!.send({ type: "inbound_result", messageId: frame.messageId, ...reply });
       });
-      rpc.getState = (async () => {
-        await client!.connect();
-        return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: childSessionName(agent.name) } };
-      })();
+      if (!rpc.getStateOverride) {
+        rpc.getState = (async () => {
+          await client!.connect();
+          return { type: "response", command: "get_state", success: true, data: { sessionFile: agent.childSessionFile, sessionName: childSessionName(agent.name) } };
+        })();
+      }
       return rpc;
     },
   });
   const message = (id: string): MessageRecord => ({ messageId: id, fromAgentId: "root", toAgentId: agent.agentId, text: "hello", delivery: "followUp", status: "accepted", createdAt: "t", updatedAt: "t" });
   const cleanup = async () => { await runtime.close(agent); client?.close(); await bridge.close(); await rm(dir, { recursive: true, force: true }); };
-  return { agent, runtime, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
+  return { agent, runtime, rpc, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
 
 test("native configure applies model and thinking then reads back actual state", async () => {
@@ -113,6 +116,19 @@ test("native send past the window returns queued-unread and confirms late via th
   } finally { await cleanup(); }
 });
 
+test("an in-flight send settles immediately when the bridge disconnects", async () => {
+  const { agent, runtime, message, cleanup, peer, setResponder } = await setup(1_000, 30_000);
+  try {
+    await runtime.start(agent);
+    setResponder(() => undefined);
+    const sending = runtime.send(agent, message("m1"));
+    peer().close();
+    const result = await sending;
+    assert.equal(result.delivered, false);
+    assert.equal(result.error, "PI_SUBAGENT_CHILD_DISCONNECTED");
+  } finally { await cleanup(); }
+});
+
 test("native send reports a disconnected child inline instead of waiting out the window", async () => {
   const { agent, runtime, message, cleanup, peer } = await setup(1_000);
   try {
@@ -148,6 +164,21 @@ test("an inbound ack that never arrives is an indeterminate send, not a refusal"
   } finally { await cleanup(); }
 });
 
+test("a child exiting while waiting for the read settles the send", async () => {
+  const { agent, runtime, message, cleanup, peer } = await setup(30_000, 100);
+  try {
+    await runtime.start(agent);
+    const sending = runtime.send(agent, message("m1"));
+    peer().send({ type: "inbound_result", messageId: "m1", accepted: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    rpc.emit({ type: "rpc_exit", code: 0, signal: null });
+    const result = await sending;
+    assert.equal(result.delivered, true);
+    assert.equal(result.readConfirmed, false);
+  } finally { await cleanup(); }
+});
+
 test("a child exiting mid-send reports the in-flight send as disconnected", async () => {
   const { agent, runtime, message, cleanup, setResponder } = await setup(1_000);
   try {
@@ -174,8 +205,31 @@ test("a delivered frame that lands after an ack timeout still confirms the send"
     // The submission is not forgotten on timeout, so a late read still lands as delivered.
     peer().send({ type: "delivered", messageId: "m1", agentId: agent.agentId, observedAt: "late", sessionFile: agent.childSessionFile });
     await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(events.length, 1);
-    assert.equal(events[0]!.type, "delivered");
+    assert.equal(events.filter((event) => event.type === "runtime_fault").length, 1);
+    assert.equal(events.filter((event) => event.type === "delivered").length, 1);
+  } finally { await cleanup(); }
+});
+
+test("runtime faults bound hostile errors and preserve unexpected exits", async () => {
+  const { agent, runtime, rpc, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const events: RuntimeLifecycleEvent[] = [];
+    runtime.onLifecycleEvent((event) => events.push(event));
+    // A hostile child error is prefixed with our deterministic code and bounded;
+    // embedded PI_SUBAGENT_* strings can no longer masquerade as the code.
+    rpc.getStateOverride = true;
+    rpc.getState = Promise.resolve({ type: "response", command: "get_state", success: false, error: `prefix ${"x".repeat(3_000)} PI_SUBAGENT_SET_MODEL_FAILED` });
+    await assert.rejects(runtime.configure(agent, { thinkingLevel: "low" }), /PI_SUBAGENT_GET_STATE_FAILED/);
+    const fault = events.find((event) => event.type === "runtime_fault");
+    assert.equal(fault?.type, "runtime_fault");
+    if (fault?.type === "runtime_fault") {
+      assert.equal(fault.fault.code, "PI_SUBAGENT_GET_STATE_FAILED");
+      assert.ok(Buffer.byteLength(fault.fault.message) <= 2048);
+    }
+    rpc.emit({ type: "rpc_exit", code: 1, signal: null });
+    const exits = events.filter((event) => event.type === "exit");
+    assert.equal(exits.length, 1);
   } finally { await cleanup(); }
 });
 

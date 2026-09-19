@@ -286,6 +286,7 @@ export class AgentDetail implements Component {
       ...(inboundQueue ? [this.theme.fg(inboundQueue === "queued" ? "dim" : "warning", agentClipLine(`Inbound: ${pendingInbound} ${inboundQueue}`, width))] : []),
       ...(agent.stopReason ? [agentClipLine(`Stop reason: ${agentDisplayText(agent.stopReason)}`, width)] : []),
       ...(agent.lastTurnError ? [agentClipLine(`Last turn error: ${agentDisplayText(agent.lastTurnError.error)} (${agentDisplayText(agent.lastTurnError.observedAt)})`, width)] : []),
+      ...(agent.lastRuntimeFault ? [agentClipLine(`Last runtime fault: ${agentDisplayText(agent.lastRuntimeFault.code)} [${agent.lastRuntimeFault.phase}] ${agentDisplayText(agent.lastRuntimeFault.message)} (${agentDisplayText(agent.lastRuntimeFault.observedAt)})`, width)] : []),
       ...(this.expanded ? [
         agentClipLine(`Session: ${agentDisplayText(agent.childSessionFile)}`, width),
         agentClipLine([`Created: ${agentDisplayText(agent.createdAt)}`, agent.lastObservation ? `Observed: ${agentDisplayText(agent.lastObservation.observedAt)}` : "", agent.closedAt ? `Closed: ${agentDisplayText(agent.closedAt)}` : ""].filter(Boolean).join(" · "), width),

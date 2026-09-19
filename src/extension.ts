@@ -8,7 +8,7 @@ import { BridgeServer } from "./bridge/server.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError } from "./core/state.ts";
-import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "./core/types.ts";
+import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
@@ -19,7 +19,7 @@ import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
-import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage } from "./core/receipt.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
@@ -92,6 +92,12 @@ export class RootRuntime implements AgentRuntime {
       const { content, details } = turnErrorMessage(receipt);
       this.box.enqueue({ message: { customType: TURN_ERROR_TYPE, content, display: true, details }, deliverAs: "followUp" });
     } catch { /* turn-error notifications are best-effort bookkeeping */ }
+  }
+  deliverRuntimeFault(receipt: RuntimeFaultReceipt): void {
+    try {
+      const { content, details } = runtimeFaultMessage(receipt);
+      this.box.enqueue({ message: { customType: RUNTIME_FAULT_TYPE, content, display: true, details }, deliverAs: "followUp" });
+    } catch { /* runtime-fault notifications are best-effort bookkeeping */ }
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
 }

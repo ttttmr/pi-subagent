@@ -1,6 +1,6 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_STATES } from "../core/types.ts";
-import type { AgentReadType, MessageDelivery, MessageStatus, ReadState } from "../core/types.ts";
+import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeFaultPhase } from "../core/types.ts";
 
 export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
@@ -15,6 +15,7 @@ export type BridgeMessage =
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "turn_error"; toAgentId: string; childAgentId: string; childName?: string; error: string; observedAt: string }
+  | { type: "runtime_fault"; toAgentId: string; childAgentId: string; childName?: string; code: string; phase: RuntimeFaultPhase; message: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
   | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles" | "config"; agentId?: string; model?: { provider: string; id: string }; thinkingLevel?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
@@ -53,6 +54,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
     case "delivery_receipt": return id("messageId") && id("toAgentId") && id("peerAgentId") && oneOf("outcome", ["delivered", "dropped"]) && text("observedAt") && text("senderName", true, 256) && text("peerName", true, 256) && text("error", true);
     case "turn_error": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && text("error") && text("observedAt");
+    case "runtime_fault": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && textValue(item.code, 256) && oneOf("phase", ["process", "protocol", "transport", "control", "persistence"]) && text("message") && text("observedAt");
     case "child_create": {
       const config = item.config;
       if (typeof config !== "object" || config === null || Array.isArray(config)) return false;

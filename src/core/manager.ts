@@ -2,7 +2,7 @@ import { randomIds, systemClock } from "./ids.ts";
 import { StateCore, StateError } from "./state.ts";
 import type {
   AgentConfigureInput, AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
-  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort,
+  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort,
 } from "./types.ts";
 import { BUSY_ACTIVITIES } from "./types.ts";
 
@@ -217,11 +217,22 @@ export class AgentManager {
       // for itself, so record the reason and wake the parent with a notification.
       this.state.markTurnError(agentId, event.error, event.observation);
       this.notifyTurnError(agentId, event);
+    } else if (event.type === "runtime_fault") {
+      if (agent.state === "closing" || agent.state === "closed") return;
+      this.state.markRuntimeFault(agentId, event.fault, event.observation);
+      this.notifyRuntimeFault(agentId, event.fault);
     } else if (event.type === "activity") {
       this.state.markActivity(agentId, event.activity, event.observation);
     } else {
       if (agent.state === "closing" || agent.state === "closed") return;
-      try { this.state.markStopped(agentId, event.reason, event.observation); this.dropUndeliveredInbound(agentId, "reader-exited"); }
+      if (event.reason === "unknown") {
+        // A preceding process/bridge fault is diagnostic context, not proof of the
+        // exit itself, so preserve the deterministic exit evidence too.
+        const fault = { code: "PI_SUBAGENT_UNEXPECTED_EXIT", phase: "process" as const, message: "Agent runtime exited without a confirmed close", observedAt: event.observation.observedAt };
+        this.state.markRuntimeFault(agentId, fault, event.observation);
+        this.notifyRuntimeFault(agentId, fault);
+      }
+      try { this.state.markStopped(agentId, event.reason === "normal" && agent.stopReason === "parent_exit" ? "parent_exit" : event.reason, event.observation); this.dropUndeliveredInbound(agentId, "reader-exited"); }
       finally {
         this.runtimes.delete(agentId);
         for (const child of this.state.getAgents(agentId)) void this.stopDescendants(child.agentId).catch((error: unknown) => { this.recordLifecycleFailure(error); });
@@ -242,6 +253,15 @@ export class AgentManager {
     const agent = this.requireAgent(agentId);
     if (!agent.parentAgentId) return;
     try { this.runtimes.get(agent.parentAgentId)?.deliverTurnError?.({ toAgentId: agent.parentAgentId, childAgentId: agentId, ...(agent.name ? { childName: agent.name } : {}), error: event.error, observedAt: event.observation.observedAt }); }
+    catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
+  }
+
+  /** Notify the direct parent about deterministic runtime/protocol evidence. */
+  private notifyRuntimeFault(agentId: string, fault: Extract<RuntimeLifecycleEvent, { type: "runtime_fault" }>["fault"]): void {
+    const agent = this.requireAgent(agentId);
+    if (!agent.parentAgentId) return;
+    const receipt: RuntimeFaultReceipt = { toAgentId: agent.parentAgentId, childAgentId: agentId, ...(agent.name ? { childName: agent.name } : {}), ...fault };
+    try { this.runtimes.get(agent.parentAgentId)?.deliverRuntimeFault?.(receipt); }
     catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
   }
 
@@ -276,14 +296,18 @@ export class AgentManager {
     await this.starts.get(agentId)?.catch(() => {});
     const runtime = this.runtimes.get(agentId);
     if (runtime) {
-      let result;
-      try { result = await runtime.close(agent); } catch (error) { failures.push(error); }
-      if (result?.exited) {
-        if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
-      } else {
-        try { this.state.markCloseUnconfirmed(agentId, { ...agent.lastObservation, observedAt: result?.observedAt ?? new Date().toISOString() }); }
-        catch (error) { failures.push(error); }
-      }
+      await this.withAgentOperation(agentId, async () => {
+        const current = this.requireAgent(agentId);
+        if (this.runtimes.get(agentId) !== runtime) return;
+        let result;
+        try { result = await runtime.close(current); } catch (error) { failures.push(error); }
+        if (result?.exited) {
+          if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
+        } else {
+          try { this.state.markCloseUnconfirmed(agentId, { ...current.lastObservation, observedAt: result?.observedAt ?? new Date().toISOString() }); }
+          catch (error) { failures.push(error); }
+        }
+      });
     }
     if (failures.length) {
       const error = new AggregateError(failures, "SUBTREE_CLEANUP_INCOMPLETE: process cleanup attempted; native state may be stale");
@@ -332,8 +356,11 @@ export class AgentManager {
             const result = await runtime.close(current);
             if (result.exited) {
               if (this.runtimes.get(agent.agentId) === runtime) this.runtimes.delete(agent.agentId);
-              this.state.markStopped(agent.agentId, "spawn_failed");
-              this.dropUndeliveredInbound(agent.agentId, "spawn-failed");
+              const latest = this.requireAgent(agent.agentId);
+              if (!(latest.state === "stopped" && latest.stopReason === "unknown")) {
+                this.state.markStopped(agent.agentId, "spawn_failed");
+                this.dropUndeliveredInbound(agent.agentId, "spawn-failed");
+              }
             } else this.state.markCloseUnconfirmed(agent.agentId);
           } catch { this.state.markCloseUnconfirmed(agent.agentId); }
         }

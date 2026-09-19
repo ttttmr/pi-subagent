@@ -15,16 +15,31 @@ class ControlledRuntime implements AgentRuntime {
   sendGate?: Promise<{ delivered: boolean }>;
   closeConfirmed = true;
   closeGate?: Promise<void>;
+  closeExited?: boolean;
+  startError?: Error;
+  emitStartExit = false;
+  emitCloseExit = false;
+  closeCalls = 0;
   readonly startEntered = deferred<void>();
   readonly sendEntered = deferred<void>();
   sends = 0;
   aborts = 0;
   closes = 0;
   listener?: (event: RuntimeLifecycleEvent) => void;
-  async start() { this.startEntered.resolve(); return this.startGate ?? observation(); }
+  async start() {
+    this.startEntered.resolve();
+    if (this.emitStartExit) this.listener?.({ type: "exit", reason: "unknown", observation: { observedAt: "exit" } });
+    if (this.startError) throw this.startError;
+    return this.startGate ?? observation();
+  }
   async send() { this.sends++; this.sendEntered.resolve(); return this.sendGate ?? { delivered: true }; }
   async abort() { this.aborts++; return { accepted: true, observedAt: observation().observedAt }; }
-  async close() { this.closes++; if (this.closeGate) await this.closeGate; return { exited: this.closeConfirmed, observedAt: observation().observedAt }; }
+  async close() {
+    this.closes++; this.closeCalls++;
+    if (this.closeGate) await this.closeGate;
+    if (this.emitCloseExit) this.listener?.({ type: "exit", reason: "normal", observation: { observedAt: "close-exit" } });
+    return { exited: this.closeExited ?? this.closeConfirmed, observedAt: observation().observedAt };
+  }
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void) { this.listener = listener; return () => {}; }
 }
 function setup() {
@@ -185,6 +200,47 @@ test("interrupt is not blocked behind pending delivery and leaves descendants un
     assert.equal(runtimes.get("c")!.aborts, 0);
     assert.equal(runtimes.get("c")!.closes, 0);
   } finally { gate.resolve({ delivered: true }); await sending; }
+});
+
+test("startup process exit is not overwritten as spawn_failed", async () => {
+  const { manager, runtimes, create } = setup();
+  const runtime = new ControlledRuntime();
+  runtime.emitStartExit = true;
+  runtime.startError = new Error("get_state failed");
+  runtimes.set("a", runtime);
+  await assert.rejects(create("a"), /get_state failed/);
+  const agent = manager.state.getAgent("a")!;
+  assert.equal(agent.state, "stopped");
+  assert.equal(agent.stopReason, "unknown");
+  assert.equal(agent.lastObservation?.observedAt, "exit");
+});
+
+test("parent-exit stopReason survives the child close exit event", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("c")!.emitCloseExit = true;
+  await manager.suspend("a");
+  assert.equal(manager.state.getAgent("c")?.state, "stopped");
+  assert.equal(manager.state.getAgent("c")?.stopReason, "parent_exit");
+});
+
+test("suspend and explicit close share one close operation", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  const first = deferred<void>();
+  runtime.close = async () => {
+    runtime.closes++; runtime.closeCalls++; await first.promise; return { exited: true, observedAt: "first" };
+  };
+  const suspending = manager.suspend("a");
+  await Promise.resolve();
+  const closing = manager.close("a");
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(runtime.closeCalls, 1);
+  first.resolve();
+  await Promise.allSettled([suspending, closing]);
+  assert.equal(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(runtime.closeCalls, 1);
 });
 
 test("parent close cannot overwrite unconfirmed child exit", async () => {

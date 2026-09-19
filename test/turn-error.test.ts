@@ -5,24 +5,26 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AgentManager } from "../src/core/manager.ts";
 import { StateCore } from "../src/core/state.ts";
-import { TURN_ERROR_TYPE, turnErrorMessage } from "../src/core/receipt.ts";
+import { RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, runtimeFaultMessage, turnErrorMessage } from "../src/core/receipt.ts";
 import { BridgeClient, BridgeServer } from "../src/bridge/server.ts";
 import { isBridgeMessage } from "../src/bridge/protocol.ts";
 import { NativeProcessRuntime, type AgentRpc } from "../src/rpc/agent-runtime.ts";
 import { RootRuntime } from "../src/extension.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
 import { childSessionName } from "../src/tool-contract.ts";
-import type { AgentRecord, AgentRuntime, TurnErrorReceipt, RuntimeLifecycleEvent } from "../src/core/types.ts";
+import type { AgentRecord, AgentRuntime, RuntimeFaultReceipt, TurnErrorReceipt, RuntimeLifecycleEvent } from "../src/core/types.ts";
 import type { RpcCommand, RpcEvent, RpcResponse, RpcSpawnOptions } from "../src/rpc/client.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 
 class TurnErrorRuntime implements AgentRuntime {
   turnErrors: TurnErrorReceipt[] = [];
+  runtimeFaults: RuntimeFaultReceipt[] = [];
   listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   emit(event: RuntimeLifecycleEvent) { for (const listener of this.listeners) listener(event); }
   async start(agent: AgentRecord) { return { sessionFile: agent.childSessionFile, observedAt: "t" }; }
   async send() { return { delivered: true as const }; }
   deliverTurnError(receipt: TurnErrorReceipt) { this.turnErrors.push(receipt); }
+  deliverRuntimeFault(receipt: RuntimeFaultReceipt) { this.runtimeFaults.push(receipt); }
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   async abort() { return { accepted: true, observedAt: "t" }; }
   async close() { return { exited: true, observedAt: "t" }; }
@@ -65,6 +67,21 @@ test("turn errors from deeper descendants notify their direct parent, not the ro
   assert.deepEqual(runtimes.get("r")!.turnErrors, []);
 });
 
+test("runtime faults are persisted and notify only the direct parent", async () => {
+  const { manager, runtimes, create } = setup(); await create("a"); await create("c", "a");
+  runtimes.get("c")!.emit({ type: "runtime_fault", fault: { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t" }, observation: { observedAt: "t", connectionId: "c-1" } });
+  assert.deepEqual(runtimes.get("a")!.runtimeFaults, [{ toAgentId: "a", childAgentId: "c", childName: "c", code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t" }]);
+  assert.deepEqual(runtimes.get("r")!.runtimeFaults, []);
+  assert.deepEqual(manager.state.getAgent("c")!.lastRuntimeFault, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t" });
+});
+
+test("unexpected runtime exit becomes a program fault", async () => {
+  const { manager, runtimes, create } = setup(); await create("a");
+  runtimes.get("a")!.emit({ type: "exit", reason: "unknown", observation: { observedAt: "t", connectionId: "a-1" } });
+  assert.equal(manager.state.getAgent("a")!.lastRuntimeFault?.code, "PI_SUBAGENT_UNEXPECTED_EXIT");
+  assert.deepEqual(runtimes.get("r")!.runtimeFaults, [{ toAgentId: "r", childAgentId: "a", childName: "a", code: "PI_SUBAGENT_UNEXPECTED_EXIT", phase: "process", message: "Agent runtime exited without a confirmed close", observedAt: "t" }]);
+});
+
 test("lastTurnError survives a state restore", () => {
   const source = new FakeNativeStatePort({ rootSessionId: "root-session" });
   const manager = new AgentManager(source, { create: () => new TurnErrorRuntime() });
@@ -89,6 +106,29 @@ test("turn_error bridge envelope validates", () => {
   assert.equal(isBridgeMessage({ type: "turn_error", toAgentId: "r", childAgentId: "a", error: "e", observedAt: "t", outcome: "dropped" }), false);
 });
 
+test("runtime_fault bridge envelope and receipt preserve code and phase", () => {
+  assert.equal(isBridgeMessage({ type: "runtime_fault", toAgentId: "r", childAgentId: "a", code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t" }), true);
+  assert.equal(isBridgeMessage({ type: "runtime_fault", toAgentId: "r", childAgentId: "a", code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "unknown", message: "malformed output", observedAt: "t" }), false);
+  assert.equal(isBridgeMessage({ type: "runtime_fault", toAgentId: "r", childAgentId: "a", code: "", phase: "protocol", message: "malformed output", observedAt: "t" }), false);
+  const receipt = runtimeFaultMessage({ toAgentId: "r", childAgentId: "a", childName: "worker", code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t" });
+  assert.match(receipt.content, /Agent runtime fault: worker \(a\).*PI_SUBAGENT_RPC_PARSE_ERROR \[protocol\]/);
+  assert.deepEqual(receipt.details, { toAgentId: "r", childAgentId: "a", code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: "malformed output", observedAt: "t", childName: "worker" });
+});
+
+test("lastRuntimeFault survives a state restore", () => {
+  const source = new FakeNativeStatePort({ rootSessionId: "root-session" });
+  const manager = new AgentManager(source, { create: () => new TurnErrorRuntime() });
+  manager.registerRoot({ name: "Root", agentId: "r", childSessionFile: "root.jsonl", cwd: "/tmp" });
+  void manager.create({ name: "a", agentId: "a", parentAgentId: "r", childSessionFile: "a.jsonl", cwd: "/tmp" });
+  manager.state.markRuntimeFault("a", { code: "PI_SUBAGENT_RPC_TIMEOUT", phase: "control", message: "timed out", observedAt: "t" }, { observedAt: "t", connectionId: "a-1" });
+  const replay = new FakeNativeStatePort({ rootSessionId: "root-session" });
+  for (const entry of manager.state.nativeEntries()) {
+    const envelope = entry.data as { recordType: "agent"; data: unknown; sequence: number };
+    replay.append(envelope.recordType, envelope.data, envelope.sequence);
+  }
+  assert.deepEqual(new StateCore(replay).getAgent("a")?.lastRuntimeFault, { code: "PI_SUBAGENT_RPC_TIMEOUT", phase: "control", message: "timed out", observedAt: "t" });
+});
+
 test("turnErrorMessage carries identifiers, the reason, and a suggested follow-up", () => {
   const { content, details } = turnErrorMessage({ toAgentId: "r", childAgentId: "a", childName: "worker", error: "fetch failed", observedAt: "t" });
   assert.match(content, /Agent turn error: worker \(a\) · fetch failed \(t\)/);
@@ -107,6 +147,16 @@ test("root runtime injects the turn-error card with a wake-up trigger", () => {
   assert.equal(calls[0]!.options.triggerTurn, true);
   assert.equal(calls[0]!.message.display, true);
   assert.equal((calls[0]!.message.details as Record<string, unknown>).childAgentId, "a");
+});
+
+test("root runtime injects runtime-fault cards with a wake-up trigger", () => {
+  const calls: { message: Record<string, unknown>; options: Record<string, unknown> }[] = [];
+  const runtime = new RootRuntime({ sendMessage: (message: Record<string, unknown>, options: Record<string, unknown>) => { calls.push({ message, options }); } } as never, { observedAt: "t" }, () => "name", 10);
+  runtime.deliverRuntimeFault({ toAgentId: "r", childAgentId: "a", childName: "worker", code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "closed", observedAt: "t" });
+  runtime.box.flush();
+  assert.equal(calls[0]!.message.customType, RUNTIME_FAULT_TYPE);
+  assert.equal(calls[0]!.options.triggerTurn, true);
+  assert.equal((calls[0]!.message.details as Record<string, unknown>).phase, "transport");
 });
 
 /** No real Pi process; events are pushed through the RPC seam directly. */
@@ -150,6 +200,10 @@ test("native runtime turns a settled error turn into a turn_error event, exactly
   try {
     await runtime.start(agent);
     runtime.onLifecycleEvent((event) => events.push(event));
+    rpc.emit({ type: "rpc_parse_error", error: "malformed output" });
+    rpc.emit({ type: "rpc_parse_error", error: "malformed output again" });
+    rpc.emit({ type: "rpc_process_error", error: "spawn failed" });
+    assert.deepEqual(events.filter((event) => event.type === "runtime_fault").map((event) => event.type === "runtime_fault" ? event.fault.code : ""), ["PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PROCESS_ERROR"]);
     rpc.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "fetch failed" }] });
     rpc.emit({ type: "agent_settled" });
     assert.equal(events.filter((event) => event.type === "turn_error").length, 1);

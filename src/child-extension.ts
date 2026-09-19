@@ -5,7 +5,7 @@ import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { MessageBox } from "./core/message-box.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
-import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
@@ -136,6 +136,13 @@ export default function childExtension(pi: ExtensionAPI): void {
         try {
           const { content, details } = turnErrorMessage(message);
           box?.enqueue({ message: { customType: TURN_ERROR_TYPE, content, display: true, details }, deliverAs: "followUp" });
+        } catch { /* best-effort */ }
+      }
+      if (message.type === "runtime_fault" && message.toAgentId === agentId) {
+        // Runtime/protocol evidence is distinct from a behavior-policy alert.
+        try {
+          const { content, details } = runtimeFaultMessage(message);
+          box?.enqueue({ message: { customType: RUNTIME_FAULT_TYPE, content, display: true, details }, deliverAs: "followUp" });
         } catch { /* best-effort */ }
       }
     });

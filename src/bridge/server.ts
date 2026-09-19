@@ -22,6 +22,7 @@ export class BridgeServer {
   private readonly socketAgents = new WeakMap<Socket, string>();
   private readonly socketGenerations = new WeakMap<Socket, string>();
   private readonly handlers = new Set<(message: BridgeMessage, socket: Socket) => void>();
+  private readonly disconnectHandlers = new Set<(agentId: string, connectionId: string) => void>();
   private listening = false;
 
   constructor(private readonly options: BridgeServerOptions) {
@@ -51,6 +52,14 @@ export class BridgeServer {
     return this.onMessage((message, socket) => {
       if (this.getAgentId(socket) === agentId && this.socketGenerations.get(socket) === connectionId) handler(message);
     });
+  }
+
+  onAgentDisconnect(agentId: string, connectionId: string, handler: () => void): () => void {
+    const wrapped = (disconnectedAgentId: string, disconnectedConnectionId: string) => {
+      if (disconnectedAgentId === agentId && disconnectedConnectionId === connectionId) handler();
+    };
+    this.disconnectHandlers.add(wrapped);
+    return () => this.disconnectHandlers.delete(wrapped);
   }
 
   send(socket: Socket, message: BridgeMessage): boolean {
@@ -89,9 +98,14 @@ export class BridgeServer {
   }
 
   async close(): Promise<void> {
+    for (const [agentId, socket] of this.activeConnections) {
+      const connectionId = this.socketGenerations.get(socket);
+      if (connectionId) for (const handler of this.disconnectHandlers) handler(agentId, connectionId);
+    }
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     this.activeConnections.clear();
+    this.disconnectHandlers.clear();
     if (!this.listening) return;
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     this.listening = false;
@@ -132,7 +146,11 @@ export class BridgeServer {
   private removeSocket(socket: Socket): void {
     this.sockets.delete(socket);
     const agentId = this.socketAgents.get(socket);
-    if (agentId && this.activeConnections.get(agentId) === socket) this.activeConnections.delete(agentId);
+    const connectionId = this.socketGenerations.get(socket);
+    if (agentId && this.activeConnections.get(agentId) === socket) {
+      this.activeConnections.delete(agentId);
+      if (connectionId) for (const handler of this.disconnectHandlers) handler(agentId, connectionId);
+    }
   }
 }
 

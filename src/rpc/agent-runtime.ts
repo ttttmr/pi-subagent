@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
-import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
+import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNTIME_FAULT_MESSAGE_MAX, boundedText } from "../core/types.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
-import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
+import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -74,6 +74,7 @@ export class NativeProcessRuntime implements AgentRuntime {
   /** In-flight inbound sends waiting for the child's queue acknowledgement. */
   private readonly inboundWaiting = new Map<string, (ack: InboundAck) => void>();
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
+  private emittedUnexpectedExit = false;
   constructor(private readonly options: NativeProcessRuntimeOptions) {}
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void {
     this.listeners.add(listener); return () => this.listeners.delete(listener);
@@ -85,7 +86,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.connectionId = randomUUID();
       const secret = this.options.bridge.authorizeAgentConnection(agent.agentId, this.connectionId);
       this.unsubscribeBridge?.();
-      this.unsubscribeBridge = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
+      const unsubscribeMessages = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
         if (message.type === "inbound_result") {
           const waiter = this.inboundWaiting.get(message.messageId);
           if (waiter) { this.inboundWaiting.delete(message.messageId); waiter({ accepted: message.accepted, error: message.error }); }
@@ -98,6 +99,16 @@ export class NativeProcessRuntime implements AgentRuntime {
         if (waiter) { waiter(true); return; }
         this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
       });
+      const unsubscribeDisconnect = this.options.bridge.onAgentDisconnect(agent.agentId, this.connectionId, () => {
+        for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+        this.inboundWaiting.clear();
+        for (const resolve of this.waiting.values()) resolve(false);
+        this.waiting.clear();
+        this.submitted.clear();
+        if (!this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "Agent bridge connection closed before the runtime confirmed shutdown", observedAt: new Date().toISOString() });
+      });
+      this.unsubscribeBridge = () => { unsubscribeMessages(); unsubscribeDisconnect(); };
+      this.emittedUnexpectedExit = false;
       this.expectedClose = false;
       // Children run as full Pi sessions: user extensions (including custom
       // providers), skills, prompt templates, themes, and context files all
@@ -123,6 +134,8 @@ export class NativeProcessRuntime implements AgentRuntime {
         PI_SUBAGENT_CHILD_SESSION: agent.childSessionFile, PI_SUBAGENT_CONNECTION_ID: this.connectionId,
       }, timeoutMs: this.options.controlTimeoutMs ?? 30_000 });
       this.rpc.onEvent((event) => {
+        if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
+        if (event.type === "rpc_parse_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: String(event.error ?? "RPC output could not be parsed"), observedAt: new Date().toISOString() });
         const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
         if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, observation: this.observation(agent) });
         // Pi forwards the settled run's messages on agent_end; the last assistant
@@ -147,9 +160,12 @@ export class NativeProcessRuntime implements AgentRuntime {
           }
         }
         if (event.type === "rpc_exit") {
+          this.unsubscribeBridge?.();
           this.submitted.clear();
           for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
           this.inboundWaiting.clear();
+          for (const resolve of this.waiting.values()) resolve(false);
+          this.waiting.clear();
           this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
         }
       });
@@ -160,24 +176,27 @@ export class NativeProcessRuntime implements AgentRuntime {
   }
   async configure(agent: AgentRecord, input: AgentConfigureInput): Promise<RuntimeObservation> {
     if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) {
-      throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: cannot configure a stopped child runtime");
+      const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED: cannot configure a stopped child runtime");
+      this.reportControlFault(agent, error);
+      throw error;
     }
     let modelChanged = false;
     try {
       if (input.model) {
         const model = await this.rpc.request({ type: "set_model", provider: input.model.provider, modelId: input.model.id });
-        if (!model.success) throw new Error(model.error ?? "PI_SUBAGENT_SET_MODEL_FAILED");
+        if (!model.success) throw new Error(`PI_SUBAGENT_SET_MODEL_FAILED: ${boundedText(model.error, RUNTIME_FAULT_MESSAGE_MAX, "set_model rejected")}`);
         modelChanged = true;
       }
       if (input.thinkingLevel !== undefined) {
         const thinking = await this.rpc.request({ type: "set_thinking_level", level: input.thinkingLevel });
-        if (!thinking.success) throw new Error(thinking.error ?? "PI_SUBAGENT_SET_THINKING_FAILED");
+        if (!thinking.success) throw new Error(`PI_SUBAGENT_SET_THINKING_FAILED: ${boundedText(thinking.error, RUNTIME_FAULT_MESSAGE_MAX, "set_thinking_level rejected")}`);
       }
       const expected = { ...agent, ...(input.model ? { model: input.model } : {}) };
-      const observation = await this.readObservation(expected);
+      const observation = await this.readObservation(expected, true);
       this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
       return observation;
     } catch (error) {
+      this.reportControlFault(agent, error);
       // A multi-field update can fail after the first RPC landed. Restore the
       // known previous values when possible; the original error remains primary.
       try {
@@ -187,23 +206,32 @@ export class NativeProcessRuntime implements AgentRuntime {
       throw error;
     }
   }
-  private async readObservation(agent: AgentRecord): Promise<RuntimeObservation> {
-    if (!this.rpc) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: runtime is not started");
-    const response = await this.rpc.request({ type: "get_state" });
-    if (!response.success) throw new Error(response.error ?? "PI_SUBAGENT_GET_STATE_FAILED");
-    if (!this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: child extension did not authenticate");
-    const data = response.data as { model?: { provider?: string; id?: string }; thinkingLevel?: string; sessionFile?: string; sessionName?: string } | undefined;
-    const observation: RuntimeObservation = {
-      pid: this.rpc.pid, connectionId: this.connectionId, sessionFile: data?.sessionFile ?? agent.childSessionFile,
-      model: data?.model?.provider && data.model.id ? { provider: data.model.provider, id: data.model.id } : undefined,
-      thinkingLevel: data?.thinkingLevel, observedAt: new Date().toISOString(),
-    };
-    if (agent.model && (observation.model?.provider !== agent.model.provider || observation.model.id !== agent.model.id)) throw new Error(`PI_SUBAGENT_MODEL_METADATA_MISMATCH: ${agent.agentId}`);
-    if (data?.sessionName !== childSessionName(agent.name)) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
-    return observation;
+  private async readObservation(agent: AgentRecord, reportFailure = false): Promise<RuntimeObservation> {
+    try {
+      if (!this.rpc) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: runtime is not started");
+      const response = await this.rpc.request({ type: "get_state" });
+      if (!response.success) throw new Error(`PI_SUBAGENT_GET_STATE_FAILED: ${boundedText(response.error, RUNTIME_FAULT_MESSAGE_MAX, "get_state rejected")}`);
+      if (!this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: child extension did not authenticate");
+      const data = response.data as { model?: { provider?: string; id?: string }; thinkingLevel?: string; sessionFile?: string; sessionName?: string } | undefined;
+      const observation: RuntimeObservation = {
+        pid: this.rpc.pid, connectionId: this.connectionId, sessionFile: data?.sessionFile ?? agent.childSessionFile,
+        model: data?.model?.provider && data.model.id ? { provider: data.model.provider, id: data.model.id } : undefined,
+        thinkingLevel: data?.thinkingLevel, observedAt: new Date().toISOString(),
+      };
+      if (agent.model && (observation.model?.provider !== agent.model.provider || observation.model.id !== agent.model.id)) throw new Error(`PI_SUBAGENT_MODEL_METADATA_MISMATCH: ${agent.agentId}`);
+      if (data?.sessionName !== childSessionName(agent.name)) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
+      return observation;
+    } catch (error) {
+      if (reportFailure) this.reportControlFault(agent, error);
+      throw error;
+    }
   }
   async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }> {
-    if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" };
+    if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) {
+      const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED");
+      this.reportControlFault(agent, error);
+      return { delivered: false, error: error.message };
+    }
     this.submitted.add(message.messageId);
     const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     // The inbound ack confirms the child accepted the message into its inbound path;
@@ -213,14 +241,18 @@ export class NativeProcessRuntime implements AgentRuntime {
     let ackTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const sent = this.options.bridge.sendToAgent(agent.agentId, { type: "inbound_message", messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery });
-      if (!sent) { this.submitted.delete(message.messageId); return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" }; }
+      if (!sent) { this.submitted.delete(message.messageId); const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); this.reportControlFault(agent, error); return { delivered: false, error: error.message }; }
       const ack = await Promise.race([acked, new Promise<InboundAck>((resolve) => { ackTimer = setTimeout(() => resolve({ accepted: false, timeout: true }), this.options.controlTimeoutMs ?? 30_000); })]);
-      if (ack.disconnected) { this.submitted.delete(message.messageId); return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" }; }
+      if (ack.disconnected) { this.submitted.delete(message.messageId); const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); this.reportControlFault(agent, error); return { delivered: false, error: error.message }; }
       if (!ack.accepted) {
         // A real rejection is a hard failure and forgets the submission. An ack timeout
         // proves nothing about the message, so keep tracking it: a late delivered frame
         // still upgrades the outcome, and rpc_exit reclaims the entry either way.
-        if (ack.timeout) return { delivered: false, error: "PI_SUBAGENT_INBOUND_ACK_TIMEOUT: no acknowledgement from child" };
+        if (ack.timeout) {
+          const error = new Error("PI_SUBAGENT_INBOUND_ACK_TIMEOUT: no acknowledgement from child");
+          this.reportControlFault(agent, error);
+          return { delivered: false, error: error.message };
+        }
         this.submitted.delete(message.messageId);
         return { delivered: false, error: `target rejected: ${ack.error ?? "message rejected"}` };
       }
@@ -228,7 +260,12 @@ export class NativeProcessRuntime implements AgentRuntime {
       // queue past it and confirm via the delivered event plus a read receipt.
       const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.options.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
       return read ? { delivered: true as const, observation: this.observation(agent) } : { delivered: true as const, readConfirmed: false as const, observation: this.observation(agent) };
-    } catch (error) { this.submitted.delete(message.messageId); return { delivered: false, error: String(error) }; }
+    } catch (error) {
+      this.submitted.delete(message.messageId);
+      const cause = error instanceof Error ? error : new Error(String(error));
+      this.reportControlFault(agent, cause);
+      return { delivered: false, error: cause.message };
+    }
     finally { clearTimeout(timer); clearTimeout(ackTimer); this.waiting.delete(message.messageId); this.inboundWaiting.delete(message.messageId); }
   }
   async abort(_agent: AgentRecord): Promise<RuntimeAbortResult> {
@@ -241,12 +278,13 @@ export class NativeProcessRuntime implements AgentRuntime {
       const abort = await this.rpc.request({ type: "abort" }, this.options.abortTimeoutMs ?? ABORT_TIMEOUT_MS);
       return { accepted: abort.success, observedAt: new Date().toISOString(), error: abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
     } catch (error) {
+      this.reportControlFault(_agent, error);
       // Interrupt waits for the child to drain, so a timeout is not a refusal: the request went
       // out and the pause is most likely settling. Report it as accepted because claiming
       // failure would make callers retry a pause that already landed. The wording stays at what
       // is actually known — the request was sent, completion is unconfirmed — since a timeout
       // cannot distinguish "draining" from "the child stopped responding".
-      const timeout = error instanceof Error && /RPC request timeout/.test(error.message);
+      const timeout = error instanceof Error && error.message.startsWith("RPC request timeout:");
       return timeout
         ? { accepted: true, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_PENDING: pause requested, completion unconfirmed; inspect with agent_status" }
         : { accepted: false, observedAt: new Date().toISOString(), error: String(error) };
@@ -260,13 +298,35 @@ export class NativeProcessRuntime implements AgentRuntime {
     try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* EOF fallback handles it */ }
     for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
     this.inboundWaiting.clear();
-    const result = await this.rpc.close(this.options.controlTimeoutMs ?? 5_000);
-    const exited = result.code !== null || result.signal !== null || this.rpc.exited;
-    if (exited) this.unsubscribeBridge?.();
-    return { exited, code: result.code ?? undefined, signal: result.signal ?? undefined, observedAt: new Date().toISOString() };
+    try {
+      const result = await this.rpc.close(this.options.controlTimeoutMs ?? 5_000);
+      const exited = result.code !== null || result.signal !== null || this.rpc.exited;
+      if (exited) this.unsubscribeBridge?.();
+      else this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_CLOSE_TIMEOUT", phase: "control", message: "Close requested but the RPC process did not confirm exit", observedAt: new Date().toISOString() });
+      return { exited, code: result.code ?? undefined, signal: result.signal ?? undefined, observedAt: new Date().toISOString() };
+    } catch (error) {
+      this.reportControlFault(agent, error);
+      return { exited: false, observedAt: new Date().toISOString() };
+    }
   }
   private observation(agent: AgentRecord, observedAt = new Date().toISOString(), sessionFile = agent.childSessionFile): RuntimeObservation {
     return { pid: this.rpc?.pid, connectionId: this.connectionId, sessionFile, model: this.configuration?.model ?? agent.model, thinkingLevel: this.configuration?.thinkingLevel ?? agent.thinkingLevel, observedAt };
+  }
+  private reportControlFault(agent: AgentRecord, error: unknown): void {
+    if (this.expectedClose) return;
+    const message = boundedText(error instanceof Error ? error.message : error, RUNTIME_FAULT_MESSAGE_MAX, "unknown runtime error");
+    if (!/^(RPC request timeout|PI_SUBAGENT_(CHILD_DISCONNECTED|INBOUND_ACK_TIMEOUT|GET_STATE_FAILED|SET_MODEL_FAILED|SET_THINKING_FAILED|MODEL_METADATA_MISMATCH|NAME_METADATA_MISMATCH))/.test(message)) return;
+    const timeout = message.startsWith("RPC request timeout:") || message.startsWith("PI_SUBAGENT_INBOUND_ACK_TIMEOUT");
+    const separator = message.indexOf(":");
+    const rawCode = timeout ? "PI_SUBAGENT_RPC_TIMEOUT" : (separator > 0 ? message.slice(0, separator) : "PI_SUBAGENT_CONTROL_FAILED");
+    this.emitRuntimeFault(agent, { code: boundedText(rawCode, RUNTIME_FAULT_CODE_MAX, "PI_SUBAGENT_CONTROL_FAILED"), phase: timeout ? "control" : "transport", message, observedAt: new Date().toISOString() });
+  }
+  private emitRuntimeFault(agent: AgentRecord, fault: RuntimeFault): void {
+    if (fault.code === "PI_SUBAGENT_UNEXPECTED_EXIT") {
+      if (this.emittedUnexpectedExit) return;
+      this.emittedUnexpectedExit = true;
+    }
+    this.emit({ type: "runtime_fault", fault: { ...fault, code: boundedText(fault.code, RUNTIME_FAULT_CODE_MAX, "PI_SUBAGENT_CONTROL_FAILED"), message: boundedText(fault.message, RUNTIME_FAULT_MESSAGE_MAX, "runtime fault") }, observation: this.observation(agent, fault.observedAt) });
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
   deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
@@ -274,5 +334,8 @@ export class NativeProcessRuntime implements AgentRuntime {
   }
   deliverTurnError(receipt: TurnErrorReceipt): void {
     this.options.bridge.sendToAgent(receipt.toAgentId, { type: "turn_error", ...receipt });
+  }
+  deliverRuntimeFault(receipt: RuntimeFaultReceipt): void {
+    this.options.bridge.sendToAgent(receipt.toAgentId, { type: "runtime_fault", ...receipt });
   }
 }

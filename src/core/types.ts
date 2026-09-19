@@ -4,6 +4,7 @@ export const AGENT_STATES: readonly string[] = ["starting", "open", "closing", "
 /** Activity that makes a queued message wait for the recipient's current turn to end. */
 export const BUSY_ACTIVITIES: readonly AgentActivity[] = ["generating", "tool", "compacting", "retrying"];
 export type StopReason = "parent_exit" | "normal" | "spawn_failed" | "close" | "unknown";
+export type RuntimeFaultPhase = "process" | "protocol" | "transport" | "control" | "persistence";
 export type MessageDelivery = "steer" | "followUp";
 /** `accepted` is the only non-terminal state; `delivered` is authoritative and cannot be downgraded. */
 export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "unknown";
@@ -21,6 +22,17 @@ export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call"
 export const AGENT_PROFILE_NAME_MAX = 256;
 export const AGENT_PROFILE_PROMPT_MAX = 32_768;
 export const AGENT_THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Keep externally supplied runtime errors inside the persisted record's decode bound. */
+export const RUNTIME_FAULT_CODE_MAX = 256;
+export const RUNTIME_FAULT_MESSAGE_MAX = 2048;
+
+/** Byte-safe truncation for text that crosses process/session boundaries. */
+export function boundedText(value: unknown, max: number, fallback = "unspecified"): string {
+  const text = String(value ?? fallback).replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  const result = Buffer.from(text || fallback, "utf8").subarray(0, max).toString("utf8").trimEnd();
+  return result || fallback;
+}
 
 /** Sends wait this long for the recipient session to flush the message; an in-window
  * read is returned inline, a later read confirms via the delivered event plus a receipt. */
@@ -59,6 +71,8 @@ export interface AgentRecord {
   stopReason?: StopReason;
   /** Reason of the most recent settled turn that ended with a model/provider error. */
   lastTurnError?: { error: string; observedAt: string };
+  /** Most recent deterministic runtime/protocol fault; it does not imply business failure. */
+  lastRuntimeFault?: RuntimeFault;
   createdAt: string;
   updatedAt: string;
   lastObservation?: RuntimeObservation;
@@ -87,12 +101,30 @@ export interface RuntimeObservation {
   observedAt: string;
 }
 
+export interface RuntimeFault {
+  code: string;
+  phase: RuntimeFaultPhase;
+  message: string;
+  observedAt: string;
+}
+
+export interface RuntimeFaultReceipt {
+  toAgentId: string;
+  childAgentId: string;
+  childName?: string;
+  code: string;
+  phase: RuntimeFaultPhase;
+  message: string;
+  observedAt: string;
+}
+
 export type RuntimeLifecycleEvent =
   | { type: "exit"; reason: StopReason; observation: RuntimeObservation }
   | { type: "delivered"; messageId: string; observation: RuntimeObservation }
   | { type: "activity"; activity: AgentActivity; observation: RuntimeObservation }
   | { type: "settled"; observation: RuntimeObservation }
-  | { type: "turn_error"; error: string; observation: RuntimeObservation };
+  | { type: "turn_error"; error: string; observation: RuntimeObservation }
+  | { type: "runtime_fault"; fault: RuntimeFault; observation: RuntimeObservation };
 
 export interface RuntimeAbortResult {
   accepted: boolean;
@@ -176,6 +208,8 @@ export interface AgentRuntime {
   /** Best-effort error turn-end notification pushed into the parent's own session; it
    * wakes the parent, so a child that died mid-report never waits for input alone. */
   deliverTurnError?(receipt: TurnErrorReceipt): void;
+  /** Best-effort deterministic runtime/protocol fault pushed into the parent's session. */
+  deliverRuntimeFault?(receipt: RuntimeFaultReceipt): void;
 }
 
 /** One settled child turn that ended with a model/provider error, addressed to the parent's own session. */

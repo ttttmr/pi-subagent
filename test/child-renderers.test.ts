@@ -24,7 +24,7 @@ test("child registers the shared message renderers and the same tool cards as ro
   } finally {
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
-  assert.deepEqual([...messageTypes].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-turn-error"]);
+  assert.deepEqual([...messageTypes].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-runtime-fault", "pi-subagent-turn-error"]);
   assert.deepEqual([...tools.keys()].sort(), [...AGENT_TOOLS].sort());
   for (const name of AGENT_TOOLS) {
     assert.equal(typeof tools.get(name)?.renderCall, "function", name);

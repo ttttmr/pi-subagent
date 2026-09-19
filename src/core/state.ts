@@ -2,7 +2,7 @@ import { randomIds, systemClock } from "./ids.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "../native/state-store.ts";
 import type {
   AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
-  NativeStatePort, RuntimeObservation, SendInput, StateEnvelope, StopReason,
+  NativeStatePort, RuntimeFault, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
 import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS } from "./types.ts";
 
@@ -58,6 +58,8 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
   if (item.lastObservation !== undefined && (!observation || !validText(observation.observedAt))) return;
   const turnError = objectRecord(item.lastTurnError);
   if (item.lastTurnError !== undefined && (!turnError || !validText(turnError.error) || !validText(turnError.observedAt))) return;
+  const runtimeFault = objectRecord(item.lastRuntimeFault);
+  if (item.lastRuntimeFault !== undefined && (!runtimeFault || !validText(runtimeFault.code, 256) || !["process", "protocol", "transport", "control", "persistence"].includes(String(runtimeFault.phase)) || !validText(runtimeFault.message) || !validText(runtimeFault.observedAt))) return;
   if (item.closedAt !== undefined && !validText(item.closedAt)) return;
   const profileItem = objectRecord(item.profile);
   if (item.profile !== undefined && (!profileItem || !validText(profileItem.name, AGENT_PROFILE_NAME_MAX) ||
@@ -76,6 +78,7 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
     createdAt: item.createdAt, updatedAt: item.updatedAt,
     lastObservation: observation ? clone(observation) as unknown as RuntimeObservation : undefined,
     lastTurnError: turnError ? { error: String(turnError.error), observedAt: String(turnError.observedAt) } : undefined,
+    lastRuntimeFault: runtimeFault ? { code: String(runtimeFault.code), phase: String(runtimeFault.phase) as RuntimeFault["phase"], message: String(runtimeFault.message), observedAt: String(runtimeFault.observedAt) } : undefined,
     closedAt: item.closedAt as string | undefined,
   };
 }
@@ -299,7 +302,13 @@ export class StateCore {
     return this.updateAgent(agentId, { state: "stopped", activity: "idle", stopReason: reason, lastObservation: observation });
   }
   markTurnError(agentId: string, error: string, observation?: RuntimeObservation): AgentRecord {
+    if (!validText(error)) throw new StateError("TURN_ERROR_INVALID", "turn error reason exceeds the persisted limit");
     return this.updateAgent(agentId, { activity: "idle", lastTurnError: { error, observedAt: this.clock.now() }, lastObservation: observation ?? this.requireAgent(agentId).lastObservation });
+  }
+  markRuntimeFault(agentId: string, fault: RuntimeFault, observation?: RuntimeObservation): AgentRecord {
+    const decoded = decodeAgentRecord({ ...this.requireAgent(agentId), lastRuntimeFault: fault }, 2);
+    if (!decoded) throw new StateError("RUNTIME_FAULT_INVALID", "runtime fault exceeds the persisted limit");
+    return this.updateAgent(agentId, { lastRuntimeFault: decoded.lastRuntimeFault, lastObservation: observation ?? this.requireAgent(agentId).lastObservation });
   }
   markCloseUnconfirmed(agentId: string, observation?: RuntimeObservation): AgentRecord {
     return this.updateAgent(agentId, { state: "unknown", activity: "unknown", stopReason: "unknown", lastObservation: observation });

@@ -43,8 +43,10 @@ test("authenticated child observes bridge disconnect without a pending request",
   try {
     await server.listen(); await child.connect();
     const disconnected = new Promise<void>((resolve) => child.onDisconnect(resolve));
+    const serverObserved = new Promise<void>((resolve) => server.onAgentDisconnect("a", "a-1", resolve));
     await server.close();
     await disconnected;
+    await serverObserved;
     assert.throws(() => child.send({ type: "close", agentId: "a", reason: "normal" }), /BRIDGE_DISCONNECTED/);
   } finally { child.close(); await server.close(); await rm(dir, { recursive: true, force: true }); }
 });
