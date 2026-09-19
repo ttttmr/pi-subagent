@@ -9,7 +9,7 @@ Agent 是可持续复用的独立协作者，不是一次模型调用。父可�
 ## 用户合同
 
 - 创建需要用途名称和 cwd；名称不要求唯一，原生 session 同名。可不发初始消息，只创建 idle Agent。可选 profile 提供模型/思考强度/系统提示；名称始终由创建参数给出，一个 profile 可创建多个 Agent。
-- model/thinking 创建时继承调用者快照，允许创建时覆盖，此后固定；不可静默回退模型。
+- model/thinking 创建时继承调用者快照，允许创建时覆盖；root/祖先可通过 `agent_config` 修改严格后代的 model/thinking，不能修改 self、父级、兄弟或 root；不可静默回退模型，thinking 以 Pi 回读的模型能力 clamp 值为准。
 - send 默认 followUp，可选 steer；忙碌时仍可接收，控制操作不等待模型任务完成。
 - list 展示自己、直接父与子/后代；closed/stopped 记录仍可查询。read 即时分页获取自己/后代的六类可见原生记录，不读祖先私聊。
 - interrupt 只暂停指定后代的当前回合，不关闭它或它的后代，也不丢弃已排队但未读的入站消息；close 关闭指定后代整树，resume 显式重开 closed，同 ID/session/config，无模型回合。
@@ -25,7 +25,7 @@ Agent 是可持续复用的独立协作者，不是一次模型调用。父可�
 5. 根原生 custom entries 是唯一注册表，子原生 session 保存对话；不创建第二持久事实来源。新 child 的 `agentId` 等于其 Pi session id，child session 由 Pi `SessionManager` 命名并存于 root session 目录，header `parentSession` 指向直接父 Agent 的 session 文件。此对齐只作用于新会话；旧记录的 `childSessionFile` 路径仍是权威，恢复时按路径打开，不因 session id 不同而拒绝。
 6. 配置、关系、生命周期由代码管理，不依赖模型自述；权限检查按稳定树关系执行。
 7. 上下文隔离不是文件/OS 权限隔离；不复制父对话。子进程加载与父一致的全部扩展/skills/工程上下文，等同正常 Pi 会话。
-8. 持久化前提不成立时不产生 create/send 外部副作用；退出清理不因记录写入失败而全部跳过。
+8. 持久化前提不成立时不产生 create/send/config 外部副作用；退出清理不因记录写入失败而全部跳过。
 
 ## 权限和策略
 

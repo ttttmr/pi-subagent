@@ -112,7 +112,7 @@ skills: agent-coordination           # 在环境 skills 之上追加
 - profile 是上下文与配置，**不是权限边界、不是沙箱、不是审批**；子进程仍按宿主用户权限运行。
 - 不引入 task/DAG/结果状态机、自动委派、workflow 脚本。
 - 不改变 parent/child 关系、消息路由、消息/Agent 上限。
-- 配置在创建时快照，不存在后续 configure/assign，与现有 requirements 一致。
+- profile 解析结果仍在创建时快照；后续 `agent_config` 只允许严格祖先修改后代的 model/thinking，不重读 profile 文件，也不引入 assign。
 - README/requirements 里“不建立角色框架”的表述需要相应调整——**这是产品范围变更，需要你确认。**
 
 ## 4. 分阶段实施与验证

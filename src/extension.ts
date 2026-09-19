@@ -21,7 +21,7 @@ import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, turnErrorMessage } from "./core/receipt.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
 /** Profile model values that are not `provider/id` (for example the alias `sonnet`) are ignored. */
@@ -221,6 +221,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async () => {
     requireRuntime(true); return textResult({ profiles: profileCatalog?.list() ?? [] });
   } });
+  pi.registerTool({ ...agentToolRenderers("agent_config", agentIdentity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters, execute: async (_id, params) => {
+    const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
+    if (!params.model && params.thinking === undefined) throw new StateError("CONFIG_EMPTY", "model or thinking is required");
+    return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action: "config", agentId: params.agentId, ...(params.model ? { model: parseModel(params.model) } : {}), ...(params.thinking === undefined ? {} : { thinkingLevel: params.thinking }) }));
+  } });
   for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
@@ -265,6 +270,12 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
   const target = manager.state.getAgent(targetId);
   if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
   if (message.action === "status" && manager.state.getAgent(callerId)?.parentAgentId === targetId) return manager.state.agentSummary(target);
+  if (message.action === "config") {
+    return manager.configure(callerId, targetId, {
+      ...(message.model ? { model: message.model } : {}),
+      ...(message.thinkingLevel === undefined ? {} : { thinkingLevel: message.thinkingLevel }),
+    });
+  }
   if (callerId !== targetId && !manager.state.isAncestor(callerId, targetId)) throw new StateError("ACTION_FORBIDDEN", "target must be self or descendant");
   switch (message.action) {
     case "read": return readAgentHistory(manager.state, callerId, targetId, message);

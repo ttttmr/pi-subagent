@@ -7,7 +7,7 @@ import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS } from "../core/types.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
-import type { AgentActivity, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
+import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -154,6 +154,41 @@ export class NativeProcessRuntime implements AgentRuntime {
         }
       });
     }
+    const observation = await this.readObservation(agent);
+    this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
+    return observation;
+  }
+  async configure(agent: AgentRecord, input: AgentConfigureInput): Promise<RuntimeObservation> {
+    if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) {
+      throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: cannot configure a stopped child runtime");
+    }
+    let modelChanged = false;
+    try {
+      if (input.model) {
+        const model = await this.rpc.request({ type: "set_model", provider: input.model.provider, modelId: input.model.id });
+        if (!model.success) throw new Error(model.error ?? "PI_SUBAGENT_SET_MODEL_FAILED");
+        modelChanged = true;
+      }
+      if (input.thinkingLevel !== undefined) {
+        const thinking = await this.rpc.request({ type: "set_thinking_level", level: input.thinkingLevel });
+        if (!thinking.success) throw new Error(thinking.error ?? "PI_SUBAGENT_SET_THINKING_FAILED");
+      }
+      const expected = { ...agent, ...(input.model ? { model: input.model } : {}) };
+      const observation = await this.readObservation(expected);
+      this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
+      return observation;
+    } catch (error) {
+      // A multi-field update can fail after the first RPC landed. Restore the
+      // known previous values when possible; the original error remains primary.
+      try {
+        if (modelChanged && agent.model) await this.rpc.request({ type: "set_model", provider: agent.model.provider, modelId: agent.model.id });
+        if (input.thinkingLevel !== undefined && agent.thinkingLevel !== undefined) await this.rpc.request({ type: "set_thinking_level", level: agent.thinkingLevel });
+      } catch { /* best effort; caller receives the original configuration error */ }
+      throw error;
+    }
+  }
+  private async readObservation(agent: AgentRecord): Promise<RuntimeObservation> {
+    if (!this.rpc) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: runtime is not started");
     const response = await this.rpc.request({ type: "get_state" });
     if (!response.success) throw new Error(response.error ?? "PI_SUBAGENT_GET_STATE_FAILED");
     if (!this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: child extension did not authenticate");
@@ -164,9 +199,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       thinkingLevel: data?.thinkingLevel, observedAt: new Date().toISOString(),
     };
     if (agent.model && (observation.model?.provider !== agent.model.provider || observation.model.id !== agent.model.id)) throw new Error(`PI_SUBAGENT_MODEL_METADATA_MISMATCH: ${agent.agentId}`);
-    if (agent.thinkingLevel && observation.thinkingLevel !== agent.thinkingLevel) throw new Error(`PI_SUBAGENT_THINKING_METADATA_MISMATCH: ${agent.agentId}`);
     if (data?.sessionName !== childSessionName(agent.name)) throw new Error(`PI_SUBAGENT_NAME_METADATA_MISMATCH: ${agent.agentId}`);
-    this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
     return observation;
   }
   async send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }> {

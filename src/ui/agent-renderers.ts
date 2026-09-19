@@ -72,15 +72,15 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
       return lines;
     }
-    let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", read: "reading", list: "loading", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
+    let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", config: "configuring", read: "reading", list: "loading", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
     let body = "";
     if (value.error) { status = "failed"; body = textParts(value.result?.content) || agentDisplayText(data.error ?? data); }
     else if (value.result) {
       if (!Object.keys(data).length) body = textParts(value.result.content) || "No output";
-      else if (["create", "status", "resume"].includes(action)) {
+      else if (["create", "config", "status", "resume"].includes(action)) {
         status = agentStateLabel(agent.state, agent.activity);
         const model = record(agent.model);
-        const config = action === "create" ? [
+        const config = ["create", "config"].includes(action) ? [
           ...(model.id ? [`Model: ${model.provider ? `${agentDisplayText(model.provider)}/` : ""}${agentDisplayText(model.id)}`] : []),
           ...(agent.thinkingLevel ? [`Thinking: ${agentDisplayText(agent.thinkingLevel)}`] : []),
         ].join(" · ") : "";

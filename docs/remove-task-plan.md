@@ -8,7 +8,7 @@
 
 | 工具 | 合同 |
 | --- | --- |
-| agent_create({name,cwd,model?,thinking?,message?}) | 必填用途名称（不要求唯一），设置原生 session 名。省略 message 只创建 idle Agent，不启动模型回合；配置在创建时继承调用者快照，之后不可修改 |
+| agent_create({name,cwd,model?,thinking?,message?}) | 必填用途名称（不要求唯一），设置原生 session 名。省略 message 只创建 idle Agent，不启动模型回合；配置在创建时继承调用者快照，后续严格祖先可用 `agent_config` 修改后代 |
 | agent_send({agentId,text,delivery?}) | 普通工作、提问、回复、结果均为消息。默认 followUp；steer 在原生安全边界插入，不中止工具 |
 | agent_read({agentId,types?,cursor?,limit?}) | 立即返回有界、按时间排列的 user/assistant/agent_message/tool_call/tool_result/event；无 waitMs。只读自己或后代的原生历史，不读祖先私聊 |
 | agent_list({recursive?,cursor?,limit?}) | 调用者相对视图：self、直接 parent 固定头部，分页 direct children 或 descendants；含 relation、parentAgentId、name、state/activity |
@@ -17,7 +17,7 @@
 | agent_close({agentId}) | 关闭指定后代整棵子树，逐进程确认退出；保留历史 |
 | agent_resume({agentId}) | 显式重开 deliberately closed 后代，沿用 ID/session/config，不启动模型回合。closed 祖先须先重开 |
 
-移除 agent_assign、agent_cancel、task_complete；不增加 configure、compact、tools、instructions、kind、replyTo 或业务回复状态。原生自动压缩保留。
+移除 agent_assign、agent_cancel、task_complete；原始基线不增加 configure、compact、tools、instructions、kind、replyTo 或业务回复状态。`agent_config` 作为后续独立能力见 [agent-config-plan.md](agent-config-plan.md)，原生自动压缩保留。
 
 生命周期 starting/open/closing/stopped/closed/unknown 与 activity idle/generating/tool/compacting/retrying/unknown 分开。idle 不代表工作成功；进程退出不等于 deliberate close。普通 send 可懒唤醒 stopped 目标及必要祖先，unknown 不可重复 spawn。父进程死亡必须使全部后代退出，不引入 guardian/reaper。
 
@@ -47,7 +47,7 @@ Parent Agent ID: <id or null>
 ## 步骤 → 验证
 
 1. 重写 core 数据/状态及 manager：无 Task，生命周期与 activity 分离 → 确定性状态/恢复/并发/持久化失败测试。
-2. 更新桥接、RPC、root/child 八工具、身份和名称、Skill → 工具合同与 native 无模型启动/加载/读历史测试。
+2. 更新桥接、RPC、root/child 基线工具、身份和名称、Skill → 工具合同与 native 无模型启动/加载/读历史测试。
 3. 原生历史有界投影与游标 → 六种记录、追加投递更新、跨恢复游标、权限、截断和敏感内部字段排除。
 4. 更新实际模型 harness → 仅 Luna/high，最多 R/A/C 三个实际主体；双向通信、续用、恢复同 ID/session、旧格式恢复后通信、interrupt 后继续、close/resume。
 5. 重跑正常退出/root SIGKILL/中层退出/busy 退出 → 沿用 <=3 秒后代消失 oracle，观察者不手动清理后代；失败即记录并停止，不延时或加 reaper 伪造通过。

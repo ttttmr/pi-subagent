@@ -4,7 +4,7 @@
 
 为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、工作流/审批框架或权限策略。可选的 **agent profile** 只提供模型、思考强度和系统提示，是配置，不是角色或权限边界。
 
-Agent-only 与只读 TUI 已实现：类型检查及 124 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容、生命周期控制和 agent profile，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
+Agent-only 与只读 TUI 已实现：类型检查及 200 项确定性/原生无模型测试通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容、生命周期控制和 agent profile，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
 
 ## 使用
 
@@ -29,11 +29,11 @@ pi --extension . \
 
 > 用 agent_create 创建名为“README 检查”的子 Agent，cwd 指向目标目录，message 请它只读检查 README，并用 agent_send 向父 Agent 报告结果。保存返回的 agentId。
 
-## 九个工具
+## 十个工具
 
 | 工具 | 行为 |
 | --- | --- |
-| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | name 必填，不要求唯一；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照，之后不可修改 |
+| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | name 必填，不要求唯一；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照；之后只能由祖先通过 `agent_config` 修改 |
 | `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
 | `agent_send({agentId,text,delivery?})` | 工作、问题、回复、报告都用普通消息。`steer` 在接收方下一个安全边界送达；默认 `followUp` 等接收方整个回合结束，长回合会无限期推迟它。最多等 ~5s 读取确认，并报告 `readState`：`read`、`queued`（接收方忙，消息排在它的回合后）或 `unconfirmed`（接收方空闲却没冲刷） |
 | `agent_read({agentId,types?,limit?,page?,order?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。排序与翻页独立：`order` 排序合并时间线（默认 newest，页 1 从最新活动开始；oldest 按时间正序），`page` 在该序列上翻页；重新读页 1 即可看到新增条目（含投递状态更新） |
@@ -42,6 +42,7 @@ pi --extension . \
 | `agent_interrupt({agentId})` | 暂停后代的当前回合，保留进程、会话、后代与排队输入。排队消息仍可读，被中断的 Agent 之后仍能读到已发给它的内容，并接着执行那个排队回合。因为它要等子 Agent 变为 idle，所以会在队列排空后才返回；排队回合很长时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认，用 `agent_status` 查看），而不是报失败。不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
+| `agent_config({agentId,model?,thinking?})` | 修改严格后代的 model 和/或 thinking；open 立即生效，stopped 在下次唤醒时使用。至少提供一个字段，不启动模型回合。Pi 可能按目标模型能力 clamp thinking，实际回读值会被保留 |
 
 生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。当子级 settle 的回合以模型/provider 错误结束时（自动重试耗尽后的 `fetch failed` 等），父级会话会收到一条 turn-error 系统消息（带唤醒触发），包含子级 ID、错误原因和时间戳；`agent_status` 也会以 `lastTurnError` 字段暴露同一原因。设了 profile 的 Agent，`agent_status` 返回冻结的快照，`agent_list` 显示 profile 名。
 

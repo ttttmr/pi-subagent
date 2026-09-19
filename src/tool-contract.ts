@@ -12,6 +12,9 @@ export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery
 export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...pageQuery });
 export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...pageQuery });
 export const AgentIdParameters = Type.Object({ agentId: id });
+/** Tool schema for changing a strict descendant's model and/or thinking level. */
+export const AgentConfigParameters = Type.Object({ agentId: id, model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])) }, { minProperties: 2 });
+export type AgentConfigParameters = Static<typeof AgentConfigParameters>;
 export function parseModel(value: string): { provider: string; id: string } {
   const slash = value.indexOf("/");
   if (slash <= 0 || slash === value.length - 1) throw new Error("PI_SUBAGENT_MODEL_INVALID: model must be provider/id");

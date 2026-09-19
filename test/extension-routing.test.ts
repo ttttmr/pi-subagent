@@ -12,6 +12,7 @@ import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 async function setup(catalog?: AgentProfileCatalog) {
   const manager = new AgentManager(new FakeNativeStatePort({ rootSessionId: "root" }), { create: () => ({
     async start() { return { observedAt: new Date().toISOString() }; },
+    async configure(agent, input) { return { observedAt: new Date().toISOString(), model: input.model ?? agent.model, thinkingLevel: input.thinkingLevel ?? agent.thinkingLevel }; },
     async send() { return { delivered: true }; },
     async abort() { return { accepted: true, observedAt: new Date().toISOString() }; },
     async close() { return { exited: true, observedAt: new Date().toISOString() }; },
@@ -48,6 +49,18 @@ test("child lifecycle controls cannot target self, parent or sibling", async () 
     assert.equal(response.ok, false);
     assert.match(response.error!, /ACTION_FORBIDDEN/);
     assert.equal(manager.state.getAgent(agentId)?.state, "open");
+  }
+});
+
+test("child config routes only to strict descendants", async () => {
+  const { manager, request } = await setup();
+  const response = await request({ type: "child_action", requestId: "config", action: "config", agentId: "c", model: { provider: "fixture", id: "configured" }, thinkingLevel: "medium" });
+  assert.equal(response.ok, true);
+  assert.equal((manager.state.getAgent("c")?.model)?.id, "configured");
+  for (const target of ["a", "r", "s"]) {
+    const denied = await request({ type: "child_action", requestId: `config-${target}`, action: "config", agentId: target, thinkingLevel: "low" });
+    assert.equal(denied.ok, false);
+    assert.match(denied.error!, /ACTION_FORBIDDEN/);
   }
 });
 

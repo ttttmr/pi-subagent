@@ -5,7 +5,7 @@
 ## 顺序与 oracle
 
 1. 确定性测试：Agent/Message 无业务工作单元；权限、恢复不 spawn/重放、unknown fail-closed、append failure 无外部副作用、代次隔离、close/start/interrupt/suspend 竞态。
-2. 原生无模型测试：first-assistant 持久化门、owner 独占、fork 只读、child 启动配置/name、工具八接口、桥接认证与 AbortSignal、原生历史类型/游标/截断。
+2. 原生无模型测试：first-assistant 持久化门、owner 独占、fork 只读、child 启动配置/name、十工具接口（含 agent_config）、桥接认证与 AbortSignal、原生历史类型/游标/截断。
 3. 真实 R→A→C：A 创建 C 后继续直接通信，C 提问→A 回复→C 报告，普通 assistant 答案可读，无根代理转发、无 Task completion；验证实际 model/thinking/name。
 4. 恢复：原 root 正常退出、所有进程消失；重开后 list 无 spawn；send 到 C 沿用原 A/C ID/session/config，A 没有模型回合；随后 A/C 再直接通信。单独验证旧 v1 原生上下文兼容，不改旧证据。
 5. 控制：interrupt 后同一进程继续；close 整树确认退出；resume 先祖先后后代，无模型回合；fork 历史可读、mutation 被拒绝。

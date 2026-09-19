@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, workflow/approval framework, or permission policy. Optional **agent profiles** only supply a model, thinking level, and system prompt; they are configuration, not a role or permission boundary.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and 124 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and 200 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
 ## Usage
 
@@ -29,11 +29,11 @@ Example request:
 
 > Use agent_create to create a child named "README review", with cwd pointing to the target directory. In message, ask it to review the README without editing and report its findings to the parent with agent_send. Keep the returned agentId.
 
-## Nine tools
+## Ten tools
 
 | Tool | Behavior |
 | --- | --- |
-| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | `name` is always required and need not be unique; the native session name becomes `subagent: <name>`, while the registry keeps the bare name. Omit message to create an idle agent without a model call. An optional compatible profile supplies model, thinking, and system prompt. Explicit model/thinking override the profile; message is the initial task, not an override of the profile prompt. Model and thinking settings inherit a snapshot of the caller's defaults at creation and cannot change afterward. |
+| `agent_create({name,cwd,profile?,model?,thinking?,message?})` | `name` is always required and need not be unique; the native session name becomes `subagent: <name>`, while the registry keeps the bare name. Omit message to create an idle agent without a model call. An optional compatible profile supplies model, thinking, and system prompt. Explicit model/thinking override the profile; message is the initial task, not an override of the profile prompt. Model and thinking settings inherit a snapshot of the caller's defaults at creation; `agent_config` can later change them only for strict descendants. |
 | `agent_profiles({})` | Read-only metadata list of optional profiles discovered from Pi's `.pi/agents` and `.agents/agents` directories: name, description, model, thinking. Pass a listed name as `agent_create` `profile`. |
 | `agent_send({agentId,text,delivery?})` | Work, questions, replies, and reports are ordinary messages. `steer` reaches a busy recipient at its next safe boundary; the default `followUp` waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports `readState`: `read`, `queued` (recipient busy, message waits behind its turn), or `unconfirmed` (idle recipient did not flush it). |
 | `agent_read({agentId,types?,limit?,page?,order?})` | Immediately reads a page of visible native history for self or a descendant. Types: user/assistant/agent_message/tool_call/tool_result/event. Ordering and paging are independent: `order` sorts the merged timeline (newest first by default, so page 1 opens on the latest activity; oldest reads chronologically) and `page` walks it. A fresh read picks up newly appended entries and delivery updates. No wait parameter. |
@@ -42,6 +42,7 @@ Example request:
 | `agent_interrupt({agentId})` | Pauses a descendant's current turn, retaining its process, session, descendants and queued input. Queued messages stay readable, so an interrupted agent still reads what was already sent, and it then runs that queued turn. Because it waits for the child to become idle, it returns after the queue drains; a very long queued turn can outlast the RPC timeout, which is reported as `PI_SUBAGENT_ABORT_PENDING` (pause requested, completion unconfirmed; check `agent_status`) rather than as a failure. Does not undo side effects. |
 | `agent_close({agentId})` | Closes a descendant subtree, confirming each process has exited and retaining history. |
 | `agent_resume({agentId})` | Explicitly reopens a closed descendant with the same ID/session/config, without a model turn. Reopen closed ancestors first. |
+| `agent_config({agentId,model?,thinking?})` | Changes the model and/or thinking level of a strict descendant. Open agents update immediately; stopped agents use the new values on their next wake. At least one field is required; this never starts a model turn. Pi may clamp thinking to the target model's supported level, and the observed value is retained. |
 
 Lifecycle (`starting/open/closing/stopped/closed/unknown`) and activity (`idle/generating/tool/compacting/retrying/unknown`) are separate. **Idle does not mean the work succeeded.** Read ordinary assistant responses with agent_read. The coordination skill instructs children to report results or blockers to their parent with messages. When a descendant's settled turn ends with a model/provider error, the parent session receives a turn-error system message (wake-up trigger) with the child ID, error reason, and timestamp; `agent_status` also exposes the same reason as the child's `lastTurnError`. For a profiled agent, `agent_status` returns the frozen snapshot and `agent_list` shows the profile name.
 

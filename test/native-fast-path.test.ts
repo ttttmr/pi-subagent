@@ -15,12 +15,20 @@ class FakeRpc implements AgentRpc {
   exited = false;
   pid = 4242;
   getState: Promise<RpcResponse> = Promise.resolve({ type: "response", command: "get_state", success: true });
+  state: { model?: { provider: string; id: string }; thinkingLevel?: string } = {};
+  commands: RpcCommand[] = [];
   private readonly listeners = new Set<(event: RpcEvent) => void>();
   onEvent(listener: (event: RpcEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   emit(event: RpcEvent): void { for (const listener of this.listeners) listener(event); }
-  request(command: RpcCommand): Promise<RpcResponse> {
-    if (command.type === "get_state") return this.getState;
-    return Promise.resolve({ type: "response", command: command.type, success: true });
+  async request(command: RpcCommand): Promise<RpcResponse> {
+    this.commands.push(command);
+    if (command.type === "get_state") {
+      const base = await this.getState;
+      return { ...base, data: { ...(base.data as object ?? {}), ...this.state } };
+    }
+    if (command.type === "set_model") this.state.model = { provider: String(command.provider), id: String(command.modelId) };
+    if (command.type === "set_thinking_level") this.state.thinkingLevel = String(command.level);
+    return { type: "response", command: command.type, success: true };
   }
   async close(): Promise<{ code: number | null; signal: NodeJS.Signals | null }> { this.exited = true; return { code: 0, signal: null }; }
 }
@@ -59,6 +67,19 @@ async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
   const cleanup = async () => { await runtime.close(agent); client?.close(); await bridge.close(); await rm(dir, { recursive: true, force: true }); };
   return { agent, runtime, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
+
+test("native configure applies model and thinking then reads back actual state", async () => {
+  const { agent, runtime, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const model = { provider: "fixture", id: "configured" };
+    const observation = await runtime.configure!(agent, { model, thinkingLevel: "medium" });
+    assert.deepEqual(observation.model, model);
+    assert.equal(observation.thinkingLevel, "medium");
+    const rpc = (runtime as unknown as { rpc: FakeRpc }).rpc;
+    assert.deepEqual(rpc.commands.map((command) => command.type), ["get_state", "set_model", "set_thinking_level", "get_state"]);
+  } finally { await cleanup(); }
+});
 
 test("native send resolves delivered when the child ack lands inside the fast-path window", async () => {
   const { agent, runtime, message, cleanup, peer } = await setup(1_000);

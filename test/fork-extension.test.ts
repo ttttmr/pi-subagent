@@ -36,7 +36,7 @@ for (const reason of ["fork", "startup"]) {
     assert.deepEqual((listed.details as { agents: { agentId: string }[] }).agents.map((a) => a.agentId), ["a"]);
     const status = await tools.get("agent_status")!.execute("status", { agentId: "a" });
     assert.equal((status.details as { agent: { childSessionFile: string } }).agent.childSessionFile, "a.jsonl");
-    for (const name of ["agent_create", "agent_send", "agent_interrupt", "agent_close", "agent_resume"]) {
+    for (const name of ["agent_create", "agent_send", "agent_config", "agent_interrupt", "agent_close", "agent_resume"]) {
       await assert.rejects(tools.get(name)!.execute("mutation", {}), /FORK_READ_ONLY/);
     }
     await handlers.get("session_shutdown")!({ reason: "shutdown" }, ctx);

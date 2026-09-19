@@ -146,6 +146,12 @@ export interface AgentCreateInput {
   profile?: AgentProfileSnapshot;
 }
 
+/** Strict-descendant configuration request; omitted fields remain unchanged. */
+export interface AgentConfigureInput {
+  model?: { provider: string; id: string };
+  thinkingLevel?: string;
+}
+
 export interface SendInput {
   messageId?: string;
   fromAgentId: string;
@@ -156,6 +162,8 @@ export interface SendInput {
 
 export interface AgentRuntime {
   start(agent: AgentRecord): Promise<RuntimeObservation>;
+  /** Apply model/thinking changes to an already-open native runtime and read back actual values. */
+  configure?(agent: AgentRecord, input: AgentConfigureInput): Promise<RuntimeObservation>;
   /** `delivered` means queued at the recipient; `readConfirmed: false` defers the
    * read acknowledgement to the delivered lifecycle event. */
   send(agent: AgentRecord, message: MessageRecord): Promise<{ delivered: boolean; readConfirmed?: boolean; observation?: RuntimeObservation; error?: string }>;

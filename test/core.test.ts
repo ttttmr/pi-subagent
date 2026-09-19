@@ -8,15 +8,33 @@ import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 class FakeRuntime implements AgentRuntime {
   starts: string[] = [];
   sends: string[] = [];
+  configures: { model?: { provider: string; id: string }; thinkingLevel?: string }[] = [];
   receipts: OutcomeReceipt[] = [];
   deliver = true;
   readConfirmed?: boolean;
   sendError?: string;
+  startGate?: Promise<void>;
+  startEntered?: () => void;
+  configureGate?: Promise<void>;
+  configureEntered?: () => void;
   listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   emit(event: RuntimeLifecycleEvent) { for (const listener of this.listeners) listener(event); }
   async start(agent: AgentRecord) {
     this.starts.push(agent.agentId);
-    return { sessionFile: agent.childSessionFile, observedAt: new Date().toISOString() };
+    this.startEntered?.();
+    if (this.startGate) await this.startGate;
+    return {
+      sessionFile: agent.childSessionFile,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.thinkingLevel === undefined ? {} : { thinkingLevel: agent.thinkingLevel }),
+      observedAt: new Date().toISOString(),
+    };
+  }
+  async configure(agent: AgentRecord, input: { model?: { provider: string; id: string }; thinkingLevel?: string }) {
+    this.configures.push(input);
+    this.configureEntered?.();
+    if (this.configureGate) await this.configureGate;
+    return { observedAt: new Date().toISOString(), model: input.model ?? agent.model, thinkingLevel: input.thinkingLevel ?? agent.thinkingLevel };
   }
   async send(_agent: AgentRecord, message: { messageId: string }) {
     this.sends.push(message.messageId);
@@ -28,11 +46,11 @@ class FakeRuntime implements AgentRuntime {
   async abort() { return { accepted: true, observedAt: new Date().toISOString() }; }
   async close() { return { exited: true, observedAt: new Date().toISOString() }; }
 }
-function setup() {
+function setup(makeRuntime: (agentId: string) => FakeRuntime = () => new FakeRuntime()) {
   const port = new FakeNativeStatePort({ rootSessionId: "root-session" });
   const runtimes = new Map<string, FakeRuntime>();
   const manager = new AgentManager(port, { create(agent) {
-    const runtime = runtimes.get(agent.agentId) ?? new FakeRuntime();
+    const runtime = runtimes.get(agent.agentId) ?? makeRuntime(agent.agentId);
     runtimes.set(agent.agentId, runtime);
     return runtime;
   } });
@@ -40,6 +58,73 @@ function setup() {
   const create = (agentId: string, parentAgentId = "r") => manager.create({ name: agentId, agentId, parentAgentId, childSessionFile: `${agentId}.jsonl`, cwd: "/tmp" });
   return { manager, port, runtimes, create };
 }
+
+test("strict descendants can be configured while self, parent and siblings are forbidden", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a"); await create("s");
+  const model = { provider: "fixture", id: "new-model" };
+  const open = await manager.configure("r", "c", { model, thinkingLevel: "medium" });
+  assert.deepEqual(open.agent.model, model);
+  assert.equal(open.agent.thinkingLevel, "medium");
+  assert.deepEqual(open.agent.lastObservation?.model, model);
+  assert.equal(open.agent.lastObservation?.thinkingLevel, "medium");
+  assert.equal(runtimes.get("c")?.configures.length, 1);
+  manager.stop("c", "normal");
+  const stopped = await manager.configure("r", "c", { thinkingLevel: "high" });
+  assert.equal(stopped.agent.thinkingLevel, "high");
+  assert.equal(runtimes.get("c")?.configures.length, 1, "stopped config must not touch a runtime");
+  for (const target of ["r", "a", "s"]) await assert.rejects(manager.configure("a", target, { thinkingLevel: "low" }), /ACTION_FORBIDDEN/);
+});
+
+test("configuration waits for a lazy wake and is not overwritten by the old start snapshot", async () => {
+  const runtimes = new Map<string, FakeRuntime>();
+  const { manager, create } = setup((agentId) => {
+    const runtime = new FakeRuntime();
+    runtimes.set(agentId, runtime);
+    return runtime;
+  });
+  const oldModel = { provider: "fixture", id: "old-model" };
+  const newModel = { provider: "fixture", id: "new-model" };
+  await manager.create({ name: "child", agentId: "c", parentAgentId: "r", cwd: "/tmp", childSessionFile: "c.jsonl", model: oldModel, thinkingLevel: "low" });
+  manager.stop("c", "normal");
+  const runtime = runtimes.get("c")!;
+  let releaseStart!: () => void;
+  const startGate = new Promise<void>((resolve) => { releaseStart = resolve; });
+  let started!: () => void;
+  const startEntered = new Promise<void>((resolve) => { started = resolve; });
+  runtime.startGate = startGate;
+  runtime.startEntered = started;
+  const sending = manager.send({ fromAgentId: "r", toAgentId: "c", text: "wake" });
+  await startEntered;
+  const configuring = manager.configure("r", "c", { model: newModel, thinkingLevel: "high" });
+  releaseStart();
+  await sending;
+  await configuring;
+  assert.deepEqual(runtime.configures, [{ model: newModel, thinkingLevel: "high" }]);
+  assert.deepEqual(manager.state.getAgent("c")?.model, newModel);
+  assert.equal(manager.state.getAgent("c")?.thinkingLevel, "high");
+});
+
+test("configuration aborts when close wins while native configuration is pending", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const runtime = runtimes.get("a")!;
+  let releaseConfigure!: () => void;
+  const configureGate = new Promise<void>((resolve) => { releaseConfigure = resolve; });
+  let configured!: () => void;
+  const configureEntered = new Promise<void>((resolve) => { configured = resolve; });
+  runtime.configureGate = configureGate;
+  runtime.configureEntered = configured;
+  const configuring = manager.configure("r", "a", { thinkingLevel: "high" });
+  await configureEntered;
+  const closing = manager.close("a");
+  assert.equal(manager.state.getAgent("a")?.state, "closing");
+  releaseConfigure();
+  await assert.rejects(configuring, /AGENT_CLOSED/);
+  await closing;
+  assert.equal(manager.state.getAgent("a")?.state, "closed");
+  assert.equal(manager.state.getAgent("a")?.thinkingLevel, undefined);
+});
 
 test("three-level lazy message wakes the same stopped Agent and ancestor chain without ancestor input", async () => {
   const { manager, runtimes, create } = setup();

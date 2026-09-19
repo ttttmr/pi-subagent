@@ -5,7 +5,7 @@ description: "Coordinate persistent Pi child Agents using agent_create, agent_se
 
 # Agent coordination
 
-There are only Agents and Messages. An Agent is a persistent Pi session, not a unit of work. Use the runtime-provided own and parent Agent IDs; never guess them from names or message history. A message's sender is not necessarily your parent: any authorized ancestor can message you directly. Receiving such a message never changes your parent. If uncertain, call `agent_list` once and use its parent header. Names describe purpose and need not be unique.
+There are only Agents and Messages. An Agent is a persistent Pi session, not a unit of work. Use the runtime-provided own and parent Agent IDs; never guess them from names or message history. A message's sender is not necessarily your parent: any authorized ancestor can message you directly. Receiving such a message never changes your parent. If uncertain, call `agent_list` once and use its parent header. Names describe purpose and need not be unique. Configuration is mutable only through `agent_config` from a strict ancestor; self, parent, sibling, and root targets are forbidden.
 
 ## Tools
 
@@ -18,6 +18,7 @@ There are only Agents and Messages. An Agent is a persistent Pi session, not a u
 - `agent_interrupt({agentId})`: pause a descendant's current turn. Keep the Agent, its descendants, and its queued input—the recipient still reads messages that were already sent, then runs that queued turn. It waits for the child to become idle, so it returns once the queue drains; a long queued turn can outlast the RPC timeout, reported as `PI_SUBAGENT_ABORT_PENDING` (pause requested, completion unconfirmed; check `agent_status`) rather than a failure. Existing side effects are not undone.
 - `agent_close({agentId})`: close a descendant and its entire subtree. Keep history.
 - `agent_resume({agentId})`: explicitly reopen a closed descendant with the same ID, session, and configuration, without starting a model turn. Reopen closed ancestors first.
+- `agent_config({agentId,model?,thinking?})`: change the model and/or thinking level of a strict descendant (at least one field). Open agents update immediately; stopped agents use the new configuration on their next wake. It never starts a model turn. Pi may clamp thinking to the selected model's supported level; use the returned observation as authoritative.
 
 ## Simple workflow
 

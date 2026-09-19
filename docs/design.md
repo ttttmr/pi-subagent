@@ -1,6 +1,6 @@
 # Agent-only 设计
 
-状态：批准范围已实现，验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。公共接口以 [README](../README.md#八个工具) 和[批准计划](remove-task-plan.md)为准。
+状态：Agent-only 基线与 `agent_config` 已实现；验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。门狗仍未实施。公共接口以 [README](../README.md#ten-tools) 和[Agent 配置计划](agent-config-plan.md)为准。
 
 ## 架构和原生事实
 
@@ -10,9 +10,9 @@
 - `core/manager.ts`：异步投递、逐层唤醒、代次隔离、interrupt/close/resume/退出清理。
 - `native/state-store.ts`：仅经 `pi.appendEntry` 写注册表、完整 `getEntries` 恢复；不使用 active branch 回滚外部事实。
 - `native/agent-history.ts`：root 注册表 + child 原生物理历史的有界投影。
-- `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/thinking/name 验证、队列控制、事件观察与退出确认。stdin RPC 只承载 pi 原生控制动词（`get_state`/`abort`）。
+- `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/name 验证、open Agent 的 model/thinking 配置回读、队列控制、事件观察与退出确认。thinking 按 Pi 模型能力规范化，实际值回写注册表。stdin RPC 承载 Pi 原生控制动词（`get_state`/`set_model`/`set_thinking_level`/`abort`）。
 - `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。父→子的会话投递（`inbound_message`、通知、`close_request`）全部走这条数据面，不再使用扩展命令。
-- `tool-contract.ts`、`skills/agent-coordination/`：共享九工具合同与轻量工作流说明。
+- `tool-contract.ts`、`skills/agent-coordination/`：共享十工具合同与轻量工作流说明。
 
 root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
 
@@ -30,7 +30,7 @@ Agent `state`：starting/open/closing/stopped/closed/unknown。
 `activity`：idle/generating/tool/compacting/retrying/unknown。
 Message `status`：accepted/delivered/dropped/failed/unknown。
 
-创建记录先写入，再启动并验证实际配置。无初始 message 不触发模型；有初始消息按普通 send 投递。配置在创建时快照，不存在后续 configure/assign。
+创建记录先写入，再启动并验证实际 model/name；Pi clamp 后的实际 thinking 会回写记录。无初始 message 不触发模型；有初始消息按普通 send 投递。`agent_config` 只允许严格祖先修改后代：open 通过 RPC 回读，stopped 只更新注册表，均不启动模型回合。
 
 接收方最后一公里按会话合批（`core/message-box.ts`）：所有要注入本会话上下文的消息先进缓存窗，窗口从批内第一条起算（非 debounce，延迟有界），一批在一次 flush 中按序注入、只有最后一条带 triggerTurn，因此空闲接收方用同一个回合读到整批突发；满容量或 steer 立即 flush（steer 语义就是立刻到达当前回合，顺带带出已缓存消息）；单条注入失败不拖垮批内其它条目。关闭路径 dispose 后残余与后续到达一并丢弃。发送方不可见合批：ack/delivered 语义不变。
 

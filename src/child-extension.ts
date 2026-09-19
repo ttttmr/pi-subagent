@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentIdParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { MessageBox } from "./core/message-box.ts";
@@ -188,6 +188,11 @@ export default function childExtension(pi: ExtensionAPI): void {
     execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
   pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Profiles are optional.", parameters: AgentProfilesParameters,
     execute: async (_id, _params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles" }, signal) });
+  pi.registerTool({ ...agentToolRenderers("agent_config", identity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters,
+    execute: async (_id, params, signal) => {
+      if (!params.model && params.thinking === undefined) throw new Error("CONFIG_EMPTY: model or thinking is required");
+      return request({ type: "child_action", requestId: randomUUID(), action: "config", agentId: params.agentId, ...(params.model ? { model: parseModel(params.model) } : {}), ...(params.thinking === undefined ? {} : { thinkingLevel: params.thinking }) }, signal);
+    } });
   pi.registerTool({ ...agentToolRenderers("agent_read", identity), name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog. Ordering (newest first by default, oldest for chronological) and paging are independent; page 1 shows the latest activity. types filters by entry type.", parameters: AgentReadParameters,
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
   for (const action of ["status", "interrupt", "close", "resume"] as const) {

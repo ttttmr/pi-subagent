@@ -330,7 +330,7 @@ test("widget hides unregistered and standalone agents, but shows either relation
 });
 
 test("all tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
-  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume", "agent_profiles"]) {
+  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume", "agent_profiles", "agent_config"]) {
     const renderer = agentToolRenderers(name);
     for (const width of [20, 80]) {
       assertWidth(renderer.renderCall({}, theme, { expanded: false }).render(width), width);

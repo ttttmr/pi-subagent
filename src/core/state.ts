@@ -1,10 +1,10 @@
 import { randomIds, systemClock } from "./ids.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "../native/state-store.ts";
 import type {
-  AgentActivity, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
+  AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
   NativeStatePort, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
-import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES } from "./types.ts";
+import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS } from "./types.ts";
 
 export class StateError extends Error {
   constructor(readonly code: string, message: string) {
@@ -267,7 +267,28 @@ export class StateCore {
   }
 
   markStarted(agentId: string, observation: RuntimeObservation): AgentRecord {
-    return this.updateAgent(agentId, { state: "open", activity: "idle", stopReason: undefined, lastObservation: observation, closedAt: undefined });
+    const patch: Partial<AgentRecord> = { state: "open", activity: "idle", stopReason: undefined, lastObservation: observation, closedAt: undefined };
+    // Pi may clamp a requested thinking level to what the selected model supports.
+    // Persist the observed value so future respawns use the normalized configuration.
+    if (observation.model) patch.model = observation.model;
+    if (observation.thinkingLevel !== undefined) patch.thinkingLevel = observation.thinkingLevel;
+    return this.updateAgent(agentId, patch);
+  }
+  /** Persist a validated model/thinking configuration without waking the Agent. */
+  configureAgent(agentId: string, input: AgentConfigureInput, observation?: RuntimeObservation): AgentRecord {
+    this.ensureWritable();
+    if (input.model === undefined && input.thinkingLevel === undefined) throw new StateError("CONFIG_EMPTY", "model or thinkingLevel is required");
+    if (input.model !== undefined && (!objectRecord(input.model) || !validText(input.model.provider, 256) || !validText(input.model.id, 256))) {
+      throw new StateError("MODEL_INVALID", "model must contain provider and id");
+    }
+    if (input.thinkingLevel !== undefined && !AGENT_THINKING_LEVELS.includes(input.thinkingLevel)) {
+      throw new StateError("THINKING_LEVEL_INVALID", `thinkingLevel must be one of ${AGENT_THINKING_LEVELS.join(",")}`);
+    }
+    return this.updateAgent(agentId, {
+      ...(input.model === undefined ? {} : { model: { provider: input.model.provider, id: input.model.id } }),
+      ...(input.thinkingLevel === undefined ? {} : { thinkingLevel: input.thinkingLevel }),
+      ...(observation === undefined ? {} : { lastObservation: observation }),
+    });
   }
   markActivity(agentId: string, activity: AgentActivity, observation?: RuntimeObservation): AgentRecord {
     const agent = this.requireAgent(agentId);
@@ -318,6 +339,7 @@ export class StateCore {
       agent = this.requireAgent(agent.parentAgentId);
     }
   }
+  assertWritable(): void { this.ensureWritable(); }
   private ensureWritable(): void {
     const status = this.port.persistenceStatus();
     if (!status.ready) throw new StateError("PERSISTENCE_UNAVAILABLE", status.reason);

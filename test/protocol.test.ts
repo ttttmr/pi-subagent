@@ -24,6 +24,12 @@ test("bridge rejects malformed JSON shapes before routing", () => {
   assert.equal(isBridgeMessage({ type: "delivery_receipt", messageId: "m", toAgentId: "a", peerAgentId: "b", outcome: "dropped", observedAt: "t", senderName: "Root", peerName: "Worker", error: "PI_SUBAGENT_DROPPED: reader-exited" }), true);
   assert.equal(isBridgeMessage({ type: "delivery_receipt", messageId: "m", toAgentId: "a", peerAgentId: "b", outcome: "unknown", observedAt: "t" }), false);
   assert.equal(isBridgeMessage({ type: "read_receipt", messageId: "m", toAgentId: "a", readByAgentId: "b", observedAt: "t" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", model: { provider: "fixture", id: "model" } }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", thinkingLevel: "high" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", model: { provider: "fixture" } }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", thinkingLevel: "invalid" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", model: { provider: "fixture", id: "model" }, tools: [] }), false);
 });
 
 test("parent-to-child inbound frames validate their own shapes", () => {

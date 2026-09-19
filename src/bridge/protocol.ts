@@ -16,7 +16,7 @@ export type BridgeMessage =
   | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "turn_error"; toAgentId: string; childAgentId: string; childName?: string; error: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string }
-  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles"; agentId?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
+  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles" | "config"; agentId?: string; model?: { provider: string; id: string }; thinkingLevel?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
   | { type: "error"; code: string; message: string };
@@ -32,8 +32,9 @@ export function createBridgeDecoder(onMessage: (message: BridgeMessage) => void,
 export function isBridgeMessage(value: unknown): value is BridgeMessage {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
+  const textValue = (value: unknown, max = 65_536): value is string => typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= max;
   const text = (key: string, optional = false, max = 65_536): boolean =>
-    (optional && item[key] === undefined) || (typeof item[key] === "string" && (item[key] as string).length > 0 && Buffer.byteLength(item[key] as string) <= max);
+    (optional && item[key] === undefined) || textValue(item[key], max);
   const id = (key: string, optional = false): boolean => text(key, optional, 256);
   const oneOf = (key: string, values: readonly string[], optional = false): boolean =>
     (optional && item[key] === undefined) || (typeof item[key] === "string" && values.includes(item[key] as string));
@@ -66,13 +67,21 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
         (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) &&
         !("tools" in fields) && !("instructions" in fields);
     }
-    case "child_action": return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles"]) && id("agentId", item.action === "list" || item.action === "profiles") && bool("recursive", true) &&
+    case "child_action": {
+      const action = item.action;
+      const model = item.model;
+      const validModel = model === undefined || (model !== null && typeof model === "object" && !Array.isArray(model) && textValue((model as Record<string, unknown>).provider, 256) && textValue((model as Record<string, unknown>).id, 256));
+      const configFields = action === "config"
+        ? (item.model !== undefined || item.thinkingLevel !== undefined) && validModel && oneOf("thinkingLevel", ["off", "minimal", "low", "medium", "high", "xhigh", "max"], true) && !("tools" in item) && !("instructions" in item)
+        : item.model === undefined && item.thinkingLevel === undefined;
+      return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles", "config"]) && id("agentId", action === "list" || action === "profiles") && configFields && bool("recursive", true) &&
       (item.page === undefined || (typeof item.page === "number" && Number.isInteger(item.page) && item.page >= 1)) &&
       (item.order === undefined || item.order === "newest" || item.order === "oldest") &&
       (item.states === undefined || (Array.isArray(item.states) && item.states.length > 0 && item.states.every((state) => AGENT_STATES.includes(state)))) &&
       (item.excludeStates === undefined || (Array.isArray(item.excludeStates) && item.excludeStates.length > 0 && item.excludeStates.every((state) => AGENT_STATES.includes(state)))) &&
       (item.limit === undefined || (typeof item.limit === "number" && Number.isInteger(item.limit) && item.limit >= 1 && item.limit <= 100)) &&
       (item.types === undefined || (Array.isArray(item.types) && item.types.every((type) => ["user", "assistant", "agent_message", "tool_call", "tool_result", "event"].includes(type))));
+    }
     case "child_result": return id("requestId") && bool("ok") && text("error", true);
     case "close": return id("agentId") && oneOf("reason", ["normal", "parent_exit", "unknown"]);
     case "error": return id("code") && text("message");
