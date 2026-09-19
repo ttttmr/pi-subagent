@@ -32,7 +32,7 @@ Coordinator (parent) · generating
 
 仅有父级显示父级和 Self；无父无子或尚未注册时返回空行数组。只显示直属子级，不显示兄弟、孙级、消息数或 `/agents` 提示。closed 子级不显示，避免终止关系挤占活跃子级；stopped 仍显示，因为新消息可唤醒。子级按活跃优先、组内创建时间从新到旧排序；starting/closing 及 open 下的 generating/tool/compacting/retrying 为活跃，其余为非活跃，unknown 不推断为正在执行。最多五个子级，溢出另用一行 `+ N more` 显示剩余数量。外层使用带 Agents 标题的细边框，含父级、Self、溢出行和边框最多十行，保留 historical 标记。普通终端模式不拦截滚动和编辑器输入，完整列表通过 `/agents` 浏览。Self 使用 accent；仅状态文字按语义着色，名称和树线不染色。starting/closing/generating/tool/compacting 使用 accent，idle 使用 muted，retrying/stopped/unknown 使用 warning，closed 使用 dim；不以绿色表示 idle 成功。
 
-状态只显示一个：`open` 时显示 activity，否则显示生命周期。后台状态通知合并后自动刷新，不抢输入焦点，不读取 session 文件。
+状态只显示一个：`open` 时显示 activity，否则显示生命周期。行尾的 `↓N` 徽标计数该 Agent 已 accepted、尚未进入上下文的入向消息（与 `agent_status` 的 `pendingInbound` 同一口径，含 Message Box 窗口与原生队列两级）：接收方忙时用 dim 表示正常排在当前回合后（`queued`），接收方 idle 却未读时用 warning（`unconfirmed`，与 `readState` 同一分类）。后台状态通知合并后自动刷新，不抢输入焦点，不读取 session 文件。
 
 ## 二、主对话消息与工具
 
@@ -68,7 +68,7 @@ Self → Review                              accepted
 
 ### 树面板
 
-- 每行显示名称、缩进树线和状态（`open` 显示 activity，否则显示生命周期），状态按既有语义着色；selected/self 行用 accent，结构行 dim。
+- 每行显示名称、缩进树线和状态（`open` 显示 activity，否则显示生命周期），状态按既有语义着色；pending 入向消息追加 `↓N` 徽标，着色与概览同一规则；selected/self 行用 accent，结构行 dim。
 - 高度自适应内容并受终端行数约束；无匹配时显示 `No agents match the filter · f to change`，空注册表显示 `No agents`。
 - 使用注入 keybindings：`↑↓` 选择，`←→` 折叠或跳到父/子，`Enter` 打开详情，`f` 打开筛选，`Esc` 关闭。
 
@@ -78,7 +78,7 @@ Self → Review                              accepted
 
 | 区域 | 默认内容 | `e` 展开 |
 | --- | --- | --- |
-| 基础信息 | 名称与状态、ID、模型/思考/Profile、父子关系、Cwd，存在的退出原因与最近回合错误 | session 路径、创建/观察/关闭时间 |
+| 基础信息 | 名称与状态、ID、模型/思考/Profile、父子关系、Cwd、pending 入向消息（`Inbound: N queued` 或 `N unconfirmed`），存在的退出原因与最近回合错误 | session 路径、创建/观察/关闭时间 |
 | 对话列表 | 合并时间线中的 user/assistant、工具调用/结果、事件、协调消息 | 工具 payload、历史时间及消息技术信息 |
 
 不显示 `Parent: none`、`Children: none`、`Stop reason: none` 等空字段。

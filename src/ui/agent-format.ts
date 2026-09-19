@@ -1,6 +1,6 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { AgentRecord } from "../core/types.ts";
+import { BUSY_ACTIVITIES, type AgentRecord } from "../core/types.ts";
 
 /** Remove terminal control sequences from untrusted agent names, messages and tool output. */
 export function agentDisplayText(value: unknown): string {
@@ -22,6 +22,14 @@ export function agentStateColor(state: unknown, activity?: unknown): "accent" | 
   if (agentActive(state, activity) && label !== "retrying") return "accent";
   if (["retrying", "stopped", "unknown"].includes(label)) return "warning";
   return label === "idle" ? "muted" : "dim";
+}
+/**
+ * Classify pending inbound like readState: a busy recipient queues messages behind its
+ * current turn, while an idle one should have flushed them, which is worth flagging.
+ */
+export function agentInboundQueue(agent: Pick<AgentRecord, "activity">, pending: number): "queued" | "unconfirmed" | undefined {
+  if (pending <= 0) return undefined;
+  return BUSY_ACTIVITIES.includes(agent.activity) ? "queued" : "unconfirmed";
 }
 /** Collision-safe short IDs are derived from this snapshot, with full IDs retained in details. */
 export function agentShortIds(agents: readonly Pick<AgentRecord, "agentId">[]): Map<string, string> {
@@ -59,7 +67,7 @@ export function agentLabels(agents: readonly Pick<AgentRecord, "agentId" | "name
   return new Map(agents.map((agent) => [agent.agentId, agent.agentId === selfId ? "Self" : agentDisplayName(agent, collisions)]));
 }
 /** Compact widget projects immediate relations and overflow count, never session files. */
-export function agentWidgetLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme?: Theme): string[] {
+export function agentWidgetLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme?: Theme, pending?: (agentId: string) => number): string[] {
   const self = agents.find((agent) => agent.agentId === selfId);
   if (!self) return [];
   // Closed children are terminal relations; hiding them keeps live rows inside the five-child budget.
@@ -68,12 +76,20 @@ export function agentWidgetLines(agents: AgentRecord[], selfId: string, historic
   const parent = agents.find((agent) => agent.agentId === self.parentAgentId);
   const labels = agentLabels(agents, selfId);
   const color = (role: "accent" | "muted" | "dim" | "warning", text: string) => theme ? theme.fg(role, text) : text;
+  // Accepted inbound stays queued behind a busy turn; an idle recipient is overdue.
+  const inbound = (agent: AgentRecord): { count: number; role: "dim" | "warning" } | undefined => {
+    const count = pending?.(agent.agentId) ?? 0;
+    const queue = agentInboundQueue(agent, count);
+    return queue ? { count, role: queue === "queued" ? "dim" : "warning" } : undefined;
+  };
   const row = (agent: AgentRecord, prefix: string, relation = "") => {
     const status = agentStateLabel(agent.state, agent.activity);
-    const suffix = `${relation} · ${status}`;
-    return `${prefix}${agentClipLine(labels.get(agent.agentId)!, Math.max(1, width - visibleWidth(prefix + suffix)))}${relation} · ${color(agentStateColor(agent.state, agent.activity), status)}`;
+    const box = inbound(agent);
+    const suffix = `${relation} · ${status}${box ? ` · ↓${box.count}` : ""}`;
+    return `${prefix}${agentClipLine(labels.get(agent.agentId)!, Math.max(1, width - visibleWidth(prefix + suffix)))}${relation} · ${color(agentStateColor(agent.state, agent.activity), status)}${box ? ` · ${color(box.role, `↓${box.count}`)}` : ""}`;
   };
-  const selfLabel = color("accent", "Self");
+  const selfBox = inbound(self);
+  const selfLabel = color("accent", "Self") + (selfBox ? ` · ${color(selfBox.role, `↓${selfBox.count}`)}` : "");
   const lines = parent ? [row(parent, "", " (parent)"), `└─ ${selfLabel}`] : [self.parentAgentId ? `Parent · ${color("warning", "unknown")}` : selfLabel];
   if (self.parentAgentId && !parent) lines.push(`└─ ${selfLabel}`);
   if (historical) lines[0] += " · historical";
@@ -84,10 +100,10 @@ export function agentWidgetLines(agents: AgentRecord[], selfId: string, historic
 }
 
 /** Frame the live agent overview separately from transcript cards; empty widgets stay hidden. */
-export function agentWidgetCardLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme: Theme): string[] {
-  if (width < 12) return agentWidgetLines(agents, selfId, historical, width, theme);
+export function agentWidgetCardLines(agents: AgentRecord[], selfId: string, historical: boolean, width: number, theme: Theme, pending?: (agentId: string) => number): string[] {
+  if (width < 12) return agentWidgetLines(agents, selfId, historical, width, theme, pending);
   const innerWidth = width - 4;
-  const lines = agentWidgetLines(agents, selfId, historical, innerWidth, theme);
+  const lines = agentWidgetLines(agents, selfId, historical, innerWidth, theme, pending);
   if (!lines.length) return [];
   const edge = (text: string) => theme.fg("borderMuted", text);
   const title = " Agents ";

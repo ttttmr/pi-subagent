@@ -60,7 +60,7 @@ frontmatter 用 `name`（必填）、`description`、`model`、`thinking`，body
 
 ## TUI 查看
 
-TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。活跃子级（starting、generating、tool、compacting、retrying、closing）排在前面，其余排在后面；组内按创建时间从新到旧排列。概览使用带 `Agents` 标题的边框，与历史对话分隔。最多展示五个子级，超出显示 `+ N more`，含父级、Self 和边框最多十行。closed 子级不显示，避免已结束的节点挤占活跃子级的名额；stopped 仍显示，因为新消息可以唤醒它。不拦截编辑器按键或终端滚动，完整列表通过 `/agents` 浏览。来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景，与工具卡片保持相同内边距；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
+TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。活跃子级（starting、generating、tool、compacting、retrying、closing）排在前面，其余排在后面；组内按创建时间从新到旧排列。概览使用带 `Agents` 标题的边框，与历史对话分隔。最多展示五个子级，超出显示 `+ N more`，含父级、Self 和边框最多十行。closed 子级不显示，避免已结束的节点挤占活跃子级的名额；stopped 仍显示，因为新消息可以唤醒它。行尾的 `↓N` 徽标计数已 accepted、尚未进入该 Agent 上下文的入向消息（与 `agent_status` 的 `pendingInbound` 同一口径，含 Message Box 窗口与原生队列两级）：接收方忙时显示 dim，表示正常排在当前回合后；接收方 idle 却未读时显示 warning，表示读取已超时。`/agents` 树行使用同一徽标，详情面板头部写明 `Inbound: N queued` 或 `Inbound: N unconfirmed`。不拦截编辑器按键或终端滚动，完整列表通过 `/agents` 浏览。来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景，与工具卡片保持相同内边距；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
 
 输入 `/agents` 打开只读关系树。每行显示一个当前状态；`↑↓` 选择，`←→` 折叠或在父子间移动，`f` 打开状态筛选，`Esc` 关闭。按 `Enter` 会在树之上叠加详情面板：
 

@@ -204,6 +204,47 @@ test("widget colors only Self and status text according to execution semantics",
   assert.deepEqual(colors, [["accent", "Self"], ["dim", "closed"]]);
 });
 
+test("widget, tree and detail mark pending inbound with read-state colors", () => {
+  const { state, child } = fixture();
+  child("busy", "root_test", "Busy"); child("idle", "root_test", "Idle");
+  state.markStarted("busy", { observedAt: "now" }); state.markStarted("idle", { observedAt: "now" });
+  state.markActivity("busy", "tool");
+  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "busy", text: "one" });
+  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "busy", text: "two" });
+  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "idle", text: "ping" });
+  state.acceptMessage({ fromAgentId: "busy", toAgentId: "root_test", text: "report" });
+  const pending = (agentId: string) => state.countInbound(agentId, "accepted");
+  // Self is idle with one unread report, so its badge is the unconfirmed warning;
+  // a busy child queues normally in dim, an idle child flags warning.
+  const colors: [string, string][] = [];
+  const coloredTheme = { fg: (role: string, text: string) => { colors.push([role, text]); return text; } } as Theme;
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 100, coloredTheme, pending),
+    ["Self · ↓1", "├─ Busy · tool · ↓2", "└─ Idle · idle · ↓1"]);
+  assert.deepEqual(colors, [["accent", "Self"], ["warning", "↓1"], ["accent", "tool"], ["dim", "↓2"], ["muted", "idle"], ["warning", "↓1"]]);
+  for (const width of [20, 40]) assertWidth(agentWidgetCardLines(state.getAgents(), "root_test", false, width, theme, pending), width);
+  // Delivered inbound drops the badge; an idle Self with nothing pending stays bare.
+  for (const message of state.getMessages()) state.markMessageDelivery(message.messageId, "delivered");
+  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 100, theme, pending), ["Self", "├─ Busy · tool", "└─ Idle · idle"]);
+});
+
+test("tree rows and detail info report pending inbound", () => {
+  const { state, child } = fixture();
+  child("a", "root_test", "Worker"); state.markStarted("a", { observedAt: "now" }); state.markActivity("a", "tool");
+  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "a", text: "queued task" });
+  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "a", text: "queued task 2" });
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS);
+  const view = new AgentViewer(state, "root_test", false, theme, keys, () => {}, () => 30, () => {}, () => {});
+  assert.match(view.render(80).join("\n"), /Worker · tool · ↓2/);
+  view.dispose();
+  const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 30, () => {});
+  assert.match(detail.render(80).join("\n"), /Inbound: 2 queued/);
+  detail.dispose();
+  state.markActivity("a", "idle");
+  const waiting = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 30, () => {});
+  assert.match(waiting.render(80).join("\n"), /Inbound: 2 unconfirmed/);
+  waiting.dispose();
+});
+
 test("widget stays bounded for CJK, large trees, hidden closed versus shown stopped and unpersisted states", () => {
   const { state, child } = fixture();
   child("a"); child("b", "a", "Retired grandchild"); child("c", "root_test", "Retired worker");

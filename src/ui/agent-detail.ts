@@ -4,7 +4,7 @@ import { visibleWidth, type Component } from "@earendil-works/pi-tui";
 import type { StateCore } from "../core/state.ts";
 import type { AgentReadType, AgentRecord } from "../core/types.ts";
 import { readAgentHistory } from "../native/agent-history.ts";
-import { agentActive, agentClipLine, agentContentLines, agentDisplayText, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
+import { agentActive, agentClipLine, agentContentLines, agentDisplayText, agentInboundQueue, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
 import { agentHistoryItemComponent } from "./agent-history-view.ts";
 
 type HistoryPage = ReturnType<typeof readAgentHistory>;
@@ -274,12 +274,16 @@ export class AgentDetail implements Component {
       agent.parentAgentId ? `Parent: ${label(agent.parentAgentId)}` : "",
       children.length ? `Children: ${children.map((child) => label(child.agentId)).join(", ")}` : "",
     ].filter(Boolean).join(" · ");
+    // Same read-state split as the tree badge: queued behind a busy turn, unconfirmed while idle.
+    const pendingInbound = this.state.countInbound(agent.agentId, "accepted");
+    const inboundQueue = agentInboundQueue(agent, pendingInbound);
     return [
       `${this.theme.fg("accent", agentClipLine(agentDisplayText(labels.get(agent.agentId) ?? agent.name), Math.max(1, width - state.length - 2)))} ${this.theme.fg(agentStateColor(agent.state, agent.activity), `· ${state}`)}`,
       agentClipLine(`ID: ${agentDisplayText(agent.agentId)}`, width),
       ...(config ? [agentClipLine(config, width)] : []),
       ...(relations ? [agentClipLine(relations, width)] : []),
       agentClipLine(`Cwd: ${agentDisplayText(agent.cwd)}`, width),
+      ...(inboundQueue ? [this.theme.fg(inboundQueue === "queued" ? "dim" : "warning", agentClipLine(`Inbound: ${pendingInbound} ${inboundQueue}`, width))] : []),
       ...(agent.stopReason ? [agentClipLine(`Stop reason: ${agentDisplayText(agent.stopReason)}`, width)] : []),
       ...(agent.lastTurnError ? [agentClipLine(`Last turn error: ${agentDisplayText(agent.lastTurnError.error)} (${agentDisplayText(agent.lastTurnError.observedAt)})`, width)] : []),
       ...(this.expanded ? [

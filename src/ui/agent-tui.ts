@@ -50,7 +50,7 @@ export class AgentTuiController {
     let redraw: (() => void) | undefined;
     ctx.ui.setWidget("pi-subagent", (tui, theme) => {
       redraw = () => tui.requestRender();
-      return { invalidate() {}, render: (width: number) => agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme) };
+      return { invalidate() {}, render: (width: number) => agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme, (agentId) => state?.countInbound(agentId, "accepted") ?? 0) };
     });
     this.unsubscribe = state?.subscribe(() => {
       if (this.timer) return;

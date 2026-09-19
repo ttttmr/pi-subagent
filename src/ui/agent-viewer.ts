@@ -2,7 +2,7 @@ import { getSettingsListTheme, type KeybindingsManager, type Theme } from "@eare
 import { SettingsList, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import type { StateCore } from "../core/state.ts";
 import { AGENT_STATES, type AgentRecord } from "../core/types.ts";
-import { agentClipLine, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
+import { agentClipLine, agentInboundQueue, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
 import { AGENT_FILTER_MODES, agentFilterLabel, agentFilterMode, agentFilterSelection, agentFilterSet, agentTreeRows, type AgentFilter, type AgentFilterMode, type AgentTreeRow } from "./agent-filter.ts";
 
 /**
@@ -89,7 +89,11 @@ export class AgentViewer implements Component {
         const prefix = `${agent.agentId === this.selectedId ? "›" : " "}${"  ".repeat(Math.min(depth, 6))}${this.collapsed.has(agent.agentId) ? "+" : depth ? "└" : "·"} `;
         const state = agentStateLabel(agent.state, agent.activity);
         const suffix = ` · ${state}`;
-        const text = `${prefix}${agentClipLine(labels.get(agent.agentId)!, Math.max(4, width - visibleWidth(prefix + suffix)))}${this.theme.fg(agentStateColor(agent.state, agent.activity), suffix)}`;
+        // Accepted inbound stays queued behind a busy turn; an idle recipient is overdue.
+        const pending = this.state.countInbound(agent.agentId, "accepted");
+        const queue = agentInboundQueue(agent, pending);
+        const badge = queue === undefined ? "" : ` · ↓${pending}`;
+        const text = `${prefix}${agentClipLine(labels.get(agent.agentId)!, Math.max(4, width - visibleWidth(prefix + suffix + badge)))}${this.theme.fg(agentStateColor(agent.state, agent.activity), suffix)}${badge ? this.theme.fg(queue === "queued" ? "dim" : "warning", badge) : ""}`;
         const line = agentClipLine(text, width);
         // Structural rows are non-matching context that only exists to keep a match reachable.
         return agent.agentId === this.selectedId || agent.agentId === this.selfId ? this.theme.fg("accent", line) : structural ? this.theme.fg("dim", line) : line;
