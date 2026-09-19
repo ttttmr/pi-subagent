@@ -108,6 +108,8 @@ export default function rootExtension(pi: ExtensionAPI): void {
   let manager: AgentManager | undefined;
   let bridge: BridgeServer | undefined;
   let owner: RootOwnerLock | undefined;
+  /** Why session_start left the runtime unbuilt; surfaced inside SESSION_NOT_STARTED. */
+  let startupError: unknown;
   let rootRuntime: RootRuntime | undefined;
   let profileCatalog: AgentProfileCatalog | undefined;
   let rootAgentId = "";
@@ -118,7 +120,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   process.on("exit", () => owner?.release());
   const requireRuntime = (readOnly = false) => {
     if (readOnlyFork && !readOnly) throw new Error("PI_SUBAGENT_FORK_READ_ONLY: fork is historical and cannot own a tree");
-    if (!context || !manager) throw new Error("PI_SUBAGENT_SESSION_NOT_STARTED");
+    if (!context || !manager) throw new Error(`PI_SUBAGENT_SESSION_NOT_STARTED${startupError ? `: ${startupError instanceof Error ? startupError.message : String(startupError)}` : ""}`);
     manager.assertHealthy(); return { ctx: context, manager };
   };
   const ensureRoot = (ctx: ExtensionContext, current: AgentManager): AgentRecord => {
@@ -142,6 +144,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   };
   pi.on("session_start", async (event, ctx) => {
     if (context || owner || bridge) await shutdown();
+    startupError = undefined;
     context = ctx;
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
     const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
@@ -151,6 +154,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     // A child session opened directly (pi -c / --resume) has no child env and no registry.
     // Taking it over would put a second writer on the same native session file.
     if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
+      startupError = new Error("PI_SUBAGENT_CHILD_SESSION_OPENED: this is a subagent session; resume the root session to coordinate agents");
       ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
       agentTui.attach(ctx, undefined, "", false); return;
     }
@@ -160,7 +164,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       agentTui.attach(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) { agentTui.attach(ctx, undefined, "", false); return; }
+    if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); agentTui.attach(ctx, undefined, "", false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
@@ -183,7 +187,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       agentTui.attach(ctx, manager.state, rootAgentId, false);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
       bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog).catch(() => { /* peer may exit during request */ }); });
-    } catch (error) { await shutdown().catch(() => {}); throw error; }
+    } catch (error) { startupError = error; await shutdown().catch(() => {}); throw error; }
   });
   pi.on("before_agent_start", (event) => rootAgentId ? ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }) : undefined);
   pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));

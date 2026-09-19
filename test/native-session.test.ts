@@ -100,7 +100,7 @@ test("a session whose header has parentSession is not taken over as a new tree",
     assert.equal(existsSync(`${path}.pi-subagent-owner`), false);
     assert.equal(existsSync(join(tmpdir(), "pi-subagent", `${sessionId}.sock`)), false);
     for (const name of ["agent_create", "agent_send", "agent_list", "agent_status"]) {
-      await assert.rejects(tools.get(name)!.execute("guard-test", { agentId: sessionId }), /PI_SUBAGENT_SESSION_NOT_STARTED/);
+      await assert.rejects(tools.get(name)!.execute("guard-test", { agentId: sessionId }), /PI_SUBAGENT_SESSION_NOT_STARTED: PI_SUBAGENT_CHILD_SESSION_OPENED/);
     }
     await handlers.get("session_shutdown")!({}, ctx);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -143,5 +143,43 @@ test("agent_create gives the child Pi's session id and links its header to the p
     // A nested child links to its direct parent's session, not the root session.
     const nested = await createChild(manager, ctx, agent.agentId, { name: "Sub review", cwd: childCwd });
     assert.equal((JSON.parse(firstLine(nested.agent.childSessionFile)) as Record<string, unknown>).parentSession, agent.childSessionFile);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** When a second process loses the owner race, the tool error names the underlying cause. */
+test("a session that loses the owner race reports the conflict inside SESSION_NOT_STARTED", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-subagent-conflict-"));
+  const path = join(dir, "root.jsonl");
+  try {
+    const sessionId = "conflict-session";
+    // A marker naming this live process makes acquire judge it non-stale and fail.
+    const { getProcessIdentity } = await import("../src/lifecycle/process-identity.ts");
+    writeFileSync(`${path}.pi-subagent-owner`, JSON.stringify({ pid: process.pid, rootSessionId: sessionId, connectionId: "another-owner", pidIdentity: getProcessIdentity(process.pid) }));
+    const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>();
+    const tools = new Map<string, { execute(id: string, params: Record<string, unknown>): Promise<unknown> }>();
+    rootExtension({
+      registerCommand() {},
+      registerMessageRenderer() {},
+      on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void>) { handlers.set(name, handler); },
+      registerTool(tool: { name: string; execute(id: string, params: Record<string, unknown>): Promise<unknown> }) { tools.set(tool.name, tool); },
+      appendEntry() {},
+    } as unknown as ExtensionAPI);
+    const ctx = {
+      cwd: dir,
+      mode: "rpc",
+      ui: { notify() {} },
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getSessionFile: () => path,
+        getEntries: () => port.readEntries(),
+        getHeader: () => ({ type: "session", id: sessionId, timestamp: "t", cwd: dir }),
+      },
+    } as unknown as ExtensionContext;
+    await assert.rejects(handlers.get("session_start")!({ reason: "startup" }, ctx), /ROOT_OWNER_CONFLICT/);
+    await assert.rejects(
+      tools.get("agent_send")!.execute("conflict-test", { agentId: sessionId, text: "hi" }),
+      /PI_SUBAGENT_SESSION_NOT_STARTED: ROOT_OWNER_CONFLICT/,
+    );
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
