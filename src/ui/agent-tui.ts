@@ -49,8 +49,19 @@ export class AgentTuiController {
     this.context = ctx; this.state = state; this.selfId = selfId; this.historical = historical;
     let redraw: (() => void) | undefined;
     ctx.ui.setWidget("pi-subagent", (tui, theme) => {
-      redraw = () => tui.requestRender();
-      return { invalidate() {}, render: (width: number) => agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme, (agentId) => state?.countInbound(agentId, "accepted") ?? 0) };
+      let lines: string[] | undefined;
+      let linesWidth = -1;
+      // Registry writes clear the cache through the same path that asks for a frame.
+      redraw = () => { lines = undefined; linesWidth = -1; tui.requestRender(); };
+      return {
+        invalidate() { lines = undefined; linesWidth = -1; },
+        render: (width: number) => {
+          if (lines !== undefined && linesWidth === width) return lines;
+          lines = agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme, (agentId) => state?.countInbound(agentId, "accepted") ?? 0);
+          linesWidth = width;
+          return lines;
+        },
+      };
     });
     this.unsubscribe = state?.subscribe(() => {
       if (this.timer) return;

@@ -2,13 +2,27 @@ import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
-import { DELIVERY_RECEIPT_TYPE, TURN_ERROR_TYPE } from "../core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
   return typeof content === "string" ? content : Array.isArray(content) ? content.map(record).filter((part) => part.type === "text").map((part) => String(part.text ?? "")).join("\n") : "";
 }
 type Identity = { selfId: string; agents: { agentId: string; name: string }[] };
+
+/** Output is frame-stable between invalidations; recompute only on invalidate() or width change. */
+function cachedLinesComponent(render: (width: number) => string[]): Component {
+  let lines: string[] | undefined;
+  let linesWidth = -1;
+  return {
+    invalidate() { lines = undefined; linesWidth = -1; },
+    render(width) {
+      if (lines !== undefined && linesWidth === width) return lines;
+      lines = render(width); linesWidth = width;
+      return lines;
+    },
+  };
+}
 type Snapshot = { agents?: Identity["agents"]; args?: Record<string, unknown>; labels?: Map<string, string>; selfId?: string; result?: { content: unknown; details?: unknown }; error?: boolean; partial?: boolean };
 type RenderContext = { expanded?: boolean; isError?: boolean; state?: Record<string, unknown> };
 function messageView(data: Record<string, unknown>): AgentMessageView {
@@ -42,7 +56,10 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
     if (context.state) context.state.agentSnapshot = value;
     return value;
   };
-  const component = (value: Snapshot, expanded: boolean, theme: Theme): Component => ({ invalidate() {}, render(width) {
+  const component = (value: Snapshot, expanded: boolean, theme: Theme): Component => {
+    let cachedLines: string[] | undefined;
+    let cachedWidth = -1;
+    return { invalidate() { cachedLines = undefined; cachedWidth = -1; }, render(width) {
     const args = value.args ?? {}, data = record(value.result?.details), agent = record(data.agent ?? data);
     // Reload rebuilds tool components before session_start hydrates the registry.
     // Fill unresolved identities on render; never overwrite a known label or receipt.
@@ -55,6 +72,13 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       for (const [id, label] of recovered) if (!value.labels.has(id)) value.labels.set(id, label);
       if (value.selfId) value.labels.set(value.selfId, "Self");
     }
+    const hasResult = value.result !== undefined;
+    if (cachedLines !== undefined && cachedWidth === width) return cachedLines;
+    // In-flight output may be replaced by the result, but a settled render is stable.
+    const done = (lines: string[]): string[] => {
+      if (value.selfId && !unresolved && hasResult) { cachedLines = lines; cachedWidth = width; }
+      return lines;
+    };
     const labels = new Map(value.labels);
     const label = (id: unknown, fallback?: unknown) => labels.get(String(id)) ?? agentDisplayText(fallback ?? id ?? "Agent");
     const closedAgent = action === "close" && Array.isArray(data.agents) && data.agents.length === 1 ? record(data.agents[0]) : {};
@@ -70,7 +94,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       else if (readState === "unconfirmed") lines.push(...agentContentLines(theme.fg("warning", "Accepted but unread by an idle recipient; inspect before resending."), width));
       if (value.result && !Object.keys(data).length && !value.error) lines.push(...agentContentLines(agentDisplayText(textParts(value.result.content)), width));
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
-      return lines;
+      return value.selfId && !unresolved ? done(lines) : lines;
     }
     let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", config: "configuring", read: "reading", list: "loading", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
     let body = "";
@@ -111,8 +135,9 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
     const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
     if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with page"), width));
     if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));
-    return lines;
-  } });
+    return done(lines);
+    } };
+  };
   return {
     renderCall(args: object, theme: Theme, context: RenderContext): Component {
       const value = snapshot(context); value.args = args as Record<string, unknown>;
@@ -136,6 +161,7 @@ export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
   registerAgentMessageRenderer(pi);
   registerDeliveryReceiptRenderer(pi);
   registerTurnErrorRenderer(pi);
+  registerRuntimeFaultRenderer(pi);
 }
 
 /** Turn-end error notifications share the arrival card frame; identifiers and the reason only. */
@@ -149,7 +175,24 @@ export function registerTurnErrorRenderer(pi: ExtensionAPI): void {
     const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} turn ended with an error`, error: `${error} · ${observedAt}` });
     const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
-    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
+    return card;
+  });
+}
+
+/** Runtime faults share the incoming-arrival card frame while preserving the deterministic code and phase. */
+export function registerRuntimeFaultRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer(RUNTIME_FAULT_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const childAgentId = String(details.childAgentId ?? "unknown agent");
+    const code = String(details.code ?? "RUNTIME_FAULT");
+    const phase = String(details.phase ?? "unknown");
+    const fault = String(details.message ?? "no reason recorded");
+    const observedAt = String(details.observedAt ?? "");
+    const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} runtime fault · ${code} [${phase}]`, error: `${fault} · ${observedAt}` });
+    const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
     return card;
   });
 }
@@ -172,7 +215,7 @@ export function registerDeliveryReceiptRenderer(pi: ExtensionAPI): void {
       { agentId: toAgentId, name: String(details.peerName ?? toAgentId) },
     ], fromAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
-    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
     return card;
   });
 }
@@ -186,7 +229,7 @@ export function registerAgentMessageRenderer(pi: ExtensionAPI): void {
     const labels = agentLabels([{ agentId: view.fromAgentId, name: String(details.fromAgentName ?? "Agent") }, { agentId: view.toAgentId, name: String(details.toAgentName ?? "Self") }], view.toAgentId);
     // Pi's custom renderer replaces its default box, unlike tool renderers.
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
-    card.addChild({ invalidate() {}, render: (width) => agentMessageLines(view, labels, options.expanded, width, theme) });
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
     return card;
   });
 }
