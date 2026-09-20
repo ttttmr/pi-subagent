@@ -15,9 +15,20 @@ export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "u
  * has not flushed it, which is worth investigating rather than waiting on.
  */
 export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
-/** A stored message plus the read explanation; the record itself is unchanged. */
-/** The caller just wrote the body; echoing `text` back would only repeat up to 64 KiB. */
-export type SendResult = Omit<MessageRecord, "text"> & { readState: ReadState };
+/** A send receipt carries what the caller cannot already know: the echoed text,
+ * unchanged bookkeeping timestamps and future marker fields are omitted. */
+export interface SendResult {
+  messageId: string;
+  fromAgentId: string;
+  toAgentId: string;
+  delivery: MessageDelivery;
+  status: MessageStatus;
+  readState: ReadState;
+  createdAt: string;
+  error?: string;
+  doneWithinMs?: number;
+  readAt?: string;
+}
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 
 /** Bounds for the optional profile snapshot; profiles are config, not a permission boundary. */

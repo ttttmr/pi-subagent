@@ -25,6 +25,27 @@ export function boundedAgent(agent: AgentRecord): AgentRecord {
   return agent.profile ? { ...agent, profile: { name: agent.profile.name } } : agent;
 }
 
+/**
+ * Action receipts confirm an outcome; they are not the record dump. Plumbing
+ * fields (rootSessionId, childSessionFile, lastObservation, timestamps) stay on
+ * `agent_status`, the designated detail view — while recent failure evidence
+ * rides along, so closing or resuming a faulted agent never forces a status
+ * call just to learn why it ended.
+ */
+export function agentActionView(agent: AgentRecord) {
+  return {
+    agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId,
+    state: agent.state, activity: agent.activity, ...(agent.profile ? { profile: agent.profile.name } : {}),
+    cwd: agent.cwd,
+    ...(agent.model ? { model: agent.model } : {}),
+    ...(agent.thinkingLevel !== undefined ? { thinkingLevel: agent.thinkingLevel } : {}),
+    ...(agent.stopReason ? { stopReason: agent.stopReason } : {}),
+    ...(agent.closedAt ? { closedAt: agent.closedAt } : {}),
+    ...(agent.lastTurnError ? { lastTurnError: agent.lastTurnError } : {}),
+    ...(agent.lastRuntimeFault ? { lastRuntimeFault: agent.lastRuntimeFault } : {}),
+  };
+}
+
 export function agentQueryLimit(options: QueryOptions): number {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new StateError("QUERY_LIMIT_INVALID", "limit must be 1..100");

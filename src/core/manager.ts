@@ -130,8 +130,13 @@ export class AgentManager {
       ? this.markDelivered(message.messageId, result.observation?.observedAt)
       : this.state.markMessageDelivery(message.messageId, status, result.error);
     if (stored.status === "failed" || stored.status === "dropped") this.deadlines.disarm(stored.messageId);
-    const { text: _echo, ...view } = stored;
-    return { ...view, readState: this.readState(stored) };
+    return {
+      messageId: stored.messageId, fromAgentId: stored.fromAgentId, toAgentId: stored.toAgentId,
+      delivery: stored.delivery, status: stored.status, readState: this.readState(stored), createdAt: stored.createdAt,
+      ...(stored.error ? { error: stored.error } : {}),
+      ...(stored.doneWithinMs !== undefined ? { doneWithinMs: stored.doneWithinMs } : {}),
+      ...(stored.readAt ? { readAt: stored.readAt } : {}),
+    };
   }
 
   /**

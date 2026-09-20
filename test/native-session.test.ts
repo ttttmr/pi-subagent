@@ -133,16 +133,22 @@ test("agent_create gives the child Pi's session id and links its header to the p
     } } as unknown as ExtensionContext;
 
     const { agent } = await createChild(manager, ctx, "root-session", { name: "Review", cwd: childCwd });
-    const header = JSON.parse(firstLine(agent.childSessionFile)) as Record<string, unknown>;
+    // The receipt is a compact view; session linkage is verified on the record.
+    const record = manager.state.getAgent(agent.agentId)!;
+    const header = JSON.parse(firstLine(record.childSessionFile)) as Record<string, unknown>;
     assert.equal(header.type, "session");
     assert.equal(header.id, agent.agentId);
     assert.equal(header.parentSession, rootSessionFile);
     assert.equal(header.cwd, resolve(childCwd));
-    assert.equal(basename(agent.childSessionFile).endsWith(`_${agent.agentId}.jsonl`), true);
+    assert.equal(basename(record.childSessionFile).endsWith(`_${agent.agentId}.jsonl`), true);
 
     // A nested child links to its direct parent's session, not the root session.
     const nested = await createChild(manager, ctx, agent.agentId, { name: "Sub review", cwd: childCwd });
-    assert.equal((JSON.parse(firstLine(nested.agent.childSessionFile)) as Record<string, unknown>).parentSession, agent.childSessionFile);
+    assert.equal((JSON.parse(firstLine(manager.state.getAgent(nested.agent.agentId)!.childSessionFile)) as Record<string, unknown>).parentSession, record.childSessionFile);
+
+    // An omitted cwd inherits the creating agent's own working directory.
+    const inherited = await createChild(manager, ctx, agent.agentId, { name: "Inherit" });
+    assert.equal(manager.state.getAgent(inherited.agent.agentId)?.cwd, resolve(childCwd));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

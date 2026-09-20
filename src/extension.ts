@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { BridgeServer } from "./bridge/server.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
-import { StateError, boundedAgent } from "./core/state.ts";
+import { StateError, agentActionView } from "./core/state.ts";
 import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
@@ -277,7 +277,7 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
     throw error;
   }
   const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText, ...(doneWithinMs === undefined ? {} : { doneWithinMs }) });
-  return { agent: boundedAgent(created.agent), message };
+  return { agent: agentActionView(created.agent), message };
 }
 
 async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>, catalog?: AgentProfileCatalog) {
@@ -294,11 +294,13 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
   if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
   if (message.action === "status" && manager.state.getAgent(callerId)?.parentAgentId === targetId) return manager.state.agentSummary(target);
   if (message.action === "config") {
+    // The persisted record already carries the runtime-normalized values, so the
+    // observation would only repeat them.
     const result = await manager.configure(callerId, targetId, {
       ...(message.model ? { model: message.model } : {}),
       ...(message.thinkingLevel === undefined ? {} : { thinkingLevel: message.thinkingLevel }),
     });
-    return { ...result, agent: boundedAgent(result.agent) };
+    return { agent: agentActionView(result.agent) };
   }
   if (callerId !== targetId && !manager.state.isAncestor(callerId, targetId)) throw new StateError("ACTION_FORBIDDEN", "target must be self or descendant");
   switch (message.action) {
@@ -306,9 +308,9 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
     case "status": return manager.state.agentStatus(targetId, { detail: message.detail });
     default:
       if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
-      if (message.action === "interrupt") { const result = await manager.interrupt(callerId, targetId); return { ...result, agent: boundedAgent(result.agent) }; }
-      if (message.action === "resume") return boundedAgent(await manager.resume(targetId));
-      return { agents: (await manager.close(targetId)).map(boundedAgent) };
+      if (message.action === "interrupt") { const result = await manager.interrupt(callerId, targetId); return { ...result, agent: agentActionView(result.agent) }; }
+      if (message.action === "resume") return { agent: agentActionView(await manager.resume(targetId)) };
+      return { agents: (await manager.close(targetId)).map(agentActionView) };
   }
 }
 

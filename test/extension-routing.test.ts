@@ -67,7 +67,16 @@ test("child status omits the frozen prompt unless detail is set", async () => {
   manager.state.markStopped("p", "normal");
   const configured = await request({ type: "child_action", requestId: "config-p", action: "config", agentId: "p", thinkingLevel: "low" });
   assert.equal(configured.ok, true);
-  assert.deepEqual((configured.data as { agent: { profile: unknown } }).agent.profile, { name: "reviewer" });
+  // Action receipts carry a compact view, not the record: profile is a name only.
+  assert.equal((configured.data as { agent: { profile?: string } }).agent.profile, "reviewer");
+  assert.equal((configured.data as { agent: { thinkingLevel?: string } }).agent.thinkingLevel, "low");
+  assert.equal("observation" in (configured.data as Record<string, unknown>), false);
+  assert.equal("childSessionFile" in (configured.data as { agent: object }).agent, false);
+  // Recent failure evidence rides the receipt, so no status call is needed to learn why it ended.
+  manager.state.markTurnError("p", "fetch failed");
+  const closed = await request({ type: "child_action", requestId: "close-p", action: "close", agentId: "p" });
+  assert.equal(closed.ok, true);
+  assert.equal((closed.data as { agents: { lastTurnError?: { error: string } }[] }).agents[0]?.lastTurnError?.error, "fetch failed");
 });
 
 test("child lifecycle controls cannot target self, parent or sibling", async () => {
