@@ -25,7 +25,27 @@ export function parseModel(value: string): { provider: string; id: string } {
   if (slash <= 0 || slash === value.length - 1) throw new Error("PI_SUBAGENT_MODEL_INVALID: model must be provider/id");
   return { provider: value.slice(0, slash), id: value.slice(slash + 1) };
 }
-export function agentMessageText(senderId: string, text: string): string { return `[From Agent ${senderId}]\n${text}`; }
+export interface AgentMessageMetadata {
+  messageId: string;
+  createdAt: string;
+  expectsReply: boolean;
+  replyWithinMs?: number;
+  replyToMessageId?: string;
+}
+export function agentMessageText(senderId: string, text: string, metadata?: AgentMessageMetadata): string {
+  if (!metadata) return `[From Agent ${senderId}]\n${text}`;
+  const envelope = [
+    `[From Agent ${senderId}]`,
+    "[Coordination]",
+    `messageId: ${metadata.messageId}`,
+    `createdAt: ${metadata.createdAt}`,
+    `expectsReply: ${metadata.expectsReply}`,
+    ...(metadata.replyWithinMs === undefined ? [] : [`replyWithinMs: ${metadata.replyWithinMs}`]),
+    ...(metadata.replyToMessageId === undefined ? [] : [`replyToMessageId: ${metadata.replyToMessageId}`]),
+    ...(metadata.expectsReply ? [`Final reply must set replyToMessageId: ${metadata.messageId}`] : []),
+  ];
+  return `${envelope.join("\n")}\n\n${text}`;
+}
 /** Native session display name. The registry keeps the bare agent name; only Pi's session name is prefixed. */
 export function childSessionName(agentName: string): string { return `subagent: ${agentName}`; }
 export function agentIdentityText(agentId: string, parentAgentId: string | null, profileName?: string): string {

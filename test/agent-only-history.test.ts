@@ -25,6 +25,15 @@ test("minimal identity and sender template contain no workflow or transport meta
   assert.equal(agentMessageText("r", "hello"), "[From Agent r]\nhello");
   assert.equal(agentMessageText("r", "原样保留\nsecond line"), "[From Agent r]\n原样保留\nsecond line");
 });
+test("coordination message content exposes reply correlation metadata to the model", () => {
+  const content = agentMessageText("r", "please work", { messageId: "m1", createdAt: "2026-09-20T18:00:00.000Z", expectsReply: true, replyWithinMs: 60_000 });
+  assert.match(content, /messageId: m1/);
+  assert.match(content, /createdAt: 2026-09-20T18:00:00.000Z/);
+  assert.match(content, /expectsReply: true/);
+  assert.match(content, /replyWithinMs: 60000/);
+  assert.match(content, /Final reply must set replyToMessageId: m1/);
+  assert.ok(content.endsWith("\n\nplease work"));
+});
 test("bridge rejects obsolete Task protocol and accepts message-only create/send", () => {
   const message = { type: "message", messageId: "m", fromAgentId: "a", toAgentId: "r", text: "hi", delivery: "steer" };
   assert.equal(isBridgeMessage(message), true);

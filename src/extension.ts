@@ -55,7 +55,7 @@ export class RootRuntime implements AgentRuntime {
     const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      this.box.enqueue({ message: { customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text), display: true, details }, deliverAs: message.delivery });
+      this.box.enqueue({ message: { customType: "pi-subagent-message", content: agentMessageText(message.fromAgentId, message.text, { messageId: message.messageId, createdAt: message.createdAt, expectsReply: message.expectsReply, ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }), ...(message.replyToMessageId === undefined ? {} : { replyToMessageId: message.replyToMessageId }) }), display: true, details }, deliverAs: message.delivery });
       // Idle recipients flush the injection within the short window and finish
       // here; busy recipients queue past it and confirm via the delivered event.
       const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.readConfirmTimeoutMs); })]);

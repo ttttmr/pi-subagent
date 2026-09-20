@@ -104,7 +104,7 @@ export default function childExtension(pi: ExtensionAPI): void {
           box.enqueue({
             message: {
               customType: "pi-subagent-message",
-              content: agentMessageText(message.fromAgentId, message.text),
+              content: agentMessageText(message.fromAgentId, message.text, { messageId: message.messageId, createdAt: message.createdAt, expectsReply: message.expectsReply, ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }), ...(message.replyToMessageId === undefined ? {} : { replyToMessageId: message.replyToMessageId }) }),
               display: false,
               details: { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery, createdAt: message.createdAt, expectsReply: message.expectsReply, ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}), ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }) },
             },

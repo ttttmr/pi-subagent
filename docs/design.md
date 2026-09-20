@@ -61,7 +61,7 @@ agent_send ─► manager.send
           failed/dropped → deadlines.disarm
 ```
 
-send 已按 queued 返回后，`delivered` 帧走生命周期事件通道：`markDelivered`（写 readAt）+ 给发送方推一次 `delivery_receipt` 唤醒；完成判据是回信，readAt 只是回信解除的前提。目标为 root 时走同一条 `manager.send`，只是 `RootRuntime.send` 的末公里是 root 自己的 MessageBox。
+send 已按 queued 返回后，`delivered` 帧走生命周期事件通道：`markDelivered`（写 readAt）+ 给发送方推一次 `delivery_receipt` 唤醒；完成判据是回信，readAt 只是回信解除的前提。目标为 root 时走同一条 `manager.send`，只是 `RootRuntime.send` 的末公里是 root 自己的 MessageBox。注入给模型的 `pi-subagent-message.content` 同时包含可见的 `messageId`、`createdAt`、`expectsReply`、`replyWithinMs` 和 `replyToMessageId`；`details` 仅保留扩展元数据与投递确认用途，不能作为模型读取协议。
 
 ### 回流通知：统一经接收方 MessageBox 唤醒会话
 
