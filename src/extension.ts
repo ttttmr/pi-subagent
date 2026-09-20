@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { BridgeServer } from "./bridge/server.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
-import { StateError } from "./core/state.ts";
+import { StateError, boundedAgent } from "./core/state.ts";
 import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
@@ -259,12 +259,14 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
   if (profile?.prompt && Buffer.byteLength(profile.prompt) > AGENT_PROFILE_PROMPT_MAX) throw new StateError("PROFILE_PROMPT_TOO_LARGE", profile.name);
   const model = config.model ?? profileModel(profile?.model) ?? modelFallback ?? parent?.model;
   const thinkingLevel = config.thinkingLevel ?? profileThinking(profile?.thinking) ?? thinkingFallback ?? parent?.thinkingLevel;
+  // Omitted cwd inherits the creating agent's own working directory.
+  const cwd = config.cwd ?? parent?.cwd ?? ctx.cwd;
   // Pi owns the child session id and file name; the agent id is that same session id.
-  const session = createChildSessionFile({ cwd: config.cwd, sessionDir: ctx.sessionManager.getSessionDir(), ...(parent?.childSessionFile ? { parentSession: parent.childSessionFile } : {}) });
+  const session = createChildSessionFile({ cwd, sessionDir: ctx.sessionManager.getSessionDir(), ...(parent?.childSessionFile ? { parentSession: parent.childSessionFile } : {}) });
   let created: { agent: AgentRecord; observation: RuntimeObservation };
   try {
     created = await current.create({
-      agentId: session.sessionId, name, cwd: config.cwd, parentAgentId,
+      agentId: session.sessionId, name, cwd, parentAgentId,
       childSessionFile: session.sessionFile,
       ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
@@ -275,7 +277,7 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
     throw error;
   }
   const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText, ...(doneWithinMs === undefined ? {} : { doneWithinMs }) });
-  return { agent: created.agent, message };
+  return { agent: boundedAgent(created.agent), message };
 }
 
 async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>, catalog?: AgentProfileCatalog) {
@@ -292,10 +294,11 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
   if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
   if (message.action === "status" && manager.state.getAgent(callerId)?.parentAgentId === targetId) return manager.state.agentSummary(target);
   if (message.action === "config") {
-    return manager.configure(callerId, targetId, {
+    const result = await manager.configure(callerId, targetId, {
       ...(message.model ? { model: message.model } : {}),
       ...(message.thinkingLevel === undefined ? {} : { thinkingLevel: message.thinkingLevel }),
     });
+    return { ...result, agent: boundedAgent(result.agent) };
   }
   if (callerId !== targetId && !manager.state.isAncestor(callerId, targetId)) throw new StateError("ACTION_FORBIDDEN", "target must be self or descendant");
   switch (message.action) {
@@ -303,9 +306,9 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
     case "status": return manager.state.agentStatus(targetId, { detail: message.detail });
     default:
       if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
-      if (message.action === "interrupt") return manager.interrupt(callerId, targetId);
-      if (message.action === "resume") return manager.resume(targetId);
-      return { agents: await manager.close(targetId) };
+      if (message.action === "interrupt") { const result = await manager.interrupt(callerId, targetId); return { ...result, agent: boundedAgent(result.agent) }; }
+      if (message.action === "resume") return boundedAgent(await manager.resume(targetId));
+      return { agents: (await manager.close(targetId)).map(boundedAgent) };
   }
 }
 

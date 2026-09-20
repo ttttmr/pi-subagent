@@ -5,7 +5,7 @@ const id = Type.String({ minLength: 1 });
 const pageQuery = { limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), page: Type.Optional(Type.Integer({ minimum: 1 })), order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])) };
 const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
 const doneWithinMs = Type.Optional(Type.Integer({ minimum: DONE_WITHIN_MIN_MS, maximum: DONE_WITHIN_MAX_MS, description: "Completion bound in ms for the delegated work (1min–24h, default 30min). One overdue alert wakes you if the recipient has not replied in time." }));
-export const AgentCreateParameters = Type.Object({ name: id, cwd: id, profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id), doneWithinMs });
+export const AgentCreateParameters = Type.Object({ name: id, cwd: Type.Optional(id), profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id), doneWithinMs });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({ name: Type.Optional(id) });
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;

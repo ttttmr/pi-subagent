@@ -16,6 +16,15 @@ export class StateError extends Error {
 export interface QueryOptions { limit?: number; page?: number; order?: "newest" | "oldest" }
 export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
 
+/**
+ * Tool-facing record: the frozen prompt body (up to 32 KiB) is only exposed
+ * through `agent_status` detail and `agent_profiles` name lookups; every other
+ * result keeps just the profile name.
+ */
+export function boundedAgent(agent: AgentRecord): AgentRecord {
+  return agent.profile ? { ...agent, profile: { name: agent.profile.name } } : agent;
+}
+
 export function agentQueryLimit(options: QueryOptions): number {
   const limit = options.limit ?? 50;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new StateError("QUERY_LIMIT_INVALID", "limit must be 1..100");
@@ -215,7 +224,7 @@ export class StateCore {
     return {
       self: { ...this.agentSummary(self), relation: "self" as const },
       parent: parent ? { ...this.agentSummary(parent), relation: "parent" as const } : null,
-      agents, hasMore: start + limit < sequence.length,
+      agents, hasMore: start + limit < sequence.length, total: sequence.length,
     };
   }
 
@@ -225,9 +234,7 @@ export class StateCore {
   agentStatus(agentId: string, options: { detail?: boolean } = {}) {
     const agent = this.requireAgent(agentId);
     return {
-      // The prompt snapshot stays on the record for respawn; the bounded default
-      // view keeps only the profile name — detail returns the frozen body.
-      agent: !options.detail && agent.profile ? { ...agent, profile: { name: agent.profile.name } } : agent,
+      agent: options.detail ? agent : boundedAgent(agent),
       messageCount: this.countMessages(agentId),
       // Messages addressed TO this agent that it has not read yet; a non-zero value
       // behind a busy agent means input is waiting, not lost.

@@ -2,7 +2,7 @@ import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_ACTIVITIES, AGENT_STATES, DONE_WITHIN_MAX_MS, DONE_WITHIN_MIN_MS } from "../core/types.ts";
 import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeFaultPhase } from "../core/types.ts";
 
-export type BridgeAgentConfig = { name: string; cwd: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
+export type BridgeAgentConfig = { name: string; cwd?: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
@@ -68,7 +68,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
       return id("requestId") && id("parentAgentId") && text("message", true) && boundedInt("doneWithinMs", DONE_WITHIN_MIN_MS, DONE_WITHIN_MAX_MS, true) &&
         typeof fields.name === "string" && fields.name.trim().length > 0 && fields.name.length <= 256 &&
         validProfile &&
-        typeof fields.cwd === "string" && fields.cwd.length > 0 && fields.cwd.length <= 4096 &&
+        (fields.cwd === undefined || (typeof fields.cwd === "string" && fields.cwd.length > 0 && fields.cwd.length <= 4096)) &&
         (fields.thinkingLevel === undefined || ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(fields.thinkingLevel))) &&
         (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) &&
         !("tools" in fields) && !("instructions" in fields);

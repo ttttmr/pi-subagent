@@ -61,7 +61,13 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
   }
   const message = entry.message as Record<string, unknown> | undefined;
   if (entry.type === "message" && message) {
-    if (message.role === "custom") return []; // Agent messages come from authoritative registry updates.
+    if (message.role === "custom") {
+      // Agent messages are covered by authoritative registry items; other injected
+      // customs (delivery receipts, turn errors, runtime faults, watchdog alerts)
+      // only exist in the session, so they surface here as events.
+      if (message.customType === "pi-subagent-message") return [];
+      return [{ ...base, type: "event", event: String(message.customType ?? "custom"), text: visibleText(message.content), ...(message.details === undefined ? {} : { details: bounded(message.details) }) }];
+    }
     if (message.role === "user") return [{ ...base, type: "user", text: visibleText(message.content) }];
     if (message.role === "assistant") {
       const items: HistoryItem[] = [];

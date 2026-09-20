@@ -39,6 +39,10 @@ test("recursive child pages retain stopped/closed Agents without spawning", () =
   const { manager } = setup();
   manager.state.markStopped("a", "normal"); manager.state.markClosed("c");
   assert.deepEqual(manager.state.listAgents("r").agents.map((agent) => agent.agentId), ["a"]);
+  assert.equal(manager.state.listAgents("r").total, 1);
+  assert.equal(manager.state.listAgents("r", { recursive: true }).total, 2);
+  // total counts the filtered set, not just the page.
+  assert.equal(manager.state.listAgents("r", { recursive: true, limit: 1 }).total, 2);
   const first = manager.state.listAgents("r", { recursive: true, limit: 1 });
   const last = manager.state.listAgents("r", { recursive: true, page: 2, limit: 1 });
   assert.deepEqual(last.agents.map((agent) => agent.agentId), ["a"]);

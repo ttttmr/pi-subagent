@@ -33,7 +33,7 @@ function messageView(data: Record<string, unknown>): AgentMessageView {
 export function agentHistoryItemText(item: Record<string, unknown>, expanded: boolean, labels: ReadonlyMap<string, string> = new Map(), width = 100, theme?: Theme): string {
   if (item.type === "agent_message") return agentMessageLines(messageView(item), labels, expanded, width, theme).join("\n");
   const header = `${agentDisplayText(item.type)}${item.name ? ` · ${agentDisplayText(item.name)}` : ""}${expanded && item.timestamp ? ` · ${agentDisplayText(item.timestamp)}` : ""}`;
-  if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}`;
+  if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}${item.text ? `\n${agentDisplayText(item.text)}` : ""}`;
   if ((item.type === "tool_call" || item.type === "tool_result") && !expanded && !item.isError) return `${header}\n[tool details hidden]`;
   return `${header}${item.isError ? " · failed" : ""}\n${agentDisplayText(item.text ?? item.arguments ?? item.event ?? item)}`;
 }
@@ -108,7 +108,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
           ...(model.id ? [`Model: ${model.provider ? `${agentDisplayText(model.provider)}/` : ""}${agentDisplayText(model.id)}`] : []),
           ...(agent.thinkingLevel ? [`Thinking: ${agentDisplayText(agent.thinkingLevel)}`] : []),
         ].join(" · ") : "";
-        body = [config, ...(agent.stopReason ? [agentDisplayText(agent.stopReason)] : []), ...(data.message ? [agentMessageLines(messageView(record(data.message)), new Map([...labels, [String(agent.agentId), target]]), expanded, width, undefined, action === "create").join("\n")] : [])].filter(Boolean).join("\n");
+        body = [config, ...(agent.stopReason ? [agentDisplayText(agent.stopReason)] : []), ...(data.message ? [agentMessageLines(messageView({ text: args.message, ...record(data.message) }), new Map([...labels, [String(agent.agentId), target]]), expanded, width, undefined, action === "create").join("\n")] : [])].filter(Boolean).join("\n");
       }
       else if (action === "interrupt") { status = data.accepted ? "accepted" : "not accepted"; body = data.error ? agentDisplayText(data.error) : ""; }
       else if (action === "close") {

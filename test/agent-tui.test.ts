@@ -101,8 +101,9 @@ test("send receipts name the kind of wait an unread message is in", () => {
 
 test("create receipts resolve duplicate names and omit redundant initial-message direction", () => {
   const renderer = agentToolRenderers("agent_create", () => ({ selfId: "root", agents: [{ agentId: "a", name: "Review" }] })), state = {};
-  const call = renderer.renderCall({ name: "Review" }, theme, { state });
-  renderer.renderResult({ content: [], details: { agent: { agentId: "b", name: "Review", state: "open", activity: "idle", model: { provider: "openai-codex", id: "gpt-5.6-luna" }, thinkingLevel: "high" }, message: { fromAgentId: "root", toAgentId: "b", text: "Initial body", status: "accepted" } } }, { expanded: false, isPartial: false }, theme, { state });
+  // The send result no longer echoes text; the receipt renders the call's message.
+  const call = renderer.renderCall({ name: "Review", message: "Initial body" }, theme, { state });
+  renderer.renderResult({ content: [], details: { agent: { agentId: "b", name: "Review", state: "open", activity: "idle", model: { provider: "openai-codex", id: "gpt-5.6-luna" }, thinkingLevel: "high" }, message: { fromAgentId: "root", toAgentId: "b", status: "accepted" } } }, { expanded: false, isPartial: false }, theme, { state });
   const text = call.render(80).join("\n");
   assert.match(text, /Create Review b · idle · accepted/); assert.doesNotMatch(text, /Initial message|root|Self|→/);
   assert.equal(text.split("Initial body").length, 2);

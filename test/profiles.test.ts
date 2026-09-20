@@ -112,6 +112,8 @@ test("identity adds the profile line only when a profile is set", () => {
 
 test("bridge requires an Agent name, accepts an optional profile, and lists profiles read-only", () => {
   assert.equal(isBridgeMessage({ type: "child_create", requestId: "c", parentAgentId: "r", config: { name: "Review", cwd: "/tmp", profile: "reviewer" } }), true);
+  // cwd is optional now: it inherits the creating agent's own directory.
+  assert.equal(isBridgeMessage({ type: "child_create", requestId: "c", parentAgentId: "r", config: { name: "Review" } }), true);
   assert.equal(isBridgeMessage({ type: "child_create", requestId: "c", parentAgentId: "r", config: { cwd: "/tmp", profile: "reviewer" } }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "profiles" }), true);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "profiles", name: "reviewer" }), true);

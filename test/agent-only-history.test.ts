@@ -56,6 +56,28 @@ test("native history separates text/tool calls/results, omits reasoning, pages w
     assert.equal(readAgentHistory(state, "r", "a", { types: [...types], limit: 1 }).items[0]?.text, "appended");
   } finally { cleanup(); }
 });
+test("injected receipts surface as events while coordination messages stay registry-owned", () => {
+  const { state, path, cleanup } = fixture();
+  try {
+    writeFileSync(path, [
+      { type: "session", id: "s" },
+      { type: "message", id: "1", message: { role: "custom", customType: "pi-subagent-message", content: "[From Agent r]\nhi", details: { messageId: "m1" } } },
+      { type: "message", id: "2", message: { role: "custom", customType: "pi-subagent-delivery-receipt", content: "m1 delivered to a", details: { messageId: "m1", outcome: "delivered" } } },
+      { type: "message", id: "3", message: { role: "custom", customType: "pi-subagent-watchdog", content: "a did not reply in time", details: { messageId: "m2" } } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const items = readAgentHistory(state, "r", "a", { types: ["event"] }).items;
+    const events = items.map((item) => item.event);
+    assert.ok(events.includes("pi-subagent-delivery-receipt"));
+    assert.ok(events.includes("pi-subagent-watchdog"));
+    const receipt = items.find((item) => item.event === "pi-subagent-delivery-receipt");
+    assert.equal(receipt?.text, "m1 delivered to a");
+    assert.equal((receipt?.details as { messageId?: string }).messageId, "m1");
+    // The coordination message copy is not duplicated — the registry owns it.
+    assert.equal(events.includes("pi-subagent-message"), false);
+    assert.equal(readAgentHistory(state, "r", "a").items.some((item) => item.text === "[From Agent r]\nhi"), false);
+  } finally { cleanup(); }
+});
+
 test("history bounds deeply nested tool arguments", () => {
   const { state, path, cleanup } = fixture();
   try {

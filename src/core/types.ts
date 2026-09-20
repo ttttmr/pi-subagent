@@ -16,7 +16,8 @@ export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "u
  */
 export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
 /** A stored message plus the read explanation; the record itself is unchanged. */
-export type SendResult = MessageRecord & { readState: ReadState };
+/** The caller just wrote the body; echoing `text` back would only repeat up to 64 KiB. */
+export type SendResult = Omit<MessageRecord, "text"> & { readState: ReadState };
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 
 /** Bounds for the optional profile snapshot; profiles are config, not a permission boundary. */

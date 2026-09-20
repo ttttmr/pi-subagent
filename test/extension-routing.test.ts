@@ -62,6 +62,12 @@ test("child status omits the frozen prompt unless detail is set", async () => {
   assert.equal((detail.data as { agent: { profile?: { prompt?: string } } }).agent.profile?.prompt, "Review without editing.");
   // The record itself is untouched; only the view is bounded.
   assert.equal(manager.state.getAgent("p")?.profile?.prompt, "Review without editing.");
+  // Other actions bound their returned records the same way.
+  manager.state.markStarted("p", { observedAt: new Date().toISOString() });
+  manager.state.markStopped("p", "normal");
+  const configured = await request({ type: "child_action", requestId: "config-p", action: "config", agentId: "p", thinkingLevel: "low" });
+  assert.equal(configured.ok, true);
+  assert.deepEqual((configured.data as { agent: { profile: unknown } }).agent.profile, { name: "reviewer" });
 });
 
 test("child lifecycle controls cannot target self, parent or sibling", async () => {
