@@ -33,7 +33,7 @@ export class AgentManager {
   }
   constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler) {
     this.state = new StateCore(port, ids, clock);
-    this.deadlines = new MessageDeadlineWatchdog(scheduler, (messageId) => this.onDeadline(messageId));
+    this.deadlines = new MessageDeadlineWatchdog(scheduler, (messageId) => this.onDeadline(messageId), (message) => this.state.isAncestor(message.fromAgentId, message.toAgentId));
   }
   registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord { return this.state.registerRoot(input); }
   setRuntime(agentId: string, runtime: AgentRuntime): void {
@@ -325,7 +325,7 @@ export class AgentManager {
   /** An explicit close cancels only completion waits owned by the caller. */
   private cancelCompletionExpectations(callerId: string, agentId: string, cancelledAt: string): void {
     for (const message of this.state.getMessages()) {
-      if (message.fromAgentId !== callerId || message.toAgentId !== agentId || !message.readAt || message.doneAt || message.completionCancelledAt || message.deadlineAlertedAt) continue;
+      if (message.fromAgentId !== callerId || message.toAgentId !== agentId || !message.readAt || message.doneAt || message.completionCancelledAt) continue;
       const cancelled = this.state.markMessageCompletionCancelled(message.messageId, cancelledAt);
       this.deadlines.disarm(cancelled.messageId);
     }
@@ -356,27 +356,33 @@ export class AgentManager {
     return stored;
   }
 
-  /** Deadline expiry is a behavior-policy alert: persist the alert, then wake the sender. */
+  /** Deadline expiry is a renewable behavior-policy alert: report, advance the edge watchdog, and wake the sender. */
   private onDeadline(messageId: string): void {
     const message = this.state.getMessage(messageId);
-    if (!message || message.doneAt || message.completionCancelledAt || message.deadlineAlertedAt) return;
+    if (!message || message.doneAt || message.completionCancelledAt) return;
     // "done" here means a reply was observed; a message only read is still unanswered.
     if (message.status === "dropped" || message.status === "failed") return;
-    // No live sender runtime means nobody can be woken: leave the bound unalerted so a
-    // later runtime registration (restore re-arm) retries instead of losing the alert.
+    // No live sender runtime means nobody can be woken: leave the bound untouched so a
+    // later runtime registration restores the expired watchdog and retries the alert.
     if (!this.runtimes.get(message.fromAgentId)?.deliverWatchdogAlert) return;
     const observedAt = this.clock.now();
-    try { this.state.markDeadlineAlerted(messageId, observedAt); } catch (error) { this.recordLifecycleFailure(error); return; }
-    this.notifyWatchdogAlert(message, observedAt);
+    const expiredDeadlineAt = message.deadlineAt ?? new Date(Date.parse(message.deadlineAlertedAt ?? message.createdAt) + (message.doneWithinMs ?? 0)).toISOString();
+    const nextDeadlineAt = new Date(Date.parse(observedAt) + (message.doneWithinMs ?? 0)).toISOString();
+    let renewed: MessageRecord;
+    try { renewed = this.state.markDeadlineAlerted(messageId, observedAt, nextDeadlineAt); }
+    catch (error) { this.recordLifecycleFailure(error); return; }
+    this.deadlines.arm(renewed);
+    this.notifyWatchdogAlert(renewed, observedAt, expiredDeadlineAt);
   }
 
   /** The alert goes to the message sender — whoever set the bound owns the expectation. */
-  private notifyWatchdogAlert(message: MessageRecord, observedAt: string): void {
+  private notifyWatchdogAlert(message: MessageRecord, observedAt: string, expiredDeadlineAt?: string): void {
     const target = this.state.getAgent(message.toAgentId);
     const name = target?.name ?? message.toAgentId;
-    const deadlineAt = new Date(Date.parse(message.createdAt) + (message.doneWithinMs ?? 0)).toISOString();
+    const deadlineAt = expiredDeadlineAt ?? message.deadlineAt ?? new Date(Date.parse(message.deadlineAlertedAt ?? message.createdAt) + (message.doneWithinMs ?? 0)).toISOString();
     const waitedMs = Math.max(0, Date.parse(observedAt) - Date.parse(message.createdAt));
     const expected = `${Math.round((message.doneWithinMs ?? 0) / 60_000)}min`;
+    const alertCount = message.deadlineAlertCount ?? 1;
     const evidence = message.readAt
       ? `read at ${message.readAt} but no reply observed`
       : `still unread (${this.readState(message)})`;
@@ -384,7 +390,8 @@ export class AgentManager {
     const receipt: WatchdogAlertReceipt = {
       toAgentId: message.fromAgentId, childAgentId: message.toAgentId, alertKind: "overdue",
       ...(target?.name ? { childName: target.name } : {}),
-      message: boundedText(`Agent did not reply within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "message deadline exceeded"),
+      message: boundedText(`Agent did not reply within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · alert #${alertCount} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "message deadline exceeded"),
+      alertCount,
       messageId: message.messageId, deadlineAt, waitedMs,
       ...(message.readAt ? { readAt: message.readAt } : {}),
       ...(target ? { activity: target.activity, agentState: target.state } : {}),

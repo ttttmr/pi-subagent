@@ -13,14 +13,14 @@
 - 类型检查及 200 项确定性/原生无模型测试通过，包含恢复竞态、历史截断、状态订阅、renderer、agent_config 和查看器导航。
 - TUI 三层展示使用简短英文、Self 身份和单状态；概览仅直接父子关系，无关系时隐藏。十工具使用专用模板，发送调用与结果合并为单份回执。真实 Pi 终端验收覆盖宽窄布局、来信展开、输入草稿保留、后台刷新和空状态，详见 [TUI 验证](validation/tui.md)。
 - 已实现 `agent_config`：严格祖先权限；open 通过 `set_model`/`set_thinking_level` 后回读，stopped 只更新注册表；starting 竞态、持久化预检、model 硬校验与 thinking clamp 回写均有确定性测试，详见 [Agent 配置计划](agent-config-plan.md)。
-- 纯消息真实模型验证已覆盖 A/C 直连、恢复、旧 v1 会话兼容、空闲创建、控制及严格退出。保留最初恢复交流失败及后续 Skill 修订复测，详见[新版验证与自审](validation/agent-only.md)。
+- 纯消息真实模型验证已覆盖 A/C 直连、恢复、旧 v1 会话兼容、空闲创建、控制及严格退出。保留最初恢复交流失败及后续 Skill 修订复测，详见[新版验证与自审](validation/agent-only.md)。Watchdog 已按发送方→接收方有向边实现覆盖、自动延期与 restore。
 - README、需求、设计与验证路线已改为当前语义。旧验证报告保留为历史，不作为新版完成依据。
 
 ## 入口
 
 - [已完成基线范围与步骤](remove-task-plan.md)
 - [Agent 配置计划（已实施）](agent-config-plan.md)
-- [卡死看门狗方案（未实施）](stall-watchdog-plan.md)
+- [卡死看门狗方案（已实施）](stall-watchdog-plan.md)
 - [TUI 设计与实施步骤](tui-plan.md)
 - [TUI 验证与剩余边界](validation/tui.md)
 - [设计和代码导航](design.md)

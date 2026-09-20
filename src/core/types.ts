@@ -52,11 +52,11 @@ export function boundedText(value: unknown, max: number, fallback = "unspecified
  * read is returned inline, a later read confirms via the delivered event plus a receipt. */
 export const READ_CONFIRM_TIMEOUT_MS = 5_000;
 
-/** Bounds for the per-message completion deadline `doneWithinMs`. The parent knows the
+/** Bounds for a parent→descendant completion deadline `doneWithinMs`. The parent knows the
  * task's magnitude, so the bound is a delegation policy, not a system-guessed timeout. */
 export const DONE_WITHIN_MIN_MS = 60_000;
 export const DONE_WITHIN_MAX_MS = 86_400_000;
-/** Every delegated message carries a completion bound; unset means the 30-minute floor. */
+/** Every downward delegation carries a completion bound; unset means the 30-minute floor. Upward reports do not arm a watchdog. */
 export const DEFAULT_DONE_WITHIN_MS = 1_800_000;
 
 /** Interrupt waits for the child to become idle, which includes draining its queue. */
@@ -119,8 +119,12 @@ export interface MessageRecord {
   doneAt?: string;
   /** When an explicit close cancelled the sender-owned completion expectation. */
   completionCancelledAt?: string;
-  /** When the overdue alert was delivered; dedupes restore re-arms. */
+  /** The active watchdog deadline; each expiry advances it by doneWithinMs. */
+  deadlineAt?: string;
+  /** When the most recent overdue alert was delivered. */
   deadlineAlertedAt?: string;
+  /** Number of automatic watchdog renewals/alerts for this message. */
+  deadlineAlertCount?: number;
 }
 
 export interface RuntimeObservation {
@@ -165,6 +169,8 @@ export interface WatchdogAlertReceipt {
   alertKind: "overdue";
   /** Bounded human-readable explanation with evidence. */
   message: string;
+  /** Which automatic renewal this alert represents, starting at one. */
+  alertCount?: number;
   messageId: string;
   deadlineAt: string;
   waitedMs: number;
@@ -246,7 +252,7 @@ export interface SendInput {
   toAgentId: string;
   text: string;
   delivery?: MessageDelivery;
-  /** Expected completion bound in ms; defaults to DEFAULT_DONE_WITHIN_MS. */
+  /** Expected completion bound in ms for a parent→descendant delegation; defaults to DEFAULT_DONE_WITHIN_MS. */
   doneWithinMs?: number;
 }
 

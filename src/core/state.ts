@@ -128,7 +128,9 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   if (item.readAt !== undefined && !validText(item.readAt)) return;
   if (item.doneAt !== undefined && !validText(item.doneAt)) return;
   if (item.completionCancelledAt !== undefined && !validText(item.completionCancelledAt)) return;
+  if (item.deadlineAt !== undefined && !validText(item.deadlineAt)) return;
   if (item.deadlineAlertedAt !== undefined && !validText(item.deadlineAlertedAt)) return;
+  if (item.deadlineAlertCount !== undefined && (typeof item.deadlineAlertCount !== "number" || !Number.isInteger(item.deadlineAlertCount) || item.deadlineAlertCount < 1 || item.deadlineAlertCount > Number.MAX_SAFE_INTEGER)) return;
   return {
     messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
     delivery: delivery as MessageRecord["delivery"], status: status as MessageRecord["status"],
@@ -136,7 +138,9 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
     doneWithinMs: item.doneWithinMs as number | undefined,
     readAt: item.readAt as string | undefined, doneAt: item.doneAt as string | undefined,
     completionCancelledAt: item.completionCancelledAt as string | undefined,
+    deadlineAt: item.deadlineAt as string | undefined,
     deadlineAlertedAt: item.deadlineAlertedAt as string | undefined,
+    deadlineAlertCount: item.deadlineAlertCount as number | undefined,
   };
 }
 
@@ -296,7 +300,13 @@ export class StateCore {
     this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);
     if (input.doneWithinMs !== undefined && (!Number.isInteger(input.doneWithinMs) || input.doneWithinMs < DONE_WITHIN_MIN_MS || input.doneWithinMs > DONE_WITHIN_MAX_MS)) throw new StateError("WATCHDOG_BUDGET_INVALID", `doneWithinMs must be an integer in ${DONE_WITHIN_MIN_MS}..${DONE_WITHIN_MAX_MS} ms`);
     const now = this.clock.now();
-    const message = decodeMessageRecord({ ...input, messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now, doneWithinMs: input.doneWithinMs ?? DEFAULT_DONE_WITHIN_MS }, 2);
+    const downwardDelegation = this.isAncestor(input.fromAgentId, input.toAgentId);
+    const doneWithinMs = downwardDelegation ? (input.doneWithinMs ?? DEFAULT_DONE_WITHIN_MS) : undefined;
+    const message = decodeMessageRecord({
+      ...input,
+      messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now,
+      ...(downwardDelegation ? { doneWithinMs, deadlineAt: new Date(Date.parse(now) + doneWithinMs!).toISOString() } : { doneWithinMs: undefined, deadlineAt: undefined }),
+    }, 2);
     if (!message) throw new StateError("MESSAGE_INPUT_INVALID", "text must be 1..65536 bytes and delivery steer or followUp");
     if (this.messages.has(message.messageId)) throw new StateError("DUPLICATE_MESSAGE", message.messageId);
     this.write("message", message); this.messages.set(message.messageId, clone(message)); this.notifyObservers(); return clone(message);
@@ -331,11 +341,18 @@ export class StateCore {
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
-  markDeadlineAlerted(messageId: string, observedAt: string): MessageRecord {
+  markDeadlineAlerted(messageId: string, observedAt: string, nextDeadlineAt?: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
-    if (message.deadlineAlertedAt) return clone(message);
-    const updated = { ...message, deadlineAlertedAt: observedAt, updatedAt: this.clock.now() };
+    const next = nextDeadlineAt ?? new Date(Date.parse(observedAt) + (message.doneWithinMs ?? 0)).toISOString();
+    if (!validText(next)) throw new StateError("WATCHDOG_DEADLINE_INVALID", "next deadline must be a non-empty timestamp");
+    const updated = {
+      ...message,
+      deadlineAt: next,
+      deadlineAlertedAt: observedAt,
+      deadlineAlertCount: (message.deadlineAlertCount ?? (message.deadlineAlertedAt ? 1 : 0)) + 1,
+      updatedAt: this.clock.now(),
+    };
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 

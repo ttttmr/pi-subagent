@@ -61,7 +61,7 @@ function setup() {
   return { manager, port, runtimes, scheduler, create, send };
 }
 
-test("every message gets the default 30-minute bound unless overridden", async () => {
+test("downward delegations get the default 30-minute bound unless overridden", async () => {
   const { manager, create, send } = setup();
   await create("a");
   const message = await send("a");
@@ -69,6 +69,16 @@ test("every message gets the default 30-minute bound unless overridden", async (
   const explicit = await send("a", { doneWithinMs: 3_600_000 });
   assert.equal(explicit.doneWithinMs, 3_600_000);
   assert.equal(manager.state.getMessage(message.messageId)?.doneWithinMs, DEFAULT_DONE_WITHIN_MS);
+});
+
+test("child-to-parent reports never arm a watchdog", async () => {
+  const { manager, runtimes, scheduler, create } = setup();
+  await create("a");
+  const report = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "DONE: finished", doneWithinMs: 60_000 });
+  assert.equal(report.doneWithinMs, undefined);
+  assert.equal(manager.state.getMessage(report.messageId)?.doneWithinMs, undefined);
+  scheduler.advance(120_000);
+  assert.deepEqual(runtimes.get("a")!.alerts, []);
 });
 
 test("a settle inside the bound does not discharge: only a reply does", async () => {
@@ -142,17 +152,17 @@ test("interrupt disarms the caller's pending bounds on the interrupted agent", a
   assert.deepEqual(runtimes.get("r")!.alerts, []);
 });
 
-test("interrupt keeps other senders' bounds armed", async () => {
+test("interrupt keeps other downward senders' bounds armed", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a"); await create("c", "a");
   await send("a", { doneWithinMs: 60_000 });                                    // r→a bound
-  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 });
+  const aBound = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "do it", doneWithinMs: 60_000 });
   await manager.interrupt("r", "a");
   scheduler.advance(61_000);
-  // r's own expectation is void, but c's bound on 'a' keeps timing and alerts c.
+  // r's own expectation is void, but a's downward bound on c remains active.
   assert.deepEqual(runtimes.get("r")!.alerts, []);
-  assert.equal(runtimes.get("c")!.alerts.length, 1);
-  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+  assert.equal(runtimes.get("a")!.alerts.length, 1);
+  assert.equal(runtimes.get("a")!.alerts[0]!.messageId, aBound.messageId);
 });
 
 test("close cancels the caller's delivered completion wait and persists it", async () => {
@@ -207,13 +217,13 @@ test("a turn_error disarms only the direct parent's bounds on the agent", async 
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a"); await create("c", "a");
   await send("a", { doneWithinMs: 60_000 });                                    // r→a; a's parent is r
-  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 });
+  const aBound = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "do it", doneWithinMs: 60_000 });
   runtimes.get("a")!.emit({ type: "turn_error", error: "provider exploded", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
   scheduler.advance(61_000);
-  // r was already woken by the turn_error notification; c gets its own alert.
+  // r was already woken by the turn_error notification; a's separate downward bound remains.
   assert.deepEqual(runtimes.get("r")!.alerts, []);
-  assert.equal(runtimes.get("c")!.alerts.length, 1);
-  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+  assert.equal(runtimes.get("a")!.alerts.length, 1);
+  assert.equal(runtimes.get("a")!.alerts[0]!.messageId, aBound.messageId);
 });
 
 test("one reply discharges every eligible pending bound", async () => {
@@ -232,12 +242,12 @@ test("a reply discharges only bounds owned by its target", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a"); await create("c", "a");
   await send("a", { doneWithinMs: 60_000 });                                    // r→a bound
-  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 }); // c→a bound
+  const aBound = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "do it", doneWithinMs: 60_000 }); // a→c bound
   await manager.send({ fromAgentId: "a", toAgentId: "r", text: "report to r" });
   scheduler.advance(61_000);
   assert.deepEqual(runtimes.get("r")!.alerts, []);
-  assert.equal(runtimes.get("c")!.alerts.length, 1);
-  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+  assert.equal(runtimes.get("a")!.alerts.length, 1);
+  assert.equal(runtimes.get("a")!.alerts[0]!.messageId, aBound.messageId);
 });
 
 test("a second reply does not rewrite doneAt", async () => {
@@ -278,25 +288,31 @@ test("a reply predating the read does not discharge when the read lands", async 
   assert.equal(runtimes.get("r")!.alerts.length, 1);
 });
 
-test("an unread message past its bound alerts the sender once with evidence", async () => {
+test("an unread message past its bound renews the watchdog with evidence", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a");
   runtimes.get("a")!.readConfirmed = false;
   const message = await send("a", { doneWithinMs: 60_000 });
   assert.equal(message.status, "accepted");
+  const expiredDeadlineAt = manager.state.getMessage(message.messageId)!.deadlineAt;
   scheduler.advance(61_000);
   const alerts = runtimes.get("r")!.alerts;
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0]!.alertKind, "overdue");
+  assert.equal(alerts[0]!.alertCount, 1);
   assert.equal(alerts[0]!.toAgentId, "r");
   assert.equal(alerts[0]!.childAgentId, "a");
   assert.equal(alerts[0]!.messageId, message.messageId);
+  assert.equal(alerts[0]!.deadlineAt, expiredDeadlineAt);
   assert.equal(alerts[0]!.readAt, undefined);
   assert.match(alerts[0]!.message, /still unread/);
   assert.equal(manager.state.getMessage(message.messageId)?.deadlineAlertedAt !== undefined, true);
-  // One alert per bound: advancing further does not re-alert.
+  assert.notEqual(manager.state.getMessage(message.messageId)?.deadlineAt, expiredDeadlineAt);
+  // The expired watchdog is copied forward instead of disappearing.
   scheduler.advance(600_000);
-  assert.equal(runtimes.get("r")!.alerts.length, 1);
+  assert.equal(runtimes.get("r")!.alerts.length, 2);
+  assert.equal(runtimes.get("r")!.alerts[1]!.messageId, message.messageId);
+  assert.equal(runtimes.get("r")!.alerts[1]!.alertCount, 2);
 });
 
 test("a read but unsettled message alerts with read evidence and recipient state", async () => {
@@ -364,12 +380,11 @@ test("an alert stays truthful when the reply arrives after it fired", async () =
 
 test("an alert with no sender runtime stays unalerted and lands on later registration", async () => {
   const { manager, runtimes, scheduler, create } = setup();
-  await create("a");
-  runtimes.get("r")!.readConfirmed = false;
-  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "report", doneWithinMs: 60_000 });
+  await create("a"); await create("c", "a");
+  const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "delegate", doneWithinMs: 60_000 });
   runtimes.get("a")!.emit({ type: "exit", reason: "unknown", observation: { observedAt: "exit" } });
   scheduler.advance(61_000); // deadline passes while sender 'a' has no runtime
-  assert.equal(manager.state.getMessages().find((m) => m.toAgentId === "r")?.deadlineAlertedAt, undefined);
+  assert.equal(manager.state.getMessage(message.messageId)?.deadlineAlertedAt, undefined);
   // Sender comes back (resume registers a runtime); the re-arm fires the expired bound.
   const revived = new WatchdogRuntime();
   manager.setRuntime("a", revived);
@@ -398,20 +413,14 @@ test("bounds outside 1min–24h are rejected before a message exists", async () 
   await assert.rejects(manager.send({ fromAgentId: "r", toAgentId: "a", text: "x", doneWithinMs: 90_000.5 }), /WATCHDOG_BUDGET_INVALID/);
 });
 
-test("restore re-arms live bounds, replays expired ones once, and skips finished work", async () => {
+test("restore keeps the latest watchdog per source-target edge and renews it", async () => {
   const { manager, port, runtimes, scheduler, create, send } = setup();
   await create("a");
   runtimes.get("a")!.readConfirmed = false;
-  const pending = await send("a", { doneWithinMs: 600_000 });
-  const expired = await send("a", { doneWithinMs: 60_000 });
-  const finished = await send("a", { doneWithinMs: 60_000 });
-  runtimes.get("a")!.emit({ type: "delivered", messageId: finished.messageId, observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
-  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "finished report" });
-  scheduler.advance(61_000); // expired's deadline passes while "down"; pending's does not.
-  assert.equal(runtimes.get("r")!.alerts.length, 1); // the expired message alerted pre-restore
-  const alertedAt = manager.state.getMessage(expired.messageId)?.deadlineAlertedAt;
+  const superseded = await send("a", { doneWithinMs: 60_000 });
+  const latest = await send("a", { doneWithinMs: 600_000 });
+  manager.dispose();
 
-  // Simulate a restart: new manager over the same port, manual scheduler continues.
   const restoredRuntimes = new Map<string, WatchdogRuntime>();
   const restored = new AgentManager(port, { create(agent) {
     const runtime = restoredRuntimes.get(agent.agentId) ?? new WatchdogRuntime();
@@ -419,23 +428,55 @@ test("restore re-arms live bounds, replays expired ones once, and skips finished
   } }, undefined, { now: () => new Date(scheduler.nowMs).toISOString() }, scheduler);
   const rootRuntime = new WatchdogRuntime();
   restoredRuntimes.set("r", rootRuntime);
-  restored.setRuntime("r", rootRuntime); // first runtime registration re-arms persisted bounds
-  scheduler.advance(0);
-  assert.equal(rootRuntime.alerts.length, 0); // expired already alerted: no replay
-  assert.equal(restored.state.getMessage(expired.messageId)?.deadlineAlertedAt, alertedAt);
-  scheduler.advance(600_000); // pending's deadline arrives
+  restored.setRuntime("r", rootRuntime);
+  scheduler.advance(61_000); // the superseded 1-minute watchdog must not survive restore
+  assert.equal(rootRuntime.alerts.length, 0);
+  scheduler.advance(539_000); // latest edge watchdog reaches its 10-minute deadline
   assert.equal(rootRuntime.alerts.length, 1);
-  assert.equal(rootRuntime.alerts[0]!.messageId, pending.messageId);
-  scheduler.advance(600_000);
-  assert.equal(rootRuntime.alerts.length, 1); // still once
-  assert.equal(restored.state.getMessage(finished.messageId)?.doneAt !== undefined, true);
+  assert.equal(rootRuntime.alerts[0]!.messageId, latest.messageId);
+  assert.equal(restored.state.getMessage(superseded.messageId)?.deadlineAlertedAt, undefined);
+  assert.equal(restored.state.getMessage(latest.messageId)?.deadlineAlertCount, 1);
+  scheduler.advance(600_000); // the latest watchdog renews instead of disappearing
+  assert.equal(rootRuntime.alerts.length, 2);
+  assert.equal(rootRuntime.alerts[1]!.messageId, latest.messageId);
+  assert.equal(rootRuntime.alerts[1]!.alertCount, 2);
+});
+
+test("a new message replaces only its source-target watchdog", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  const first = await send("a", { doneWithinMs: 60_000 });
+  const second = await send("a", { doneWithinMs: 60_000 });
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
+  assert.equal(runtimes.get("r")!.alerts[0]!.messageId, second.messageId);
+  assert.equal(manager.state.getMessage(first.messageId)?.deadlineAlertedAt, undefined);
+  scheduler.advance(60_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 2);
+  assert.equal(runtimes.get("r")!.alerts[1]!.messageId, second.messageId);
+  assert.equal(runtimes.get("r")!.alerts[1]!.alertCount, 2);
+});
+
+test("different senders keep independent watchdogs for the same target", async () => {
+  const { manager, runtimes, scheduler, create } = setup();
+  await create("a");
+  await create("b", "a");
+  runtimes.get("b")!.readConfirmed = false;
+  const fromRoot = await manager.send({ fromAgentId: "r", toAgentId: "b", text: "root task", doneWithinMs: 60_000 });
+  const fromParent = await manager.send({ fromAgentId: "a", toAgentId: "b", text: "parent task", doneWithinMs: 60_000 });
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
+  assert.equal(runtimes.get("r")!.alerts[0]!.messageId, fromRoot.messageId);
+  assert.equal(runtimes.get("a")!.alerts.length, 1);
+  assert.equal(runtimes.get("a")!.alerts[0]!.messageId, fromParent.messageId);
 });
 
 test("watchdog_alert bridge envelope and receipt preserve evidence fields", () => {
   const receipt: WatchdogAlertReceipt = {
     toAgentId: "r", childAgentId: "a", childName: "a", alertKind: "overdue",
     message: "Agent did not reply within 30min: a (a) · message m1 · still unread (queued) · activity: tool, state: open · inspect with agent_status / agent_read",
-    messageId: "m1", deadlineAt: "d", waitedMs: 1_800_000, activity: "tool", agentState: "open", observedAt: "t",
+    messageId: "m1", alertCount: 2, deadlineAt: "d", waitedMs: 1_800_000, activity: "tool", agentState: "open", observedAt: "t",
   };
   assert.equal(isBridgeMessage({ type: "watchdog_alert", ...receipt }), true);
   assert.equal(isBridgeMessage({ type: "watchdog_alert", ...receipt, alertKind: "stalled" }), false);
@@ -444,5 +485,6 @@ test("watchdog_alert bridge envelope and receipt preserve evidence fields", () =
   assert.match(content, /did not reply within 30min/);
   assert.equal(details.alertKind, "overdue");
   assert.equal(details.messageId, "m1");
+  assert.equal(details.alertCount, 2);
   assert.equal(WATCHDOG_ALERT_TYPE, "pi-subagent-watchdog");
 });

@@ -47,6 +47,15 @@
 
 旧格式验证从旧真实 `actual-tree-ac-restore-2026-09-13T14-13-59.150Z/` 复制 root/A/C；仅在副本用原生 `SessionManager.appendCustomEntry` 追加 v1 路径重定位，保留旧模型上下文和 26 条 Task 历史记录。当前插件读取无名旧 Agent 的稳定 fallback name；list 不 spawn，send C 才懒唤醒 A/C，A 无新模型回合；随后直连，新增 registry 只有 v2，新增模型调用没有旧接口。三个源文件 SHA-256 前后相同，详见结果的 `legacy.hashes`。
 
+### 本轮 Watchdog 有向边真实验证
+
+命令：`PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:watchdog`。该脚本直接使用真实 `NativeProcessRuntime` child 和 `AgentManager`，不依赖 root 模型是否注册扩展工具；模型为 **`openai-codex/gpt-5.6-luna` / high**。
+
+- 结果：**PASS**；证据 `.local/implementation/actual-watchdog-result-2026-09-20T17-36-05.628Z.json`。
+- 父→子消息在 60 秒后产生 `alertCount: 1`，自动续期后约 120 秒产生 `alertCount: 2`；`deadlineAt`、`deadlineAlertedAt` 和状态均符合预期，child 保持 `open/idle`。
+- child→parent 的 `DONE` 报告返回 `delivered`，不携带 `doneWithinMs`，不产生第三次告警。
+- child 进程正常关闭，未遗留受控进程。
+
 ## 严格退出与清理
 
 观察者只正常关闭 root，或注入计划内的 root/中间 SIGKILL（busy 另有 root SIGSTOP）。没有手动补杀后代、guardian/reaper 或延长失败 oracle。记录的退出均低于 3 秒；最终 harness 另加入总耗时断言，避免把 close 等待与随后 disappearance 等待各算一段而放宽总门槛；在最终 restore/busy 复测通过。

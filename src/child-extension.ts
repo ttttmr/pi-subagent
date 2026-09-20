@@ -177,7 +177,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds completion (1min–24h, default 30min); an overdue alert wakes you once if the recipient has not replied in time.",
+    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds parent→descendant completion (1min–24h, default 30min); an overdue alert renews the sender→recipient watchdog until the recipient replies. A newer message on that edge replaces it. Child→parent reports do not arm a watchdog.",
     parameters: AgentSendParameters,
     execute: async (_toolCallId, params, signal) => {
       signal?.throwIfAborted();
@@ -199,7 +199,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the initial message's completion (default 30min); an overdue alert wakes you if the recipient has not replied in time.",
+  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the parent→descendant initial delegation (default 30min); an overdue alert renews the sender→recipient watchdog until the recipient replies. Child→parent reports do not arm a watchdog.",
     parameters: AgentCreateParameters,
     execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, ...(params.doneWithinMs === undefined ? {} : { doneWithinMs: params.doneWithinMs }), config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
   pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories; pass name to read one profile's current on-disk definition including its prompt; agent_status detail exposes an agent's frozen creation-time snapshot. Profiles are optional.", parameters: AgentProfilesParameters,

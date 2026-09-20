@@ -42,13 +42,13 @@ export function runtimeFaultMessage(receipt: RuntimeFaultReceipt): { content: st
 
 /** Behavior-policy alert: the bound came from the sender, so the alert is diagnostic, not a failure. */
 export function watchdogAlertMessage(receipt: WatchdogAlertReceipt): { content: string; details: Record<string, unknown> } {
-  const { toAgentId, childAgentId, childName, alertKind, messageId, deadlineAt, waitedMs, readAt, activity, agentState, observedAt } = receipt;
+  const { toAgentId, childAgentId, childName, alertKind, alertCount, messageId, deadlineAt, waitedMs, readAt, activity, agentState, observedAt } = receipt;
   const name = childName ?? childAgentId;
   const message = boundedText(receipt.message, 1024, "message deadline exceeded");
   return {
     content: `Agent watchdog: ${name} (${childAgentId}) · ${alertKind} · ${message} (${observedAt})`,
     details: {
-      toAgentId, childAgentId, alertKind, message, messageId, deadlineAt, waitedMs, observedAt,
+      toAgentId, childAgentId, alertKind, message, ...(alertCount === undefined ? {} : { alertCount }), messageId, deadlineAt, waitedMs, observedAt,
       ...(childName ? { childName } : {}), ...(readAt ? { readAt } : {}),
       ...(activity ? { activity } : {}), ...(agentState ? { agentState } : {}),
     },

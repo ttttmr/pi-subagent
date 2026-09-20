@@ -1,6 +1,6 @@
 # Child Agent watchdog：工作状态、进展与父级响应告警
 
-状态：**事件一（`3561077`）与事件二均已实施**。事件二为单一 `doneWithinMs` 完成上限（默认 30 分钟，1min–24h），到期未完成向发送方推一次 `overdue` watchdog 告警。
+状态：**事件一（`3561077`）与事件二均已实施**。事件二为单一 `doneWithinMs` 完成上限（默认 30 分钟，1min–24h），到期未完成向发送方推 `overdue` watchdog 告警，并自动复制同一发送方→接收方有向边的 Watchdog；同一来源的新消息覆盖旧 Watchdog，不同来源独立。
 
 ## 核心目标
 
@@ -98,7 +98,7 @@ parentMessage: pending | read | settled | reply-observed
 - `sentAt`：父级消息被接受并持久化的时间（`MessageRecord.createdAt`）；
 - `readAt`：子 Agent 的 `delivered` 事件时间（`MessageRecord.readAt`）；
 - `settledAt`：`agent_settled` 的时间；
-- `deadlineAt`：`sentAt + doneWithinMs`，由持久化的 `doneWithinMs` 推出。
+- `deadlineAt`：当前 Watchdog 周期的截止时间；首次为 `sentAt + doneWithinMs`，每次到期告警后自动推进一个 `doneWithinMs` 周期。
 
 内部时长计算使用单调时钟，避免系统时间回拨；持久化和通知使用 ISO wall-clock 时间。
 
@@ -114,7 +114,7 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
   → 到期未完成 → 父级 watchdog 通知
 ```
 
-它必须有上下限并由 manager 校验；允许父级为长任务放宽上限，但不允许 `Infinity` 或负数。每次发消息都是独立上限——首次创建可以给复杂任务一小时，完成后的下一次 `agent_send` 可以给简单任务十五分钟。
+它必须有上下限并由 manager 校验；允许父级为长任务放宽上限，但不允许 `Infinity` 或负数。只有父→后代委派消息保存并使用这个上限；子→父的结果报告不启动 Watchdog。同一发送方→接收方边上只有最新消息的 Watchdog 生效，因此后续 `agent_send` 可以用新的周期替换旧周期。
 
 不设 `doneWithinMs` 的消息没有任何计时——不发明父级没有表达的政策，避免对闲聊式消息告警疲劳。
 
@@ -126,17 +126,17 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 - 长期存活、平时 idle 的 agent（例如常驻助手）会被"总时长"误杀。
 - 它把"进程存活时长"与"回合是否有进展"混为一谈。
 
-结论：额度必须绑在 **委派的任务（消息）** 上，而不是进程寿命。每次 `agent_send` 设独立上限——首次创建可以给复杂任务一小时，下一次发消息给简单任务十五分钟。
+结论：额度必须绑在 **父→后代委派任务（消息）** 上，而不是进程寿命。向下的 `agent_send` 保存独立上限，但活动计时按发送方→接收方有向边维护；新消息可以给同一边换成更短或更长的周期。向上的 child→parent 报告不进入 Watchdog。
 
-## 事件二具体设计（待批准）
+## 事件二具体设计（已实施）
 
 ### 组件
 
-只有一个检测器：`AgentManager` 持有的 `MessageDeadlineWatchdog`（新 `src/core/watchdog.ts`）。所有 send（root→child、child→parent、child→child）都汇聚到 `manager.send`，`delivered`/`settled` 生命周期事件也在这里汇合——manager 是唯一能同时看到"消息被接受""消息被读""回合结束"三份证据的位置。runtime 层完全不动。
+只有一个检测器：`AgentManager` 持有的 `MessageDeadlineWatchdog`（`src/core/watchdog.ts`）。所有 send（root→child、child→parent、child→child）都汇聚到 `manager.send`；Watchdog 以发送方→接收方有向边为 key，新消息替换该边旧 Watchdog，多个来源互不覆盖。`delivered`/`settled` 生命周期事件也在这里汇合——manager 是唯一能同时看到"消息被接受""消息被读""回合结束"三份证据的位置。runtime 层完全不动。
 
 ### 语义
 
-- `doneWithinMs` = "把这件事交给你，上限这么久内回复"。deadline = `createdAt + doneWithinMs`，**从发送时刻起算**，包含排队等待时间——父级的期望是"我发出后这么久内收到你的回复"。
+- `doneWithinMs` = "把这件事交给你，上限这么久内回复"。首次 deadline = `createdAt + doneWithinMs`，**从发送时刻起算**，包含排队等待时间；到期告警后自动延期同样的周期，直到回复或终止。父级的期望是"我发出后这么久内收到你的回复"。
 - **完成的判据**：收到回信——接收方读消息后（`readAt` 存在）向发送方发出任何消息，即 `doneAt` + 解除计时。判据是回复而不是 settle：子 Agent 可以把活转给自己的 subagent 再 idle 等待，回合结束不代表委派有了交代，回消息才算。覆盖所有形态：
   - 排队未读到期 → 告警"仍未读"，附当前 activity（queued behind turn / unconfirmed）；
   - 已读未回到期 → 告警"已读 X 但无回复"，附当前 activity/state；
@@ -148,20 +148,21 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
   - Agent 停止/退出 → 到期仍告警"已停止未回复"，runtime_fault 另有自己的通知。
 - 每次 `agent_send` / `agent_create` 的初始 `message` 都可带独立上限。未显式设置时使用 **30 分钟系统默认值**（`DEFAULT_DONE_WITHIN_MS`）——每条被委派的消息都受监管，父级只为非典型任务调大或调小。
 - **校验**：整数，60_000 ≤ v ≤ 86_400_000（1 分钟–24 小时）。非法值 `WATCHDOG_BUDGET_INVALID`。
-- **路由**：告警发给**消息发送方**（fromAgentId）——谁设上限谁收告警。
-- **每条消息每个上限只告警一次**。
+- **路由**：告警发给**向下委派消息的发送方**（fromAgentId）——谁设上限谁收告警；向上的 child→parent 报告没有告警。
+- **同一发送方→接收方 Watchdog 每个周期告警一次**；每次到期自动复制并推进 deadline，直到回复、终态、关闭或被同一来源的新消息覆盖。
 
 ### 持久化
 
-- `message.doneWithinMs` — decode 校验范围内整数；`deadlineAt` 由 `createdAt + doneWithinMs` 推出，不单独存。
+- `message.doneWithinMs` — decode 校验范围内整数；用于首次及每次自动延期的周期。
+- `message.deadlineAt` — 当前有向边 Watchdog 的持久化截止时间。
 - `message.readAt` — `delivered` 时写入的 ISO 时间；`updatedAt` 不可靠（后续告警写入会覆盖），需独立字段。
 - `message.completionCancelledAt` — 调用者通过 `agent_close` 取消已读取消息完成等待的 ISO 时间；restore 不重新 arm。
-- `message.deadlineAlertedAt` — 告警发出的 ISO 时间；restore 去重 + 审计。
-- **restore**：manager 构造后扫描带 `doneWithinMs` 的消息重建计时器：未到期按剩余时间重排；已到期未告警的补发一次（停机期间确实违约）；已告警或已取消不重复；已满足的（read + 有 settle）不恢复。
+- `message.deadlineAlertedAt` / `message.deadlineAlertCount` — 最近一次告警时间与自动延期次数。
+- **restore**：manager 构造后按发送方→接收方有向边只恢复最新消息的 Watchdog：未到期按剩余时间重排；已到期且发送方有 runtime 时补发并自动延期；已满足/取消/终态的边不恢复。
 
 ### 告警通道
 
-- `WatchdogAlertReceipt { toAgentId, childAgentId, childName?, kind: "overdue", message, observedAt, messageId, deadlineAt, waitedMs, readAt?, activity?, agentState? }`。
+- `WatchdogAlertReceipt { toAgentId, childAgentId, childName?, alertKind: "overdue", message, alertCount?, observedAt, messageId, deadlineAt, waitedMs, readAt?, activity?, agentState? }`。
 - `AgentRuntime.deliverWatchdogAlert?` — RootRuntime 进自己的 MessageBox；NativeProcessRuntime 经 bridge `watchdog_alert` 帧发给 child extension。
 - 注入 `pi-subagent-watchdog` customType，`display: true`，`deliverAs: "followUp"`，批末 `triggerTurn: true`。
 - 文案明确"超出上限未完成"而非失败结论，附名称、ID、已读/未读证据、当前 activity/state、`agent_status`/`agent_read` 建议。
@@ -183,10 +184,10 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 | 文件 | 内容 |
 |---|---|
-| `src/core/types.ts` | `WatchdogAlertReceipt`；`MessageRecord.doneWithinMs`/`readAt`/`completionCancelledAt`/`deadlineAlertedAt`；`SendInput.doneWithinMs`；上下限常量；`AgentRuntime.deliverWatchdogAlert?` |
-| `src/core/watchdog.ts`（新） | `MessageDeadlineWatchdog`：arm/disarm/到期判定/restore 重排，注入式时钟 |
+| `src/core/types.ts` | `WatchdogAlertReceipt`；`MessageRecord.doneWithinMs`/`deadlineAt`/`readAt`/`completionCancelledAt`/`deadlineAlertedAt`/`deadlineAlertCount`；`SendInput.doneWithinMs`；上下限常量；`AgentRuntime.deliverWatchdogAlert?` |
+| `src/core/watchdog.ts`（新） | `MessageDeadlineWatchdog`：按 source→target edge arm/disarm/自动延期/restore，注入式时钟 |
 | `src/core/manager.ts` | `delivered`/`settled`/消息终态接入 deadline watchdog；到期 → `notifyWatchdogAlert`（发消息发送方） |
-| `src/core/state.ts` | `acceptMessage` 接收 `doneWithinMs`；`markMessageDelivery` 写 `readAt`；`markDeadlineAlerted`；decode 校验三个新字段 |
+| `src/core/state.ts` | `acceptMessage` 接收 `doneWithinMs` 并持久化 `deadlineAt`；`markMessageDelivery` 写 `readAt`；`markDeadlineAlerted` 自动延期/计数；decode 校验 watchdog 字段 |
 | `src/bridge/protocol.ts` | `message` 帧可选 `doneWithinMs`；`child_create` 顶层可选 `doneWithinMs`；新 `watchdog_alert` 帧 + 校验 |
 | `src/tool-contract.ts` | `AgentSendParameters.doneWithinMs`、`AgentCreateParameters.doneWithinMs` |
 | `src/core/receipt.ts`、`src/extension.ts`、`src/child-extension.ts` | `pi-subagent-watchdog` 注入；child `agent_send`/`agent_create` 透传 `doneWithinMs` |
@@ -197,18 +198,19 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 ## 确定性 oracle（实施时）
 
-- 带 `doneWithinMs` 的消息：上限内收到回信 → 无告警，`doneAt` 落库。
+- 父→后代带 `doneWithinMs` 的消息：上限内收到回信 → 无告警，`doneAt` 落库。
+- 子→父的结果报告（即使输入显式带 `doneWithinMs`）只投递、不持久化完成上限、不告警。
 - 上限内只 read + settled（无回信）→ 到期仍告警：idle 等待自己的 subagent 不算完成。
-- 到期未读 → 一次 `overdue` 告警，文案含"未读"证据与当前 activity；`deadlineAlertedAt` 落库。
-- 已读未回到期 → 一次 `overdue` 告警，含 readAt、已等待时长、当前 activity/state。
+- 到期未读 → `overdue` 告警，文案含"未读"证据与当前 activity；`deadlineAlertedAt`/`deadlineAlertCount` 落库，Watchdog 自动延期。
+- 已读未回到期 → `overdue` 告警，含 readAt、已等待时长、当前 activity/state；后续周期继续告警。
 - 回信晚于已读时刻 → 解除计时；回信早于已读（readAt 不存在或 createdAt < readAt）→ 不解除；回信先于 readAt 入库 → read 落库反向补判。
 - 读后 turn_error → 直接父级名下计时解除，不告警；其他 owner 与未读消息保留计时。
 - `agent_interrupt` 成功 → 调用方名下未完成计时解除；其他 owner 保留。
 - `agent_close` 成功 → 调用方名下、目标子树内已读取消息的计时解除，`completionCancelledAt` 落库。
 - dropped/failed 终态 → 解除计时，不告警；unknown 保留计时。
-- 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时不写 `deadlineAlertedAt`，留给 restore 重试。
-- 每条消息只告警一次；告警后回信仍补记 `doneAt`（alerted, replied later）。
-- restore：未到期重排、到期未告警补发一次、已告警不重复、已满足不恢复。
+- 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时不写 `deadlineAlertedAt`，留给 restore 重试。每次成功续期递增 `deadlineAlertCount`。
+- 同一 source→target 边每个周期告警一次；告警后自动延期，回信仍补记 `doneAt`（alerted, replied later）。
+- restore：每条有向边只恢复最新消息；未到期重排、到期补发并自动延期、已满足/终止不恢复。
 - 越界/非整数 `doneWithinMs` → `WATCHDOG_BUDGET_INVALID`，不产生消息。
 - 通知 `triggerTurn: true`、`display: true`；不触发任何 abort/close；不改 `message.status`。
 
