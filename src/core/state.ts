@@ -277,7 +277,7 @@ export class StateCore {
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
-  /** A settle at-or-after readAt discharged the completion bound. */
+  /** A reply at-or-after readAt discharged the completion bound. */
   markMessageDone(messageId: string, doneAt: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);

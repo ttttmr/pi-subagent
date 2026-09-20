@@ -136,13 +136,15 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 ### 语义
 
-- `doneWithinMs` = "把这件事交给你，上限这么久完成"。deadline = `createdAt + doneWithinMs`，**从发送时刻起算**，包含排队等待时间——父级的期望是"我发出后这么久内办完"，不区分等待和工作。
-- **完成的判据**：消息被读（`delivered`）**且**读后观察到一次 `agent_settled`。覆盖所有形态：
+- `doneWithinMs` = "把这件事交给你，上限这么久内回复"。deadline = `createdAt + doneWithinMs`，**从发送时刻起算**，包含排队等待时间——父级的期望是"我发出后这么久内收到你的回复"。
+- **完成的判据**：收到回信——接收方读消息后（`readAt` 存在）向发送方发出任何消息，即 `doneAt` + 解除计时。判据是回复而不是 settle：子 Agent 可以把活转给自己的 subagent 再 idle 等待，回合结束不代表委派有了交代，回消息才算。覆盖所有形态：
   - 排队未读到期 → 告警"仍未读"，附当前 activity（queued behind turn / unconfirmed）；
-  - 已读未 settle 到期 → 告警"已读 X 前，仍在 <activity>"；
-  - 读后 settle（含 turn_error 回合）→ 解除计时；turn_error 已由事件一单独通知，不重复告警；
-  - 消息 dropped/failed/unknown → 解除计时，由投递状态通道负责；
-  - Agent 停止/退出 → 到期仍告警"已停止未完成"，runtime_fault 另有自己的通知。
+  - 已读未回到期 → 告警"已读 X 但无回复"，附当前 activity/state；
+  - 读后回信 → 解除计时（以回信 accept 入库为准，不要求送达；回信先于 readAt 入库时由 read 落库反向补判）；未读消息不被回信解除（回信与未读消息无因果关系）；
+  - 读后 turn_error → 解除直接父级名下计时（父级已由事件一单独唤醒，不重复告警）；其他 owner 与未读消息保留计时；
+  - `agent_interrupt` 成功 → 解除调用方名下未完成计时（调用方已手动接管）；其他 owner 的计时保留、到期各自告警；
+  - 消息 dropped/failed → 解除计时，由投递状态通道负责；unknown 保留计时（投递未决，到期仍告警）；
+  - Agent 停止/退出 → 到期仍告警"已停止未回复"，runtime_fault 另有自己的通知。
 - 每次 `agent_send` / `agent_create` 的初始 `message` 都可带独立上限。未显式设置时使用 **30 分钟系统默认值**（`DEFAULT_DONE_WITHIN_MS`）——每条被委派的消息都受监管，父级只为非典型任务调大或调小。
 - **校验**：整数，60_000 ≤ v ≤ 86_400_000（1 分钟–24 小时）。非法值 `WATCHDOG_BUDGET_INVALID`。
 - **路由**：告警发给**消息发送方**（fromAgentId）——谁设上限谁收告警。
@@ -171,7 +173,7 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 - **不做 activity 分档阈值 / 无进展检测**：系统猜不到任务该跑多久，上限由父级给；无上限的消息不计时。
 - **不自动 interrupt**：告警只到发送方，保持"代码管生命周期、模型决定工作"。
-- **不加 `replyTo`**：完成判据是 read+settled，不需要回复关联协议。
+- **不加 `replyTo`**：完成判据是"收到回信"（任意回传消息，读后发生即算），不需要逐条回复关联协议。
 - **不做 replyWithin/readWithin 双预算**：一个 deadline 已覆盖"没读"和"没做完"两种未完成，证据在告警文本里区分。
 - **告警不改 status/activity/state**：与 `turn_error`、`runtime_fault` 同级的诊断，不是结论。
 
@@ -193,20 +195,23 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 ## 确定性 oracle（实施时）
 
-- 带 `doneWithinMs` 的消息：上限内 read + settled → 无告警。
+- 带 `doneWithinMs` 的消息：上限内收到回信 → 无告警，`doneAt` 落库。
+- 上限内只 read + settled（无回信）→ 到期仍告警：idle 等待自己的 subagent 不算完成。
 - 到期未读 → 一次 `overdue` 告警，文案含"未读"证据与当前 activity；`deadlineAlertedAt` 落库。
-- 已读未 settle 到期 → 一次 `overdue` 告警，含 readAt、已等待时长、当前 activity/state。
-- 读后 settle（含 turn_error 回合）→ 解除计时，不告警。
-- dropped/failed/unknown 终态 → 解除计时，不告警。
-- 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时静默跳过。
-- 每条消息只告警一次；告警后完成不再通知。
+- 已读未回到期 → 一次 `overdue` 告警，含 readAt、已等待时长、当前 activity/state。
+- 回信晚于已读时刻 → 解除计时；回信早于已读（readAt 不存在或 createdAt < readAt）→ 不解除；回信先于 readAt 入库 → read 落库反向补判。
+- 读后 turn_error → 直接父级名下计时解除，不告警；其他 owner 与未读消息保留计时。
+- `agent_interrupt` 成功 → 调用方名下未完成计时解除；其他 owner 保留。
+- dropped/failed 终态 → 解除计时，不告警；unknown 保留计时。
+- 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时不写 `deadlineAlertedAt`，留给 restore 重试。
+- 每条消息只告警一次；告警后回信仍补记 `doneAt`（alerted, replied later）。
 - restore：未到期重排、到期未告警补发一次、已告警不重复、已满足不恢复。
 - 越界/非整数 `doneWithinMs` → `WATCHDOG_BUDGET_INVALID`，不产生消息。
 - 通知 `triggerTurn: true`、`display: true`；不触发任何 abort/close；不改 `message.status`。
 
 ## 已决与待决
 
-已决（用户批准）：单一 `doneWithinMs` 参数；无 activity 分档阈值；无 replyTo/双预算；完成判据 read+settled；不自动 interrupt；上下限 1min–24h；未显式设置时使用 30 分钟默认值。
+已决（用户批准）：单一 `doneWithinMs` 参数；无 activity 分档阈值；无 replyTo/双预算；完成判据=收到回信（settle 不算；interrupt 解除调用方名下、turn_error 解除直接父级名下）；不自动 interrupt 子进程；上下限 1min–24h；未显式设置时使用 30 分钟默认值。
 
 ## 授权边界
 

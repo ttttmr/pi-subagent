@@ -38,6 +38,15 @@ send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
+每条消息携带完成上限 `doneWithinMs`（整数 1min–24h，缺省 30min），deadline = `createdAt + doneWithinMs`，从发送时刻起算、排队等待计入。它衡量的是"委派后多久收到回复"：接收方可以把活转给自己的 subagent 再 idle 等待，所以回合 settle 不算完成，回复才算。manager 持有的 `MessageDeadlineWatchdog`（`core/watchdog.ts`）为每条带上限的消息排一个一次性计时器；它永不作用于 Agent，只在到期时上报发送方。计时器在四种情况下取消：
+
+- **回复**：接收方向发送方发出任何消息且 `readAt ≤ 回信 createdAt` → `doneAt` + disarm，以回信被 accept 入库为准（不要求送达——接收方的报告义务以发出为界）。不要求 replyTo 关联——回信本身就代表委派有了交代；未读消息不被回信解除（`readAt` 必须已存在；若回信先于 readAt 入库，read 落库时反向补判）。
+- **终态**：消息进入 `failed`/`dropped`（发送被拒，或接收方退出丢弃未读入站），由投递状态通道负责，不再计时；`unknown` 保留计时（投递未决，到期仍告警）。
+- **干预**：`agent_interrupt` 成功时解除**调用方名下**未完成 bound——调用方已手动接管，其他 owner 的 bound 保留计时、到期各自告警；读后 turn_error 只解除**直接父级名下** bound（父级已被 turn_error 唤醒，不重复告警），未读 bound 同样保留。
+- **清理**：manager dispose 全部取消（计时器 unref，不阻止进程退出）；restore 对未到期消息按剩余时间重排，已到期未告警的补发一次判定。
+
+到期不等于告警：触发时再核对记录，已 done/已告警/终态静默跳过；发送方无 live runtime 时不写 `deadlineAlertedAt`，留给 restore 重试而非丢警。告警经 `deliverWatchdogAlert` 发给消息发送方（谁设上限谁收），每条消息只发一次，附未读/已读未回证据与当前 activity/state；不改 status/activity/state，不 interrupt 不杀进程；告警后回复仍补记 `doneAt`（"alerted, replied later"）。
+
 ## 生命周期
 
 interrupt 对一个后代执行 abort，只暂停它的当前回合；保留身份、会话、进程、后代及排队未读的入站消息。消息继续保留在原生队列中，接收方在下一次处理输入时读到，并接着执行那个排队回合。abort 要等子进程变为 idle，因此会在队列排空后才返回；排队回合过长可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认），不报失败。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。

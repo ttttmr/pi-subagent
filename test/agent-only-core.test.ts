@@ -64,7 +64,7 @@ test("caller-relative list has fixed self/parent headers and pages only descenda
 
 test("interrupt preserves subtree and supports later input; close needs explicit ordered resume", async () => {
   const { manager, create, runtimes } = fixture(); await create("a"); await create("c", "a");
-  await manager.interrupt("a");
+  await manager.interrupt("r", "a");
   assert.equal(runtimes.get("a")?.aborts, 1); assert.equal(runtimes.get("c")?.closes, 0);
   await manager.send({ fromAgentId: "r", toAgentId: "a", text: "continue", delivery: "steer" });
   assert.equal(runtimes.get("a")?.sends[0]?.delivery, "steer");

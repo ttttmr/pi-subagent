@@ -89,7 +89,7 @@ test("interrupt does not discard a message already in flight", async () => {
   // Hold the send inside the runtime so the interrupt lands while it is in flight.
   const gate = deferred<{ delivered: boolean }>(); runtimes.get("a")!.sendGate = gate.promise;
   const sending = send(); await runtimes.get("a")!.sendEntered.promise;
-  assert.equal((await manager.interrupt("a")).accepted, true);
+  assert.equal((await manager.interrupt("r", "a")).accepted, true);
   assert.equal(runtimes.get("a")!.aborts, 1);
   gate.resolve({ delivered: true });
   // Interrupt pauses the turn, not the delivery: the in-flight send still lands.
@@ -111,7 +111,7 @@ test("creation configuration remains fixed across messages, close, resume and re
   const { manager, port, send } = setup();
   const model = { provider: "fixture", id: "fake-model" };
   await manager.create({ name: "configured", agentId: "a", parentAgentId: "r", cwd: "/tmp", childSessionFile: "a.jsonl", model, thinkingLevel: "high" });
-  await send(); await manager.interrupt("a"); await manager.close("a"); await manager.resume("a");
+  await send(); await manager.interrupt("r", "a"); await manager.close("a"); await manager.resume("a");
   const restored = new AgentManager(port, { create() { throw new Error("must not spawn"); } });
   for (const state of [manager.state, restored.state]) {
     assert.deepEqual(state.getAgent("a")?.model, model);
@@ -195,7 +195,7 @@ test("interrupt is not blocked behind pending delivery and leaves descendants un
   const gate = deferred<{ delivered: boolean }>(); runtimes.get("a")!.sendGate = gate.promise;
   const sending = send(); await runtimes.get("a")!.sendEntered.promise;
   try {
-    assert.equal((await manager.interrupt("a")).accepted, true);
+    assert.equal((await manager.interrupt("r", "a")).accepted, true);
     assert.equal(runtimes.get("a")!.aborts, 1);
     assert.equal(runtimes.get("c")!.aborts, 0);
     assert.equal(runtimes.get("c")!.closes, 0);
@@ -320,7 +320,7 @@ test("a send during the interrupt window is rejected, and succeeds once it settl
   let releaseAbort!: () => void;
   const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve; });
   runtimes.get("a")!.abort = async () => { await abortGate; runtimes.get("a")!.aborts++; return { accepted: true, observedAt: observation().observedAt }; };
-  const interrupting = manager.interrupt("a");
+  const interrupting = manager.interrupt("r", "a");
   // The window is open: a new send must not enter the registry while the turn is being paused.
   await assert.rejects(send("during"), /AGENT_INTERRUPTING/);
   releaseAbort();
@@ -336,7 +336,7 @@ test("a pending interrupt keeps the child's own activity instead of claiming idl
   // The child reports busy, then the interrupt times out while its queue is still draining.
   manager.state.markActivity("a", "tool");
   runtime.abort = async () => ({ accepted: true, observedAt: observation().observedAt, error: "PI_SUBAGENT_ABORT_PENDING: pause requested, completion unconfirmed" });
-  const result = await manager.interrupt("a");
+  const result = await manager.interrupt("r", "a");
   assert.equal(result.accepted, true);
   assert.equal(manager.state.getAgent("a")?.activity, "tool", "a draining child is still busy, so readState keeps saying queued");
 });
@@ -345,7 +345,7 @@ test("a settled interrupt marks the child idle", async () => {
   const { manager, runtimes, create } = setup();
   await create("a");
   manager.state.markActivity("a", "tool");
-  const result = await manager.interrupt("a");
+  const result = await manager.interrupt("r", "a");
   assert.equal(result.accepted, true);
   assert.equal(manager.state.getAgent("a")?.activity, "idle");
 });

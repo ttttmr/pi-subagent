@@ -81,7 +81,7 @@ export class RootRuntime implements AgentRuntime {
     this.emit({ type: "delivered", messageId, observation });
   }
   recordActivity(activity: import("./core/types.ts").AgentActivity): void { this.emit({ type: "activity", activity, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
-  /** Root turns settle like child turns: the settle discharges message deadlines addressed to root. */
+  /** Root turns settle like child turns; the settled event marks the agent idle. */
   recordSettled(): void { this.emit({ type: "settled", observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
   deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
     try {
@@ -207,7 +207,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
   pi.on("tool_execution_start", () => rootRuntime?.recordActivity("tool"));
   pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
-  // The settled lifecycle event already marks the agent idle; it also discharges deadlines.
+  // The settled lifecycle event marks the agent idle.
   pi.on("agent_settled", () => rootRuntime?.recordSettled());
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
@@ -215,7 +215,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const details = message.details as { messageId?: string } | undefined;
     if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the initial message's completion (default 30min); an overdue alert wakes you if it is not read and settled in time.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the initial message's completion (default 30min); an overdue alert wakes you if the recipient has not replied in time.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await createChild(current, ctx, rootAgentId, {
       name: params.name, cwd: params.cwd, profile: params.profile,
@@ -223,7 +223,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       ...(params.model ? { model: parseModel(params.model) } : {}),
     }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel, params.doneWithinMs));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy, message waits behind its turn), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds completion (1min–24h, default 30min); an overdue alert wakes you once if the message is not read and settled in time. Set it per message to match the task's size.", parameters: AgentSendParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy, message waits behind its turn), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds completion (1min–24h, default 30min); an overdue alert wakes you once if the recipient has not replied in time. Set it per message to match the task's size.", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery, doneWithinMs: params.doneWithinMs }));
   } });
@@ -297,7 +297,7 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
     case "status": return manager.state.agentStatus(targetId);
     default:
       if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
-      if (message.action === "interrupt") return manager.interrupt(targetId);
+      if (message.action === "interrupt") return manager.interrupt(callerId, targetId);
       if (message.action === "resume") return manager.resume(targetId);
       return { agents: await manager.close(targetId) };
   }

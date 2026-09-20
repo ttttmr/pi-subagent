@@ -18,9 +18,6 @@ export class AgentManager {
   private readonly interrupts = new Set<string>();
   private lifecycleFailure?: Error;
   private readonly deadlines: MessageDeadlineWatchdog;
-  /** Last settle timestamp per agent; settle and delivered frames travel different
-   * channels, so discharge compares timestamps, not arrival order. */
-  private readonly lastSettled = new Map<string, string>();
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
   private recordLifecycleFailure(error: unknown): void {
@@ -58,6 +55,13 @@ export class AgentManager {
     if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
     const message = this.state.acceptMessage(input);
     this.deadlines.arm(message);
+    // A reply is what completes a delegation: this send may discharge bounds the
+    // peer set on messages it sent us earlier and we already read.
+    for (const pending of this.state.getMessages()) {
+      if (pending.toAgentId !== message.fromAgentId || pending.fromAgentId !== message.toAgentId) continue;
+      if (pending.doneWithinMs === undefined || !pending.readAt || pending.doneAt) continue;
+      if (pending.readAt <= message.createdAt) { this.state.markMessageDone(pending.messageId, message.createdAt); this.deadlines.disarm(pending.messageId); }
+    }
     return this.deliver(message);
   }
 
@@ -149,7 +153,7 @@ export class AgentManager {
    * the sender keeps a live message rather than a dropped one. Closing or exiting the
    * reader is what makes queued messages undeliverable, and those paths still drop them.
    */
-  async interrupt(agentId: string) {
+  async interrupt(callerId: string, agentId: string) {
     this.assertHealthy();
     this.state.assertOpenChain(agentId);
     if (this.interrupts.has(agentId)) throw new StateError("AGENT_INTERRUPTING", agentId);
@@ -159,6 +163,14 @@ export class AgentManager {
       this.state.assertOpenChain(agentId);
       const runtime = this.runtimes.get(agentId);
       const result = runtime ? await runtime.abort(this.requireAgent(agentId)) : { accepted: true, observedAt: new Date().toISOString() };
+      // A deliberate interrupt voids the caller's own time expectation — other senders'
+      // bounds keep timing so they still get their own evidence if no reply comes.
+      if (result.accepted) {
+        for (const message of this.state.getMessages(agentId)) {
+          if (message.toAgentId !== agentId || message.fromAgentId !== callerId || message.doneAt) continue;
+          this.deadlines.disarm(message.messageId);
+        }
+      }
       // A pending interrupt means the child is still draining its queue, so its own activity
       // events keep describing reality. Marking idle here would make readState call a
       // still-busy recipient "unconfirmed" and invite a resend.
@@ -228,19 +240,22 @@ export class AgentManager {
       // and emits no event here, so it stays receipt-free.
       if (!wasDelivered) this.notifyOutcome(message, "delivered", event.observation.observedAt);
     } else if (event.type === "settled") {
-      this.lastSettled.set(agentId, event.observation.observedAt);
+      // A settle alone does not discharge: the turn may have ended to wait on its
+      // own subagent, so completion is measured by a reply, not by going idle.
       this.state.markActivity(agentId, "idle", event.observation);
-      // A settle at-or-after read discharges the message's completion bound.
-      for (const message of this.state.getMessages(agentId)) {
-        // doneAt stays truthful even when the alert already fired: the record reads
-        // "alerted, finished later" rather than pretending the work never landed.
-        if (message.toAgentId !== agentId || message.doneWithinMs === undefined || !message.readAt || message.doneAt) continue;
-        if (message.readAt <= event.observation.observedAt) { this.state.markMessageDone(message.messageId, event.observation.observedAt); this.deadlines.disarm(message.messageId); }
-      }
     } else if (event.type === "turn_error") {
       // A settled turn ended with a model/provider error: the child cannot report
       // for itself, so record the reason and wake the parent with a notification.
       this.state.markTurnError(agentId, event.error, event.observation);
+      // The errored turn already wakes the direct parent on its own, so only the
+      // parent's read bounds disarm — a second alert would repeat the same failure.
+      // Other senders' bounds keep timing and get their own evidence at expiry;
+      // unread messages stay armed too — they still queue behind later turns.
+      const parentId = agent.parentAgentId;
+      for (const message of this.state.getMessages(agentId)) {
+        if (message.toAgentId !== agentId || message.fromAgentId !== parentId || !message.readAt || message.doneAt) continue;
+        this.deadlines.disarm(message.messageId);
+      }
       this.notifyTurnError(agentId, event);
     } else if (event.type === "runtime_fault") {
       if (agent.state === "closing" || agent.state === "closed") return;
@@ -300,14 +315,18 @@ export class AgentManager {
     }
   }
 
-  /** Write readAt, then discharge the bound if a settle already covered this read. */
+  /** Write readAt, then check whether an already-accepted reply now qualifies as
+   * discharge — delivered and reply frames can land in one socket batch, in which
+   * case the reply's accept-time scan ran before this readAt existed. */
   private markDelivered(messageId: string, observedAt?: string): MessageRecord {
     const stored = this.state.markMessageDelivery(messageId, "delivered", undefined, observedAt);
-    const lastSettle = this.lastSettled.get(stored.toAgentId);
-    if (stored.readAt && lastSettle && stored.readAt <= lastSettle && !stored.doneAt) {
-      this.state.markMessageDone(stored.messageId, lastSettle);
-      this.deadlines.disarm(stored.messageId);
+    if (!stored.readAt || stored.doneAt) return stored;
+    let replyAt: string | undefined;
+    for (const reply of this.state.getMessages()) {
+      if (reply.fromAgentId !== stored.toAgentId || reply.toAgentId !== stored.fromAgentId) continue;
+      if (reply.createdAt >= stored.readAt && (replyAt === undefined || reply.createdAt < replyAt)) replyAt = reply.createdAt;
     }
+    if (replyAt) { this.state.markMessageDone(stored.messageId, replyAt); this.deadlines.disarm(stored.messageId); }
     return stored;
   }
 
@@ -315,7 +334,7 @@ export class AgentManager {
   private onDeadline(messageId: string): void {
     const message = this.state.getMessage(messageId);
     if (!message || message.doneAt || message.deadlineAlertedAt) return;
-    // "done" here means read+settled; a message that was only read is still unfinished.
+    // "done" here means a reply was observed; a message only read is still unanswered.
     if (message.status === "dropped" || message.status === "failed") return;
     // No live sender runtime means nobody can be woken: leave the bound unalerted so a
     // later runtime registration (restore re-arm) retries instead of losing the alert.
@@ -333,13 +352,13 @@ export class AgentManager {
     const waitedMs = Math.max(0, Date.parse(observedAt) - Date.parse(message.createdAt));
     const expected = `${Math.round((message.doneWithinMs ?? 0) / 60_000)}min`;
     const evidence = message.readAt
-      ? `read at ${message.readAt} but still unfinished`
+      ? `read at ${message.readAt} but no reply observed`
       : `still unread (${this.readState(message)})`;
     const state = `activity: ${target?.activity ?? "unknown"}, state: ${target?.state ?? "unknown"}`;
     const receipt: WatchdogAlertReceipt = {
       toAgentId: message.fromAgentId, childAgentId: message.toAgentId, alertKind: "overdue",
       ...(target?.name ? { childName: target.name } : {}),
-      message: boundedText(`Agent did not finish within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "message deadline exceeded"),
+      message: boundedText(`Agent did not reply within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "message deadline exceeded"),
       messageId: message.messageId, deadlineAt, waitedMs,
       ...(message.readAt ? { readAt: message.readAt } : {}),
       ...(target ? { activity: target.activity, agentState: target.state } : {}),

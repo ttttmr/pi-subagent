@@ -102,7 +102,7 @@ export interface MessageRecord {
   doneWithinMs?: number;
   /** When the recipient's delivered event landed; distinct from updatedAt, which later writes overwrite. */
   readAt?: string;
-  /** When a settle after readAt discharged the bound. */
+  /** When a reply after readAt discharged the bound. */
   doneAt?: string;
   /** When the overdue alert was delivered; dedupes restore re-arms. */
   deadlineAlertedAt?: string;
@@ -138,7 +138,7 @@ export interface RuntimeFaultReceipt {
 export interface WatchdogAlertReceipt {
   /** Alert recipient: the message sender that set the bound. */
   toAgentId: string;
-  /** The watched recipient that did not finish in time. */
+  /** The watched recipient that did not reply in time. */
   childAgentId: string;
   childName?: string;
   alertKind: "overdue";

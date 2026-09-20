@@ -206,7 +206,7 @@ export function registerWatchdogAlertRenderer(pi: ExtensionAPI): void {
     const alertKind = String(details.alertKind ?? "overdue");
     const text = String(details.message ?? "no detail recorded");
     const observedAt = String(details.observedAt ?? "");
-    const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} ${alertKind} · did not finish in time`, error: `${text} · ${observedAt}` });
+    const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} ${alertKind} · did not reply in time`, error: `${text} · ${observedAt}` });
     const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
     card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));

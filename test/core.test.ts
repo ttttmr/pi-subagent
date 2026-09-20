@@ -151,7 +151,7 @@ test("restore reconstructs all relations without starting runtimes", async () =>
 test("interrupt keeps the Agent and closed Agent needs explicit resume", async () => {
   const { manager, create, runtimes } = setup();
   await create("a");
-  assert.equal((await manager.interrupt("a")).accepted, true);
+  assert.equal((await manager.interrupt("r", "a")).accepted, true);
   assert.notEqual(manager.state.getAgent("a")?.state, "closed");
   await manager.close("a");
   await assert.rejects(manager.send({ fromAgentId: "r", toAgentId: "a", text: "ordinary" }), (error: unknown) => error instanceof StateError && error.code === "AGENT_CLOSED");
@@ -216,7 +216,7 @@ test("interrupt pauses the turn and keeps queued messages readable", async () =>
   const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
   assert.equal(message.status, "accepted");
   assert.equal(message.readState, "queued");
-  await manager.interrupt("c");
+  await manager.interrupt("r", "c");
   // The turn is paused, but the native queue still holds the message: it stays
   // accepted and the sender keeps a live message instead of a dropped receipt.
   const queued = manager.state.getMessage(message.messageId);
@@ -257,7 +257,7 @@ test("an interrupt does not drop a message that a later read still confirms", as
   await create("a"); await create("c", "a");
   runtimes.get("c")!.readConfirmed = false;
   const message = await manager.send({ fromAgentId: "a", toAgentId: "c", text: "queued" });
-  await manager.interrupt("c");
+  await manager.interrupt("r", "c");
   assert.equal(manager.state.getMessage(message.messageId)?.status, "accepted");
   // The recipient flushed the message: the read wins and the sender is notified.
   runtimes.get("c")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });

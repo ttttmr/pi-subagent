@@ -71,15 +71,163 @@ test("every message gets the default 30-minute bound unless overridden", async (
   assert.equal(manager.state.getMessage(message.messageId)?.doneWithinMs, DEFAULT_DONE_WITHIN_MS);
 });
 
-test("read plus settle inside the bound discharges the deadline silently", async () => {
+test("a settle inside the bound does not discharge: only a reply does", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a");
   const message = await send("a", { doneWithinMs: 60_000 });
   assert.equal(message.readAt !== undefined, true);
+  // The turn ends but the child may now be idle waiting on its own subagent —
+  // going quiet is not a report, so the bound stays armed and still alerts.
   runtimes.get("a")!.emit({ type: "settled", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
-  assert.equal(manager.state.getMessage(message.messageId)?.doneAt !== undefined, true);
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, undefined);
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
+  assert.match(runtimes.get("r")!.alerts[0]!.message, /no reply observed/);
+});
+
+test("a reply from the recipient discharges the bound silently", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  const message = await send("a", { doneWithinMs: 60_000 });
+  assert.equal(message.readAt !== undefined, true);
+  const reply = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "done: here is the result" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, reply.createdAt);
   scheduler.advance(120_000);
   assert.deepEqual(runtimes.get("r")!.alerts, []);
+});
+
+test("a reply sent before the message was read does not discharge the bound", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  const message = await send("a", { doneWithinMs: 60_000 });
+  assert.equal(message.readAt, undefined);
+  // 'a' reports on earlier work without having read this message: not a reply to it.
+  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "unrelated report" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, undefined);
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
+});
+
+test("a turn_error after read disarms the bound; the parent is already woken", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  const message = await send("a", { doneWithinMs: 60_000 });
+  assert.equal(message.readAt !== undefined, true);
+  runtimes.get("a")!.emit({ type: "turn_error", error: "provider exploded", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
+  scheduler.advance(120_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, undefined);
+});
+
+test("a turn_error does not disarm a bound on a still-unread message", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  await send("a", { doneWithinMs: 60_000 });
+  runtimes.get("a")!.emit({ type: "turn_error", error: "provider exploded", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
+  assert.match(runtimes.get("r")!.alerts[0]!.message, /still unread/);
+});
+
+test("interrupt disarms the caller's pending bounds on the interrupted agent", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  await send("a", { doneWithinMs: 60_000 });
+  runtimes.get("a")!.readConfirmed = false;
+  await send("a", { doneWithinMs: 60_000 });
+  await manager.interrupt("r", "a");
+  scheduler.advance(120_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+});
+
+test("interrupt keeps other senders' bounds armed", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a"); await create("c", "a");
+  await send("a", { doneWithinMs: 60_000 });                                    // r→a bound
+  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 });
+  await manager.interrupt("r", "a");
+  scheduler.advance(61_000);
+  // r's own expectation is void, but c's bound on 'a' keeps timing and alerts c.
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+  assert.equal(runtimes.get("c")!.alerts.length, 1);
+  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+});
+
+test("a turn_error disarms only the direct parent's bounds on the agent", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a"); await create("c", "a");
+  await send("a", { doneWithinMs: 60_000 });                                    // r→a; a's parent is r
+  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 });
+  runtimes.get("a")!.emit({ type: "turn_error", error: "provider exploded", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
+  scheduler.advance(61_000);
+  // r was already woken by the turn_error notification; c gets its own alert.
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+  assert.equal(runtimes.get("c")!.alerts.length, 1);
+  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+});
+
+test("one reply discharges every eligible pending bound", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  const first = await send("a", { doneWithinMs: 60_000 });
+  const second = await send("a", { doneWithinMs: 60_000 });
+  const reply = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "both done" });
+  assert.equal(manager.state.getMessage(first.messageId)?.doneAt, reply.createdAt);
+  assert.equal(manager.state.getMessage(second.messageId)?.doneAt, reply.createdAt);
+  scheduler.advance(120_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+});
+
+test("a reply discharges only bounds owned by its target", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a"); await create("c", "a");
+  await send("a", { doneWithinMs: 60_000 });                                    // r→a bound
+  const cBound = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "do it", doneWithinMs: 60_000 }); // c→a bound
+  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "report to r" });
+  scheduler.advance(61_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+  assert.equal(runtimes.get("c")!.alerts.length, 1);
+  assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
+});
+
+test("a second reply does not rewrite doneAt", async () => {
+  const { manager, create, send } = setup();
+  await create("a");
+  const message = await send("a", { doneWithinMs: 60_000 });
+  const first = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "done" });
+  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "more detail" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, first.createdAt);
+});
+
+test("a reply accepted before the read lands still discharges once readAt exists", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  const message = await send("a", { doneWithinMs: 120_000 });
+  // The reply is accepted while the record is still unread — the accept-time scan
+  // cannot see readAt yet, so the read's own arrival completes the check.
+  const reply = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "reply racing the read" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, undefined);
+  runtimes.get("a")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: new Date(scheduler.nowMs - 1_000).toISOString() } });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, reply.createdAt);
+  scheduler.advance(240_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+});
+
+test("a reply predating the read does not discharge when the read lands", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  const message = await send("a", { doneWithinMs: 60_000 });
+  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "stale report" });
+  // The late delivered frame stamps readAt after the reply's createdAt: the reply
+  // predates the read, so it cannot be the response to this delegation.
+  runtimes.get("a")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: new Date(scheduler.nowMs + 1_000).toISOString() } });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, undefined);
+  scheduler.advance(61_000);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
 });
 
 test("an unread message past its bound alerts the sender once with evidence", async () => {
@@ -114,7 +262,7 @@ test("a read but unsettled message alerts with read evidence and recipient state
   assert.equal(alert.readAt, manager.state.getMessage(message.messageId)?.readAt);
   assert.equal(alert.activity, "tool");
   assert.equal(alert.agentState, "open");
-  assert.match(alert.message, /still unfinished/);
+  assert.match(alert.message, /no reply observed/);
 });
 
 test("terminal outcomes disarm the deadline: dropped messages never alert", async () => {
@@ -139,53 +287,31 @@ test("the alert goes to the message sender, not the tree root", async () => {
   assert.deepEqual(runtimes.get("r")!.alerts, []);
 });
 
-test("a settle before read does not discharge the bound", async () => {
+test("a late read followed by a reply still discharges the bound", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a");
   runtimes.get("a")!.readConfirmed = false;
+  const message = await send("a", { doneWithinMs: 120_000 });
+  // The queued message is read late; the reply afterwards still counts.
+  runtimes.get("a")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
+  const reply = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "late but done" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, reply.createdAt);
+  scheduler.advance(240_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+});
+
+test("an alert stays truthful when the reply arrives after it fired", async () => {
+  const { manager, runtimes, scheduler, create, send } = setup();
+  await create("a");
   const message = await send("a", { doneWithinMs: 60_000 });
-  // This settle predates the read: the message was still queued when the turn ended.
-  runtimes.get("a")!.emit({ type: "settled", observation: { observedAt: new Date(scheduler.nowMs - 1).toISOString() } });
-  runtimes.get("a")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: new Date(scheduler.nowMs + 1000).toISOString() } });
   scheduler.advance(61_000);
   assert.equal(runtimes.get("r")!.alerts.length, 1);
-});
-
-test("a settle that lands before the delivered frame still discharges the bound", async () => {
-  const { manager, runtimes, scheduler, create, send } = setup();
-  await create("a");
-  runtimes.get("a")!.readConfirmed = false;
-  const message = await send("a", { doneWithinMs: 60_000 });
-  // The child read at t1 and settled at t2, but the settle event reaches the parent
-  // before the delivered frame — timestamps, not arrival order, decide discharge.
-  const t1 = new Date(scheduler.nowMs + 1_000).toISOString();
-  const t2 = new Date(scheduler.nowMs + 2_000).toISOString();
-  runtimes.get("a")!.emit({ type: "settled", observation: { observedAt: t2 } });
-  runtimes.get("a")!.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: t1 } });
-  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, t2);
+  // The report lands late: doneAt records it instead of pretending it never came.
+  const reply = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "sorry, took longer" });
+  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, reply.createdAt);
+  assert.equal(manager.state.getMessage(message.messageId)?.deadlineAlertedAt !== undefined, true);
   scheduler.advance(120_000);
-  assert.deepEqual(runtimes.get("r")!.alerts, []);
-});
-
-test("an in-window read settled mid-send still discharges the bound", async () => {
-  const { manager, runtimes, scheduler, create, send } = setup();
-  await create("a");
-  const rt = runtimes.get("a")!;
-  const t1 = new Date(scheduler.nowMs + 1_000).toISOString();
-  const t2 = new Date(scheduler.nowMs + 2_000).toISOString();
-  const original = rt.send.bind(rt);
-  // The child reads at t1, its turn settles at t2, and only then does the parent's
-  // send() return carrying the true read stamp — not the parent's processing time.
-  rt.send = async (agent, message) => {
-    const result = await original(agent, message);
-    rt.emit({ type: "settled", observation: { observedAt: t2 } });
-    return { ...result, observation: { observedAt: t1 } };
-  };
-  const message = await send("a", { doneWithinMs: 60_000 });
-  assert.equal(manager.state.getMessage(message.messageId)?.readAt, t1);
-  assert.equal(manager.state.getMessage(message.messageId)?.doneAt, t2);
-  scheduler.advance(120_000);
-  assert.deepEqual(runtimes.get("r")!.alerts, []);
+  assert.equal(runtimes.get("r")!.alerts.length, 1);
 });
 
 test("an alert with no sender runtime stays unalerted and lands on later registration", async () => {
@@ -232,7 +358,7 @@ test("restore re-arms live bounds, replays expired ones once, and skips finished
   const expired = await send("a", { doneWithinMs: 60_000 });
   const finished = await send("a", { doneWithinMs: 60_000 });
   runtimes.get("a")!.emit({ type: "delivered", messageId: finished.messageId, observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
-  runtimes.get("a")!.emit({ type: "settled", observation: { observedAt: new Date(scheduler.nowMs).toISOString() } });
+  await manager.send({ fromAgentId: "a", toAgentId: "r", text: "finished report" });
   scheduler.advance(61_000); // expired's deadline passes while "down"; pending's does not.
   assert.equal(runtimes.get("r")!.alerts.length, 1); // the expired message alerted pre-restore
   const alertedAt = manager.state.getMessage(expired.messageId)?.deadlineAlertedAt;
@@ -260,14 +386,14 @@ test("restore re-arms live bounds, replays expired ones once, and skips finished
 test("watchdog_alert bridge envelope and receipt preserve evidence fields", () => {
   const receipt: WatchdogAlertReceipt = {
     toAgentId: "r", childAgentId: "a", childName: "a", alertKind: "overdue",
-    message: "Agent did not finish within 30min: a (a) · message m1 · still unread (queued) · activity: tool, state: open · inspect with agent_status / agent_read",
+    message: "Agent did not reply within 30min: a (a) · message m1 · still unread (queued) · activity: tool, state: open · inspect with agent_status / agent_read",
     messageId: "m1", deadlineAt: "d", waitedMs: 1_800_000, activity: "tool", agentState: "open", observedAt: "t",
   };
   assert.equal(isBridgeMessage({ type: "watchdog_alert", ...receipt }), true);
   assert.equal(isBridgeMessage({ type: "watchdog_alert", ...receipt, alertKind: "stalled" }), false);
   assert.equal(isBridgeMessage({ type: "watchdog_alert", ...receipt, waitedMs: -1 }), false);
   const { content, details } = watchdogAlertMessage(receipt);
-  assert.match(content, /did not finish within 30min/);
+  assert.match(content, /did not reply within 30min/);
   assert.equal(details.alertKind, "overdue");
   assert.equal(details.messageId, "m1");
   assert.equal(WATCHDOG_ALERT_TYPE, "pi-subagent-watchdog");
