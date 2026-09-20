@@ -137,7 +137,12 @@ export class NativeProcessRuntime implements AgentRuntime {
       }, timeoutMs: this.options.controlTimeoutMs ?? 30_000 });
       this.rpc.onEvent((event) => {
         if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
-        if (event.type === "rpc_parse_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: String(event.error ?? "RPC output could not be parsed"), observedAt: new Date().toISOString() });
+        if (event.type === "rpc_parse_error" && !this.expectedClose) {
+          // The decoder already drops the offending line; keep a bounded head excerpt
+          // so the fault identifies which event overran or malformed the stream.
+          const head = typeof event.line === "string" && event.line.length > 0 ? ` · line head: ${event.line.slice(0, 200)}` : "";
+          this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: `${String(event.error ?? "RPC output could not be parsed")}${head}`, observedAt: new Date().toISOString() });
+        }
         const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
         if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, observation: this.observation(agent) });
         // Pi forwards the settled run's messages on agent_end; the last assistant
