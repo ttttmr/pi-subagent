@@ -1,6 +1,6 @@
 # Child Agent watchdog：工作状态、进展与父级响应告警
 
-状态：**事件一已实施，事件二未实施**。本文件继续记录行为 Watchdog 的设计与待决问题；事件二实施需单独推进。
+状态：**事件一（`3561077`）与事件二均已实施**。事件二为单一 `doneWithinMs` 完成上限（默认 30 分钟，1min–24h），到期未完成向发送方推一次 `overdue` watchdog 告警。
 
 ## 核心目标
 
@@ -93,38 +93,30 @@ parentMessage: pending | read | settled | reply-observed
 
 ## 时间指标与传递方式
 
-时间不能只用一个 `timeout` 表示。至少保留这些时间点：
+需要的时间点只有四个：
 
-- `sentAt`：父级消息被接受并持久化的时间；
-- `readAt`：子 Agent 的 `delivered` 事件时间；
-- `turnStartedAt`：Pi 发出 `agent_start` 的时间；
-- `lastProgressAt`：最近一次有效 session progress event 的时间；
+- `sentAt`：父级消息被接受并持久化的时间（`MessageRecord.createdAt`）；
+- `readAt`：子 Agent 的 `delivered` 事件时间（`MessageRecord.readAt`）；
 - `settledAt`：`agent_settled` 的时间；
-- `replyObservedAt`：观察到子 Agent 向父级发送消息的时间。
+- `deadlineAt`：`sentAt + doneWithinMs`，由持久化的 `doneWithinMs` 推出。
 
-内部时长计算使用单调时钟，避免系统时间回拨；持久化和通知使用 ISO wall-clock 时间。父级看到的是“已静默多久/消息已等待多久”，而不是依赖客户端自己计算的绝对截止时间。
+内部时长计算使用单调时钟，避免系统时间回拨；持久化和通知使用 ISO wall-clock 时间。
 
-时间策略分成两层：
+时间策略只有一层：**父级在发消息时给出的完成上限** `doneWithinMs`。“这件事交给你，上限这么久做完”——父级比系统更清楚任务量级：长 build/test 设一小时，简单问答设十五分钟。系统不猜任何 activity 的“合法静默时间”，所以不存在按状态分档的阈值表。
 
-1. **系统健康阈值**：generating/tool 等 activity 的无进展阈值，由 watchdog 的全局默认值控制。不能由目标 Agent 关闭或无限调大，否则被监控对象可以自行隐藏卡死。
-2. **父级请求预算**：父级在发送一条确实期待回复的消息时，可以在 `agent_send` 增加可选的 watchdog 配置：
-   - `readWithinMs`：消息被接受后，期望多久内被子 Agent 读取；
-   - `replyWithinMs`：消息被读取后，期望多久内观察到回合结束/回复证据。
-   这两个值都是消息级预算，不是进程总寿命，也不替代无进展检测。
-
-这个请求预算应随 `MessageRecord` 一起持久化，路径为：
+这个上限随 `MessageRecord` 一起持久化，路径为：
 
 ```text
-agent_send({ watchdog: { readWithinMs, replyWithinMs } })
-  → SendInput.watchdog
-  → MessageRecord.watchdog
-  → delivered/read/settled/reply 观察
-  → 父级 watchdog 通知
+agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
+  → SendInput.doneWithinMs
+  → MessageRecord.doneWithinMs
+  → read / settled 观察
+  → 到期未完成 → 父级 watchdog 通知
 ```
 
-它必须有上下限并由 manager 校验；允许父级为长任务放宽“期望回复时间”，但不允许传 `Infinity`、关闭系统 stall 检测或让目标 Agent 自己修改自己的安全阈值。创建 Agent 时不传总 timeout，因为那会再次把回合预算错误地绑定到 Agent 生命周期。
+它必须有上下限并由 manager 校验；允许父级为长任务放宽上限，但不允许 `Infinity` 或负数。每次发消息都是独立上限——首次创建可以给复杂任务一小时，完成后的下一次 `agent_send` 可以给简单任务十五分钟。
 
-当前 message-only 合同没有逐消息 `replyTo`，所以 `replyObservedAt` 只能表示“观察到 outbound message”，不能严格证明它就是该请求的业务回复。若以后需要强保证，应单独增加轻量 request/reply 关联协议，而不是把相关性藏进 watchdog。
+不设 `doneWithinMs` 的消息没有任何计时——不发明父级没有表达的政策，避免对闲聊式消息告警疲劳。
 
 ## 为什么"创建时的总时间额度"不够
 
@@ -134,118 +126,88 @@ agent_send({ watchdog: { readWithinMs, replyWithinMs } })
 - 长期存活、平时 idle 的 agent（例如常驻助手）会被"总时长"误杀。
 - 它把"进程存活时长"与"回合是否有进展"混为一谈。
 
-结论：额度必须绑在 **turn** 上。每次从 idle 进入 generating 视为新回合、新计时。
+结论：额度必须绑在 **委派的任务（消息）** 上，而不是进程寿命。每次 `agent_send` 设独立上限——首次创建可以给复杂任务一小时，下一次发消息给简单任务十五分钟。
 
-## 建议设计：按回合的无进展看门狗
+## 事件二具体设计（待批准）
 
-核心信号是**进展心跳**。子进程 RPC 已对每个 session 事件输出 JSON（`rpc-mode.js` 对 session 事件统一 `toJsonEvent`），`NativeProcessRuntime.rpc.onEvent` 已能收到，目前只把其中几个映射成 activity。可用作心跳的事件：
+### 组件
 
-- `message_update`（每个 token/delta）
-- `tool_execution_start` / `tool_execution_end`
-- `auto_retry_start` / `auto_retry_end`
-- `auto_compaction_start` / `auto_compaction_end`
-- `agent_start` / `agent_end` / `agent_settled`
+只有一个检测器：`AgentManager` 持有的 `MessageDeadlineWatchdog`（新 `src/core/watchdog.ts`）。所有 send（root→child、child→parent、child→child）都汇聚到 `manager.send`，`delivered`/`settled` 生命周期事件也在这里汇合——manager 是唯一能同时看到"消息被接受""消息被读""回合结束"三份证据的位置。runtime 层完全不动。
 
-规则：
+### 语义
 
-- 每个**进展事件**刷新 `lastProgressAt`。
-- 处于 busy（`generating` / `tool` / `compacting` / `retrying`）且 `now - lastProgressAt > 阈值` → 发出一次 `stall` 生命周期事件。
-- `agent_settled` → 回合结束，解除计时；`agent_end` 只作为回合末消息/错误缓冲事件，不单独解除计时。
-- **每个静默期只告警一次**；进展恢复后重置，之后再卡会再次告警（新事件）。
+- `doneWithinMs` = "把这件事交给你，上限这么久完成"。deadline = `createdAt + doneWithinMs`，**从发送时刻起算**，包含排队等待时间——父级的期望是"我发出后这么久内办完"，不区分等待和工作。
+- **完成的判据**：消息被读（`delivered`）**且**读后观察到一次 `agent_settled`。覆盖所有形态：
+  - 排队未读到期 → 告警"仍未读"，附当前 activity（queued behind turn / unconfirmed）；
+  - 已读未 settle 到期 → 告警"已读 X 前，仍在 <activity>"；
+  - 读后 settle（含 turn_error 回合）→ 解除计时；turn_error 已由事件一单独通知，不重复告警；
+  - 消息 dropped/failed/unknown → 解除计时，由投递状态通道负责；
+  - Agent 停止/退出 → 到期仍告警"已停止未完成"，runtime_fault 另有自己的通知。
+- 每次 `agent_send` / `agent_create` 的初始 `message` 都可带独立上限。未显式设置时使用 **30 分钟系统默认值**（`DEFAULT_DONE_WITHIN_MS`）——每条被委派的消息都受监管，父级只为非典型任务调大或调小。
+- **校验**：整数，60_000 ≤ v ≤ 86_400_000（1 分钟–24 小时）。非法值 `WATCHDOG_BUDGET_INVALID`。
+- **路由**：告警发给**消息发送方**（fromAgentId）——谁设上限谁收告警。
+- **每条消息每个上限只告警一次**。
 
-父级收到的是**通知，不是自动动作**：
+### 持久化
 
-- 注入一条系统消息到父级会话（`triggerTurn` 唤醒），文案类似
-  `Agent may be stalled: <name> (<id>) · no progress for 12m · last activity: generating · inspect with agent_status / agent_read`；
-- `AgentRecord` 记 `lastStall { silentForMs, activity, observedAt }`，`agent_status` 可见；
-- **不自动 abort、不自动 close**。长构建、长工具、慢 provider 都可能是合法静默，误杀比多看一眼更糟。父级看到告警后自行决定 `agent_interrupt` 还是 `agent_send`。
+- `message.doneWithinMs` — decode 校验范围内整数；`deadlineAt` 由 `createdAt + doneWithinMs` 推出，不单独存。
+- `message.readAt` — `delivered` 时写入的 ISO 时间；`updatedAt` 不可靠（后续告警写入会覆盖），需独立字段。
+- `message.deadlineAlertedAt` — 告警发出的 ISO 时间；restore 去重 + 审计。
+- **restore**：manager 构造后扫描带 `doneWithinMs` 的消息重建计时器：未到期按剩余时间重排；已到期未告警的补发一次（停机期间确实违约）；已告警不重复；已满足的（read + 有 settle）不恢复。
 
-## 实施设计草案
+### 告警通道
 
-### 回合状态与心跳
+- `WatchdogAlertReceipt { toAgentId, childAgentId, childName?, kind: "overdue", message, observedAt, messageId, deadlineAt, waitedMs, readAt?, activity?, agentState? }`。
+- `AgentRuntime.deliverWatchdogAlert?` — RootRuntime 进自己的 MessageBox；NativeProcessRuntime 经 bridge `watchdog_alert` 帧发给 child extension。
+- 注入 `pi-subagent-watchdog` customType，`display: true`，`deliverAs: "followUp"`，批末 `triggerTurn: true`。
+- 文案明确"超出上限未完成"而非失败结论，附名称、ID、已读/未读证据、当前 activity/state、`agent_status`/`agent_read` 建议。
+- `kind` 预留扩展位（如未来加 stall），本期只有 `overdue`。
 
-看门狗放在 `NativeProcessRuntime`，因为它是唯一同时拥有原始 Pi RPC 事件和子进程生命周期的层；`AgentManager` 只消费一个新的 `stall` 生命周期事件，不自行轮询子进程。
+### 测试接缝
 
-每个 runtime 维护一个当前回合状态：
+`MessageDeadlineWatchdog` 构造接收 `now()`、`schedule`/`cancel` 注入；manager 构造加可选参数，测试用手动时钟。不依赖真实等待。
 
-```text
-idle
-  └─ agent_start → generating
-       ├─ tool_execution_start → tool
-       ├─ auto_compaction_start → compacting
-       └─ auto_retry_start → retrying
-```
+### 明确不做
 
-以下事件刷新进度并重新计算截止时间：
-
-- `agent_start`：开启一轮并立即记一次进展；
-- `message_update`：token/delta 心跳；
-- `tool_execution_start` / `tool_execution_end`；
-- `auto_compaction_start` / `auto_compaction_end`；
-- `auto_retry_start` / `auto_retry_end`。
-
-`agent_end` 只记录回合末消息，`agent_settled` 才终止看门狗并清理 timer。这样可以覆盖“有 `agent_end` 但永远没有 settle”以及“工具开始后永不结束”两类静默。`rpc_exit`、close 和 runtime 替换也必须清理 timer。
-
-每个静默期只允许一次 `stall`；收到下一次进展后解除告警状态，之后再次静默可以再次告警。未知 RPC 事件、stderr、控制 RPC 响应不算进展，避免把“进程仍能响应控制面”误判为业务回合有进展。
-
-### 定时器与测试接缝
-
-使用按截止时间重置的 one-shot timer，而不是固定 interval。每次状态或进展事件到达时取消旧 timer，并按当前 activity 的阈值重新安排。看门狗构造接收 `now`、timer scheduler 和阈值表的可替换实现，生产环境使用真实时钟，测试使用手动 scheduler，不依赖真实等待。
-
-默认只提供全局常量；不增加 `agent_create` 的 per-Agent timeout，也不把超时写入 Agent 身份配置。这样每个后续回合都能使用一致规则，且不会把进程寿命误当作回合寿命。
-
-### 事件与通知路径
-
-1. `NativeProcessRuntime` 超时后发出 `{ type: "stall", activity, silentForMs, lastProgressAt, observation }`；runtime 自己不 abort/close。
-2. `AgentManager.handleRuntimeEvent` 调 `StateCore.markStall`，追加 `lastStall`，并通过现有直接父级路由调用 `deliverStall`。
-3. `RootRuntime` 和 `NativeProcessRuntime` 都实现 `deliverStall`：前者直接进自己的 `MessageBox`，后者经 bridge 发送给子 Agent。
-4. root/child extension 把 bridge 消息渲染为 `pi-subagent-stall` 自定义消息，`deliverAs: "followUp"`，最后一条消息带 `triggerTurn: true`，不伪造 `MessageRecord`，不改变 queued message 语义。
-5. `lastStall` 作为普通 Agent 快照持久化；restore 只恢复历史告警，不重新启动 timer 或重复通知。
-
-通知内容必须明确是“可能卡住”而不是失败结论，并包含 Agent 名称/ID、当前 activity、静默时长、最近进展时间及 `agent_status` / `agent_read` 建议。通知投递失败只保留状态，不影响 runtime 生命周期。
-
-### 与现有活动状态的关系
-
-watchdog 只观察 runtime 的回合事件；`agent_status` 仍显示真实的 `activity`。`stall` 不把 Agent 改成 error/idle，也不改变 send 的 accepted/delivered 语义。它是独立的历史诊断字段，父级收到通知后再决定是否调用 `agent_interrupt` 或发送消息。
-
-## 阈值方案（待定）
-
-| 方案 | 行为 | 优点 | 缺点 |
-|---|---|---|---|
-| A. 单一阈值 | 任何 busy 状态静默超时即告警 | 简单 | 长工具（如 20 分钟 build）误报 |
-| B. 工具感知（推荐） | `generating` 静默 > 5 分钟告警；`tool` 静默 > 30 分钟告警 | 贴合真实卡死（挂起多在生成期） | 两个常量 |
-| C. 创建时传入 | 创建参数带 timeout | 每任务可调 | 覆盖不到后续回合 |
+- **不做 activity 分档阈值 / 无进展检测**：系统猜不到任务该跑多久，上限由父级给；无上限的消息不计时。
+- **不自动 interrupt**：告警只到发送方，保持"代码管生命周期、模型决定工作"。
+- **不加 `replyTo`**：完成判据是 read+settled，不需要回复关联协议。
+- **不做 replyWithin/readWithin 双预算**：一个 deadline 已覆盖"没读"和"没做完"两种未完成，证据在告警文本里区分。
+- **告警不改 status/activity/state**：与 `turn_error`、`runtime_fault` 同级的诊断，不是结论。
 
 ## 改动面（实施时）
 
 | 文件 | 内容 |
 |---|---|
-| `src/core/types.ts` | `RuntimeLifecycleEvent` 加 `stall`；`StallReceipt`；可选 `deliverStall?` |
-| `src/rpc/agent-runtime.ts` | 进展时间戳 + 看门狗定时器；可用 `spawnRpc` 接缝测试，无需真实模型 |
-| `src/core/manager.ts` | 处理 `stall` → 记录 + 通知直接父级（复用 `notifyTurnError` 的路由模式） |
-| `src/core/state.ts` | `markStall`；decode/restore 保留 `lastStall` |
-| `src/core/receipt.ts`、`src/extension.ts`、`src/child-extension.ts` | `pi-subagent-stall` 通知注入 |
-| `src/ui/agent-renderers.ts`、`src/ui/agent-detail.ts` | 告警卡片 + 详情显示 |
-| `skills/agent-coordination/SKILL.md`、README、design | 说明"卡死会告警、需人工检查、不会自动杀" |
-| `test/stall.test.ts` | 确定性 oracle |
+| `src/core/types.ts` | `WatchdogAlertReceipt`；`MessageRecord.doneWithinMs`/`readAt`/`deadlineAlertedAt`；`SendInput.doneWithinMs`；上下限常量；`AgentRuntime.deliverWatchdogAlert?` |
+| `src/core/watchdog.ts`（新） | `MessageDeadlineWatchdog`：arm/disarm/到期判定/restore 重排，注入式时钟 |
+| `src/core/manager.ts` | `delivered`/`settled`/消息终态接入 deadline watchdog；到期 → `notifyWatchdogAlert`（发消息发送方） |
+| `src/core/state.ts` | `acceptMessage` 接收 `doneWithinMs`；`markMessageDelivery` 写 `readAt`；`markDeadlineAlerted`；decode 校验三个新字段 |
+| `src/bridge/protocol.ts` | `message` 帧可选 `doneWithinMs`；`child_create` 顶层可选 `doneWithinMs`；新 `watchdog_alert` 帧 + 校验 |
+| `src/tool-contract.ts` | `AgentSendParameters.doneWithinMs`、`AgentCreateParameters.doneWithinMs` |
+| `src/core/receipt.ts`、`src/extension.ts`、`src/child-extension.ts` | `pi-subagent-watchdog` 注入；child `agent_send`/`agent_create` 透传 `doneWithinMs` |
+| `src/rpc/agent-runtime.ts` | 仅加 `deliverWatchdogAlert`（一行转发，同 `deliverRuntimeFault`） |
+| `src/ui/agent-renderers.ts` | `pi-subagent-watchdog` 告警卡片 |
+| `skills/agent-coordination/SKILL.md`、README、design | `doneWithinMs` 语义、告警含义、不自动杀 |
+| `test/watchdog-deadline.test.ts`（新） | 确定性 oracle |
 
 ## 确定性 oracle（实施时）
 
-- busy 且静默超阈值 → 一次 `stall` 事件 + `lastStall` 落 state + 直接父级收到通知。
-- 静默期内有进展事件 → 不告警，计时重置。
-- 同一静默期不重复告警；恢复进展后再卡 → 再次告警。
-- `agent_settled` → 解除计时，不告警。
-- 孙级 stall → 通知直接父级而非 root。
-- idle 的 agent 不告警（额度绑回合，不绑进程存活）。
-- restore 后 `lastStall` 保留。
-- 通知 `triggerTurn: true`、`display: true`；不触发任何 abort/close。
+- 带 `doneWithinMs` 的消息：上限内 read + settled → 无告警。
+- 到期未读 → 一次 `overdue` 告警，文案含"未读"证据与当前 activity；`deadlineAlertedAt` 落库。
+- 已读未 settle 到期 → 一次 `overdue` 告警，含 readAt、已等待时长、当前 activity/state。
+- 读后 settle（含 turn_error 回合）→ 解除计时，不告警。
+- dropped/failed/unknown 终态 → 解除计时，不告警。
+- 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时静默跳过。
+- 每条消息只告警一次；告警后完成不再通知。
+- restore：未到期重排、到期未告警补发一次、已告警不重复、已满足不恢复。
+- 越界/非整数 `doneWithinMs` → `WATCHDOG_BUDGET_INVALID`，不产生消息。
+- 通知 `triggerTurn: true`、`display: true`；不触发任何 abort/close；不改 `message.status`。
 
-## 待决问题
+## 已决与待决
 
-1. 阈值方案选 A / B / C（倾向 B），具体数值？
-2. 是否在连续多次 stall 或极长时间后升级为自动 `interrupt`（只暂停、保留会话与队列）？倾向**先不自动**，只告警，保持"代码管生命周期、模型决定工作"的边界。
-3. 是否给 `agent_create` 增加可选 `timeout` 覆盖？按简单优先倾向先不加，用全局默认 + 环境变量做测试接缝。
+已决（用户批准）：单一 `doneWithinMs` 参数；无 activity 分档阈值；无 replyTo/双预算；完成判据 read+settled；不自动 interrupt；上下限 1min–24h；未显式设置时使用 30 分钟默认值。
 
 ## 授权边界
 
-未实施。实施前需用户批准；不 commit / push；不改全局配置；不修改其它项目。
+已实施。提交与推送仍需用户授权。

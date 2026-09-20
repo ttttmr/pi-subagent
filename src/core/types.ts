@@ -1,5 +1,6 @@
 export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
 export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
+export const AGENT_ACTIVITIES: readonly string[] = ["idle", "generating", "tool", "compacting", "retrying", "unknown"];
 export const AGENT_STATES: readonly string[] = ["starting", "open", "closing", "stopped", "closed", "unknown"];
 /** Activity that makes a queued message wait for the recipient's current turn to end. */
 export const BUSY_ACTIVITIES: readonly AgentActivity[] = ["generating", "tool", "compacting", "retrying"];
@@ -37,6 +38,13 @@ export function boundedText(value: unknown, max: number, fallback = "unspecified
 /** Sends wait this long for the recipient session to flush the message; an in-window
  * read is returned inline, a later read confirms via the delivered event plus a receipt. */
 export const READ_CONFIRM_TIMEOUT_MS = 5_000;
+
+/** Bounds for the per-message completion deadline `doneWithinMs`. The parent knows the
+ * task's magnitude, so the bound is a delegation policy, not a system-guessed timeout. */
+export const DONE_WITHIN_MIN_MS = 60_000;
+export const DONE_WITHIN_MAX_MS = 86_400_000;
+/** Every delegated message carries a completion bound; unset means the 30-minute floor. */
+export const DEFAULT_DONE_WITHIN_MS = 1_800_000;
 
 /** Interrupt waits for the child to become idle, which includes draining its queue. */
 export const ABORT_TIMEOUT_MS = 120_000;
@@ -90,6 +98,14 @@ export interface MessageRecord {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  /** Completion bound in ms from `createdAt`; defaulted to DEFAULT_DONE_WITHIN_MS at accept. */
+  doneWithinMs?: number;
+  /** When the recipient's delivered event landed; distinct from updatedAt, which later writes overwrite. */
+  readAt?: string;
+  /** When a settle after readAt discharged the bound. */
+  doneAt?: string;
+  /** When the overdue alert was delivered; dedupes restore re-arms. */
+  deadlineAlertedAt?: string;
 }
 
 export interface RuntimeObservation {
@@ -115,6 +131,25 @@ export interface RuntimeFaultReceipt {
   code: string;
   phase: RuntimeFaultPhase;
   message: string;
+  observedAt: string;
+}
+
+/** Behavior-policy alert: a delegated message exceeded its completion bound. Diagnostic only. */
+export interface WatchdogAlertReceipt {
+  /** Alert recipient: the message sender that set the bound. */
+  toAgentId: string;
+  /** The watched recipient that did not finish in time. */
+  childAgentId: string;
+  childName?: string;
+  alertKind: "overdue";
+  /** Bounded human-readable explanation with evidence. */
+  message: string;
+  messageId: string;
+  deadlineAt: string;
+  waitedMs: number;
+  readAt?: string;
+  activity?: AgentActivity;
+  agentState?: AgentState;
   observedAt: string;
 }
 
@@ -190,6 +225,8 @@ export interface SendInput {
   toAgentId: string;
   text: string;
   delivery?: MessageDelivery;
+  /** Expected completion bound in ms; defaults to DEFAULT_DONE_WITHIN_MS. */
+  doneWithinMs?: number;
 }
 
 export interface AgentRuntime {
@@ -210,6 +247,8 @@ export interface AgentRuntime {
   deliverTurnError?(receipt: TurnErrorReceipt): void;
   /** Best-effort deterministic runtime/protocol fault pushed into the parent's session. */
   deliverRuntimeFault?(receipt: RuntimeFaultReceipt): void;
+  /** Best-effort behavior-policy alert pushed into the message sender's session. */
+  deliverWatchdogAlert?(receipt: WatchdogAlertReceipt): void;
 }
 
 /** One settled child turn that ended with a model/provider error, addressed to the parent's own session. */

@@ -1,10 +1,11 @@
 import { randomIds, systemClock } from "./ids.ts";
 import { StateCore, StateError } from "./state.ts";
+import { MessageDeadlineWatchdog, systemDeadlineScheduler, type DeadlineScheduler } from "./watchdog.ts";
 import type {
   AgentConfigureInput, AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
-  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort,
+  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort, WatchdogAlertReceipt,
 } from "./types.ts";
-import { BUSY_ACTIVITIES } from "./types.ts";
+import { BUSY_ACTIVITIES, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
 
 /** Synchronous state transitions never hold a global lock across native runtime I/O. */
 export class AgentManager {
@@ -16,13 +17,18 @@ export class AgentManager {
   private readonly agentOperations = new Map<string, Promise<void>>();
   private readonly interrupts = new Set<string>();
   private lifecycleFailure?: Error;
+  private readonly deadlines: MessageDeadlineWatchdog;
+  /** Last settle timestamp per agent; settle and delivered frames travel different
+   * channels, so discharge compares timestamps, not arrival order. */
+  private readonly lastSettled = new Map<string, string>();
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
   private recordLifecycleFailure(error: unknown): void {
     this.lifecycleFailure ??= new StateError("LIFECYCLE_PERSISTENCE_FAILED", String(error));
   }
-  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, clock: Clock = systemClock) {
+  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler) {
     this.state = new StateCore(port, ids, clock);
+    this.deadlines = new MessageDeadlineWatchdog(scheduler, (messageId) => this.onDeadline(messageId));
   }
   registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord { return this.state.registerRoot(input); }
   setRuntime(agentId: string, runtime: AgentRuntime): void {
@@ -31,7 +37,14 @@ export class AgentManager {
       if (this.runtimes.get(agentId) !== runtime) return;
       try { this.handleRuntimeEvent(agentId, event); } catch (error) { this.recordLifecycleFailure(error); }
     });
+    // Restore on every registration: arm() is idempotent, and an expired bound whose
+    // sender had no runtime stays unalerted — re-arming lets a later-registered sender
+    // still receive it.
+    this.deadlines.restore(this.state.getMessages());
   }
+
+  /** Release armed deadline timers; the next manager over the same port re-arms them. */
+  dispose(): void { this.deadlines.dispose(); }
 
   async create(input: AgentCreateInput): Promise<{ agent: AgentRecord; observation: RuntimeObservation }> {
     this.assertHealthy();
@@ -44,6 +57,7 @@ export class AgentManager {
     this.assertHealthy();
     if (this.interrupts.has(input.toAgentId)) throw new StateError("AGENT_INTERRUPTING", input.toAgentId);
     const message = this.state.acceptMessage(input);
+    this.deadlines.arm(message);
     return this.deliver(message);
   }
 
@@ -108,7 +122,10 @@ export class AgentManager {
     // Queued without a read acknowledgement stays accepted; only the delivered
     // lifecycle event upgrades it. Rejections and queue failures stay hard states.
     const status = !result.delivered ? (rejected ? "failed" : "unknown") : result.readConfirmed === false ? "accepted" : "delivered";
-    const stored = this.state.markMessageDelivery(message.messageId, status, result.error);
+    const stored = status === "delivered"
+      ? this.markDelivered(message.messageId, result.observation?.observedAt)
+      : this.state.markMessageDelivery(message.messageId, status, result.error);
+    if (stored.status === "failed" || stored.status === "dropped") this.deadlines.disarm(stored.messageId);
     return { ...stored, readState: this.readState(stored) };
   }
 
@@ -205,13 +222,21 @@ export class AgentManager {
       const message = this.state.getMessage(event.messageId);
       if (message?.toAgentId !== agentId) return;
       const wasDelivered = message.status === "delivered";
-      this.state.markMessageDelivery(event.messageId, "delivered");
+      this.markDelivered(event.messageId, event.observation.observedAt);
       // A read that arrives after the send settled upgrades any pending outcome and
       // notifies the sender once; an in-window read is consumed by the send itself
       // and emits no event here, so it stays receipt-free.
       if (!wasDelivered) this.notifyOutcome(message, "delivered", event.observation.observedAt);
     } else if (event.type === "settled") {
+      this.lastSettled.set(agentId, event.observation.observedAt);
       this.state.markActivity(agentId, "idle", event.observation);
+      // A settle at-or-after read discharges the message's completion bound.
+      for (const message of this.state.getMessages(agentId)) {
+        // doneAt stays truthful even when the alert already fired: the record reads
+        // "alerted, finished later" rather than pretending the work never landed.
+        if (message.toAgentId !== agentId || message.doneWithinMs === undefined || !message.readAt || message.doneAt) continue;
+        if (message.readAt <= event.observation.observedAt) { this.state.markMessageDone(message.messageId, event.observation.observedAt); this.deadlines.disarm(message.messageId); }
+      }
     } else if (event.type === "turn_error") {
       // A settled turn ended with a model/provider error: the child cannot report
       // for itself, so record the reason and wake the parent with a notification.
@@ -270,8 +295,58 @@ export class AgentManager {
     for (const message of this.state.getMessages()) {
       if (message.toAgentId !== agentId || message.status !== "accepted") continue;
       const dropped = this.state.markMessageDelivery(message.messageId, "dropped", `PI_SUBAGENT_DROPPED: ${reason}`);
+      this.deadlines.disarm(message.messageId);
       if (dropped.status === "dropped") this.notifyOutcome(dropped, "dropped", dropped.updatedAt, dropped.error);
     }
+  }
+
+  /** Write readAt, then discharge the bound if a settle already covered this read. */
+  private markDelivered(messageId: string, observedAt?: string): MessageRecord {
+    const stored = this.state.markMessageDelivery(messageId, "delivered", undefined, observedAt);
+    const lastSettle = this.lastSettled.get(stored.toAgentId);
+    if (stored.readAt && lastSettle && stored.readAt <= lastSettle && !stored.doneAt) {
+      this.state.markMessageDone(stored.messageId, lastSettle);
+      this.deadlines.disarm(stored.messageId);
+    }
+    return stored;
+  }
+
+  /** Deadline expiry is a behavior-policy alert: persist the alert, then wake the sender. */
+  private onDeadline(messageId: string): void {
+    const message = this.state.getMessage(messageId);
+    if (!message || message.doneAt || message.deadlineAlertedAt) return;
+    // "done" here means read+settled; a message that was only read is still unfinished.
+    if (message.status === "dropped" || message.status === "failed") return;
+    // No live sender runtime means nobody can be woken: leave the bound unalerted so a
+    // later runtime registration (restore re-arm) retries instead of losing the alert.
+    if (!this.runtimes.get(message.fromAgentId)?.deliverWatchdogAlert) return;
+    const observedAt = this.clock.now();
+    try { this.state.markDeadlineAlerted(messageId, observedAt); } catch (error) { this.recordLifecycleFailure(error); return; }
+    this.notifyWatchdogAlert(message, observedAt);
+  }
+
+  /** The alert goes to the message sender — whoever set the bound owns the expectation. */
+  private notifyWatchdogAlert(message: MessageRecord, observedAt: string): void {
+    const target = this.state.getAgent(message.toAgentId);
+    const name = target?.name ?? message.toAgentId;
+    const deadlineAt = new Date(Date.parse(message.createdAt) + (message.doneWithinMs ?? 0)).toISOString();
+    const waitedMs = Math.max(0, Date.parse(observedAt) - Date.parse(message.createdAt));
+    const expected = `${Math.round((message.doneWithinMs ?? 0) / 60_000)}min`;
+    const evidence = message.readAt
+      ? `read at ${message.readAt} but still unfinished`
+      : `still unread (${this.readState(message)})`;
+    const state = `activity: ${target?.activity ?? "unknown"}, state: ${target?.state ?? "unknown"}`;
+    const receipt: WatchdogAlertReceipt = {
+      toAgentId: message.fromAgentId, childAgentId: message.toAgentId, alertKind: "overdue",
+      ...(target?.name ? { childName: target.name } : {}),
+      message: boundedText(`Agent did not finish within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "message deadline exceeded"),
+      messageId: message.messageId, deadlineAt, waitedMs,
+      ...(message.readAt ? { readAt: message.readAt } : {}),
+      ...(target ? { activity: target.activity, agentState: target.state } : {}),
+      observedAt,
+    };
+    try { this.runtimes.get(message.fromAgentId)?.deliverWatchdogAlert?.(receipt); }
+    catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
   }
 
   /** Parent exit stops processes without deliberately closing persistent relationships. */

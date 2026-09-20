@@ -5,8 +5,9 @@ import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { MessageBox } from "./core/message-box.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
-import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage } from "./core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
+import type { AgentActivity, AgentState } from "./core/types.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
 async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -145,6 +146,14 @@ export default function childExtension(pi: ExtensionAPI): void {
           box?.enqueue({ message: { customType: RUNTIME_FAULT_TYPE, content, display: true, details }, deliverAs: "followUp" });
         } catch { /* best-effort */ }
       }
+      if (message.type === "watchdog_alert" && message.toAgentId === agentId) {
+        // A delegated message exceeded its completion bound; wake this session so
+        // it can nudge, inspect, or wait — the alert never acts on the child.
+        try {
+          const { content, details } = watchdogAlertMessage({ ...message, activity: message.activity as AgentActivity | undefined, agentState: message.agentState as AgentState | undefined });
+          box?.enqueue({ message: { customType: WATCHDOG_ALERT_TYPE, content, display: true, details }, deliverAs: "followUp" });
+        } catch { /* best-effort */ }
+      }
     });
     await bridge.connect();
   });
@@ -168,7 +177,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it).",
+    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds completion (1min–24h, default 30min); an overdue alert wakes you once if the message is not read and settled in time.",
     parameters: AgentSendParameters,
     execute: async (_toolCallId, params, signal) => {
       signal?.throwIfAborted();
@@ -177,7 +186,7 @@ export default function childExtension(pi: ExtensionAPI): void {
       const result = new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => messageResults.set(messageId, resolve));
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        bridge.send({ type: "message", messageId, fromAgentId: agentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery ?? "followUp" });
+        bridge.send({ type: "message", messageId, fromAgentId: agentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery ?? "followUp", ...(params.doneWithinMs === undefined ? {} : { doneWithinMs: params.doneWithinMs }) });
         const outcome = await waitForBridgeResult(Promise.race([
           result,
           new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => { timer = setTimeout(() => resolve({ type: "message_result", messageId, status: "unknown", error: "PI_SUBAGENT_MESSAGE_RESULT_TIMEOUT: message result timed out" }), 30_000); }),
@@ -190,9 +199,9 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle.",
+  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the initial message's completion (default 30min); an overdue alert wakes you if it is not read and settled in time.",
     parameters: AgentCreateParameters,
-    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
+    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, ...(params.doneWithinMs === undefined ? {} : { doneWithinMs: params.doneWithinMs }), config: { name: params.name, cwd: params.cwd, profile: params.profile, model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
   pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Profiles are optional.", parameters: AgentProfilesParameters,
     execute: async (_id, _params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles" }, signal) });
   pi.registerTool({ ...agentToolRenderers("agent_config", identity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters,

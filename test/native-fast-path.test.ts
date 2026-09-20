@@ -95,6 +95,9 @@ test("native send resolves delivered when the child ack lands inside the fast-pa
     const result = await sending;
     assert.equal(result.delivered, true);
     assert.equal(result.readConfirmed, undefined);
+    // The in-window read keeps the child's own observedAt, not a parent-side stamp —
+    // readAt must record the true read time or a fast settle would look unfinished.
+    assert.equal(result.observation?.observedAt, "t");
     assert.equal(events.length, 0);
   } finally { await cleanup(); }
 });

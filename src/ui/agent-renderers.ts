@@ -2,7 +2,7 @@ import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
-import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE } from "../core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
@@ -162,6 +162,7 @@ export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
   registerDeliveryReceiptRenderer(pi);
   registerTurnErrorRenderer(pi);
   registerRuntimeFaultRenderer(pi);
+  registerWatchdogAlertRenderer(pi);
 }
 
 /** Turn-end error notifications share the arrival card frame; identifiers and the reason only. */
@@ -190,6 +191,22 @@ export function registerRuntimeFaultRenderer(pi: ExtensionAPI): void {
     const fault = String(details.message ?? "no reason recorded");
     const observedAt = String(details.observedAt ?? "");
     const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} runtime fault · ${code} [${phase}]`, error: `${fault} · ${observedAt}` });
+    const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
+    return card;
+  });
+}
+
+/** Watchdog alerts share the arrival card frame; they describe a sender-set bound, not a failure. */
+export function registerWatchdogAlertRenderer(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer(WATCHDOG_ALERT_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const childAgentId = String(details.childAgentId ?? "unknown agent");
+    const alertKind = String(details.alertKind ?? "overdue");
+    const text = String(details.message ?? "no detail recorded");
+    const observedAt = String(details.observedAt ?? "");
+    const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} ${alertKind} · did not finish in time`, error: `${text} · ${observedAt}` });
     const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
     card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));

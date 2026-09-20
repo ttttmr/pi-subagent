@@ -7,7 +7,7 @@ import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNT
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
-import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt } from "../core/types.ts";
+import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -70,7 +70,9 @@ export class NativeProcessRuntime implements AgentRuntime {
   private expectedClose = false;
   private configuration?: Pick<AgentRecord, "model" | "thinkingLevel">;
   private readonly submitted = new Set<string>();
-  private readonly waiting = new Map<string, (confirmed: boolean) => void>();
+  /** In-window read confirmations resolve with the delivered frame's own observation,
+   * so readAt records the child's true read time, not the parent's processing time. */
+  private readonly waiting = new Map<string, (observation: RuntimeObservation | undefined) => void>();
   /** In-flight inbound sends waiting for the child's queue acknowledgement. */
   private readonly inboundWaiting = new Map<string, (ack: InboundAck) => void>();
   private readonly listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
@@ -96,13 +98,13 @@ export class NativeProcessRuntime implements AgentRuntime {
         // An in-flight send consumes the confirmation directly; a settled send
         // gets the delivered event plus an explicit read receipt.
         const waiter = this.waiting.get(message.messageId);
-        if (waiter) { waiter(true); return; }
+        if (waiter) { waiter(this.observation(agent, message.observedAt, message.sessionFile)); return; }
         this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
       });
       const unsubscribeDisconnect = this.options.bridge.onAgentDisconnect(agent.agentId, this.connectionId, () => {
         for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
         this.inboundWaiting.clear();
-        for (const resolve of this.waiting.values()) resolve(false);
+        for (const resolve of this.waiting.values()) resolve(undefined);
         this.waiting.clear();
         this.submitted.clear();
         if (!this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "Agent bridge connection closed before the runtime confirmed shutdown", observedAt: new Date().toISOString() });
@@ -164,7 +166,7 @@ export class NativeProcessRuntime implements AgentRuntime {
           this.submitted.clear();
           for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
           this.inboundWaiting.clear();
-          for (const resolve of this.waiting.values()) resolve(false);
+          for (const resolve of this.waiting.values()) resolve(undefined);
           this.waiting.clear();
           this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
         }
@@ -233,7 +235,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       return { delivered: false, error: error.message };
     }
     this.submitted.add(message.messageId);
-    const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
+    const confirmed = new Promise<RuntimeObservation | undefined>((resolve) => this.waiting.set(message.messageId, resolve));
     // The inbound ack confirms the child accepted the message into its inbound path;
     // the read confirmation still arrives later via the delivered event.
     const acked = new Promise<InboundAck>((resolve) => this.inboundWaiting.set(message.messageId, resolve));
@@ -258,8 +260,8 @@ export class NativeProcessRuntime implements AgentRuntime {
       }
       // Idle children ack within the short window and finish here; busy children
       // queue past it and confirm via the delivered event plus a read receipt.
-      const read = await Promise.race([confirmed, new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), this.options.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
-      return read ? { delivered: true as const, observation: this.observation(agent) } : { delivered: true as const, readConfirmed: false as const, observation: this.observation(agent) };
+      const read = await Promise.race([confirmed, new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), this.options.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
+      return read ? { delivered: true as const, observation: read } : { delivered: true as const, readConfirmed: false as const, observation: this.observation(agent) };
     } catch (error) {
       this.submitted.delete(message.messageId);
       const cause = error instanceof Error ? error : new Error(String(error));
@@ -337,5 +339,8 @@ export class NativeProcessRuntime implements AgentRuntime {
   }
   deliverRuntimeFault(receipt: RuntimeFaultReceipt): void {
     this.options.bridge.sendToAgent(receipt.toAgentId, { type: "runtime_fault", ...receipt });
+  }
+  deliverWatchdogAlert(receipt: WatchdogAlertReceipt): void {
+    this.options.bridge.sendToAgent(receipt.toAgentId, { type: "watchdog_alert", ...receipt });
   }
 }

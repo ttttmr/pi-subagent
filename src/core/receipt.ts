@@ -1,9 +1,10 @@
 import { boundedText } from "./types.ts";
-import type { OutcomeReceipt, RuntimeFaultReceipt, TurnErrorReceipt } from "./types.ts";
+import type { OutcomeReceipt, RuntimeFaultReceipt, TurnErrorReceipt, WatchdogAlertReceipt } from "./types.ts";
 
 export const DELIVERY_RECEIPT_TYPE = "pi-subagent-delivery-receipt";
 export const TURN_ERROR_TYPE = "pi-subagent-turn-error";
 export const RUNTIME_FAULT_TYPE = "pi-subagent-runtime-fault";
+export const WATCHDOG_ALERT_TYPE = "pi-subagent-watchdog";
 
 /** Identifier-only receipt text; the body never travels with the outcome. */
 export function outcomeReceiptMessage(receipt: OutcomeReceipt): { content: string; details: Record<string, unknown> } {
@@ -36,5 +37,20 @@ export function runtimeFaultMessage(receipt: RuntimeFaultReceipt): { content: st
   return {
     content: `Agent runtime fault: ${name} (${childAgentId}) · ${code} [${phase}] · ${message} (${observedAt}) · inspect with agent_status / agent_read`,
     details: { toAgentId, childAgentId, code, phase, message, observedAt, ...(childName ? { childName } : {}) },
+  };
+}
+
+/** Behavior-policy alert: the bound came from the sender, so the alert is diagnostic, not a failure. */
+export function watchdogAlertMessage(receipt: WatchdogAlertReceipt): { content: string; details: Record<string, unknown> } {
+  const { toAgentId, childAgentId, childName, alertKind, messageId, deadlineAt, waitedMs, readAt, activity, agentState, observedAt } = receipt;
+  const name = childName ?? childAgentId;
+  const message = boundedText(receipt.message, 1024, "message deadline exceeded");
+  return {
+    content: `Agent watchdog: ${name} (${childAgentId}) · ${alertKind} · ${message} (${observedAt})`,
+    details: {
+      toAgentId, childAgentId, alertKind, message, messageId, deadlineAt, waitedMs, observedAt,
+      ...(childName ? { childName } : {}), ...(readAt ? { readAt } : {}),
+      ...(activity ? { activity } : {}), ...(agentState ? { agentState } : {}),
+    },
   };
 }
