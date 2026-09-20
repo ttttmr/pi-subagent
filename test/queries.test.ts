@@ -73,7 +73,7 @@ test("status is a bounded execution summary rather than message history or busin
 test("status omits the frozen profile prompt unless detail is requested", () => {
   const { manager } = setup();
   manager.state.createAgent({ name: "p", agentId: "p", parentAgentId: "r", cwd: "/tmp", childSessionFile: "p.jsonl", profile: { name: "reviewer", prompt: "Review without editing." } });
-  assert.deepEqual(manager.state.agentStatus("p").agent.profile, { name: "reviewer" });
+  assert.equal(manager.state.agentStatus("p").agent.profile, "reviewer");
   assert.equal(manager.state.agentStatus("p", { detail: true }).agent.profile?.prompt, "Review without editing.");
   // The record keeps the snapshot either way; only the status view is bounded.
   assert.equal(manager.state.getAgent("p")?.profile?.prompt, "Review without editing.");

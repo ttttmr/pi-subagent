@@ -66,7 +66,8 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
       // customs (delivery receipts, turn errors, runtime faults, watchdog alerts)
       // only exist in the session, so they surface here as events.
       if (message.customType === "pi-subagent-message") return [];
-      return [{ ...base, type: "event", event: String(message.customType ?? "custom"), text: visibleText(message.content), ...(message.details === undefined ? {} : { details: bounded(message.details) }) }];
+      // details go through the same bounding/redaction as every other item downstream.
+      return [{ ...base, type: "event", event: String(message.customType ?? "custom"), text: visibleText(message.content), ...(message.details === undefined ? {} : { details: message.details }) }];
     }
     if (message.role === "user") return [{ ...base, type: "user", text: visibleText(message.content) }];
     if (message.role === "assistant") {

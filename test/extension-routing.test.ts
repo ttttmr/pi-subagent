@@ -56,7 +56,8 @@ test("child status omits the frozen prompt unless detail is set", async () => {
   manager.state.createAgent({ name: "p", agentId: "p", parentAgentId: "a", cwd: "/tmp", childSessionFile: "p.jsonl", profile: { name: "reviewer", prompt: "Review without editing." } });
   const compact = await request({ type: "child_action", requestId: "status-compact", action: "status", agentId: "p" });
   assert.equal(compact.ok, true);
-  assert.deepEqual((compact.data as { agent: { profile: unknown } }).agent.profile, { name: "reviewer" });
+  // Compact views carry the profile as a plain name string, like agentSummary.
+  assert.equal((compact.data as { agent: { profile?: unknown } }).agent.profile, "reviewer");
   const detail = await request({ type: "child_action", requestId: "status-detail", action: "status", agentId: "p", detail: true });
   assert.equal(detail.ok, true);
   assert.equal((detail.data as { agent: { profile?: { prompt?: string } } }).agent.profile?.prompt, "Review without editing.");
@@ -112,8 +113,16 @@ test("child routes enforce descendants and correlate request receipts", async ()
   assert.equal((await request({ type: "child_action", requestId: "parent-status", action: "status", agentId: "r" })).ok, true);
   assert.equal((await request({ type: "child_action", requestId: "parent-read", action: "read", agentId: "r" })).ok, false);
   assert.equal((await request({ type: "child_action", requestId: "own-status", action: "status", agentId: "a" })).ok, true);
-  assert.equal((await request({ type: "child_action", requestId: "interrupt-child", action: "interrupt", agentId: "c" })).ok, true);
+  const interrupted = await request({ type: "child_action", requestId: "interrupt-child", action: "interrupt", agentId: "c" });
+  assert.equal(interrupted.ok, true);
+  // Action receipts are compact views: lifecycle and config, no record plumbing.
+  assert.equal((interrupted.data as { agent: { agentId: string } }).agent.agentId, "c");
+  assert.equal("childSessionFile" in (interrupted.data as { agent: object }).agent, false);
   assert.equal(manager.state.getAgent("c")?.state, "open");
   assert.equal((await request({ type: "child_action", requestId: "close-child", action: "close", agentId: "c" })).ok, true);
   assert.equal(manager.state.getAgent("c")?.state, "closed");
+  const resumed = await request({ type: "child_action", requestId: "resume-child", action: "resume", agentId: "c" });
+  assert.equal(resumed.ok, true);
+  assert.equal((resumed.data as { agent: { agentId: string; state: string } }).agent.agentId, "c");
+  assert.equal("childSessionFile" in (resumed.data as { agent: object }).agent, false);
 });

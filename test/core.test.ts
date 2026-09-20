@@ -176,6 +176,9 @@ test("queued send stays accepted until the delivered event confirms the read", a
   runtime.readConfirmed = false;
   const message = await manager.send({ fromAgentId: "r", toAgentId: "a", text: "queued" });
   assert.equal(message.status, "accepted");
+  // A send receipt confirms routing and outcome; it never echoes the body back.
+  assert.equal("text" in message, false);
+  assert.equal(message.messageId.length > 0, true);
   runtime.emit({ type: "delivered", messageId: message.messageId, observation: { observedAt: "late" } });
   assert.equal(manager.state.getMessage(message.messageId)?.status, "delivered");
 });

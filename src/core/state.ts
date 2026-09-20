@@ -17,12 +17,13 @@ export interface QueryOptions { limit?: number; page?: number; order?: "newest" 
 export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
 
 /**
- * Tool-facing record: the frozen prompt body (up to 32 KiB) is only exposed
- * through `agent_status` detail and `agent_profiles` name lookups; every other
- * result keeps just the profile name.
+ * Tool-facing record: compact views carry the profile as a plain name string,
+ * matching agentSummary/agentActionView. The frozen prompt body (up to 32 KiB)
+ * is only exposed through `agent_status` detail and `agent_profiles` lookups.
  */
-export function boundedAgent(agent: AgentRecord): AgentRecord {
-  return agent.profile ? { ...agent, profile: { name: agent.profile.name } } : agent;
+export function boundedAgent(agent: AgentRecord) {
+  const { profile, ...rest } = agent;
+  return { ...rest, ...(profile ? { profile: profile.name } : {}) };
 }
 
 /**
@@ -252,6 +253,8 @@ export class StateCore {
   agentSummary(agent: AgentRecord) {
     return { agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId, state: agent.state, activity: agent.activity, ...(agent.profile ? { profile: agent.profile.name } : {}) };
   }
+  agentStatus(agentId: string, options: { detail: true }): { agent: AgentRecord; messageCount: number; pendingInbound: number };
+  agentStatus(agentId: string, options?: { detail?: boolean }): { agent: Omit<AgentRecord, "profile"> & { profile?: string }; messageCount: number; pendingInbound: number };
   agentStatus(agentId: string, options: { detail?: boolean } = {}) {
     const agent = this.requireAgent(agentId);
     return {

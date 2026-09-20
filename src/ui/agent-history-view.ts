@@ -61,7 +61,7 @@ function toolComponent(call: AgentHistoryViewItem | undefined, result: AgentHist
 
 function historyItemText(item: AgentHistoryViewItem, expanded: boolean): string {
   const header = `${agentDisplayText(item.type)}${item.name ? ` · ${agentDisplayText(item.name)}` : ""}${expanded && item.timestamp ? ` · ${agentDisplayText(item.timestamp)}` : ""}`;
-  if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}`;
+  if (item.type === "event") return `${header}\n${agentDisplayText(item.event)}${item.state ? ` · ${agentStateLabel(item.state, item.activity)}` : ""}${item.stopReason ? ` · ${agentDisplayText(item.stopReason)}` : ""}${item.error ? `\n${agentDisplayText(item.error)}` : ""}${item.text ? `\n${agentDisplayText(item.text)}` : ""}`;
   return `${header}${item.isError ? " · failed" : ""}\n${agentDisplayText(item.text ?? item.arguments ?? item.event ?? item)}`;
 }
 

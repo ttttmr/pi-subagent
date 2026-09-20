@@ -15,8 +15,9 @@ export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "u
  * has not flushed it, which is worth investigating rather than waiting on.
  */
 export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
-/** A send receipt carries what the caller cannot already know: the echoed text,
- * unchanged bookkeeping timestamps and future marker fields are omitted. */
+/** A send receipt carries what the caller cannot already know. The echoed text
+ * is omitted, and so is bookkeeping that adds nothing at return time: updatedAt
+ * is re-stamped mid-send, and doneAt/deadlineAlertedAt cannot be set yet. */
 export interface SendResult {
   messageId: string;
   fromAgentId: string;
