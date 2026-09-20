@@ -21,7 +21,7 @@ import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
 /** Profile model values that are not `provider/id` (for example the alias `sonnet`) are ignored. */
@@ -233,15 +233,16 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_list", agentIdentity), name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. Agents are ordered by creation time, newest first by default (order: oldest flips it); page pages that sequence. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(true); if (!readOnlyFork) ensureRoot(ctx, current); return textResult(current.state.listAgents(rootAgentId, params));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async () => {
-    requireRuntime(true); return textResult({ profiles: profileCatalog?.list() ?? [] });
+  pi.registerTool({ ...agentToolRenderers("agent_profiles", agentIdentity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories; pass name to read one profile's current on-disk definition including its prompt — an agent's frozen creation-time snapshot is exposed by agent_status detail. Pass a listed name as the agent_create profile parameter.", parameters: AgentProfilesParameters, execute: async (_id, params) => {
+    const { manager: current } = requireRuntime(true);
+    return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action: "profiles", ...(params.name === undefined ? {} : { name: params.name }) }, profileCatalog));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_config", agentIdentity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
     if (!params.model && params.thinking === undefined) throw new StateError("CONFIG_EMPTY", "model or thinking is required");
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action: "config", agentId: params.agentId, ...(params.model ? { model: parseModel(params.model) } : {}), ...(params.thinking === undefined ? {} : { thinkingLevel: params.thinking }) }));
   } });
-  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: AgentIdParameters, execute: async (_id, params) => {
+  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only. The frozen profile prompt is omitted unless detail is true.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: action === "status" ? AgentStatusParameters : AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action, ...params }));
@@ -280,7 +281,12 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
 async function agentAction(manager: AgentManager, callerId: string, message: Extract<BridgeMessage, { type: "child_action" }>, catalog?: AgentProfileCatalog) {
   manager.assertHealthy();
   if (message.action === "list") return manager.state.listAgents(callerId, message);
-  if (message.action === "profiles") return { profiles: catalog?.list() ?? [] };
+  if (message.action === "profiles") {
+    if (message.name === undefined) return { profiles: catalog?.list() ?? [] };
+    const profile = catalog?.resolve(message.name);
+    if (!profile) throw new StateError("PROFILE_NOT_FOUND", message.name);
+    return { profile };
+  }
   const targetId = message.agentId!;
   const target = manager.state.getAgent(targetId);
   if (!target) throw new StateError("AGENT_NOT_FOUND", targetId);
@@ -294,7 +300,7 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
   if (callerId !== targetId && !manager.state.isAncestor(callerId, targetId)) throw new StateError("ACTION_FORBIDDEN", "target must be self or descendant");
   switch (message.action) {
     case "read": return readAgentHistory(manager.state, callerId, targetId, message);
-    case "status": return manager.state.agentStatus(targetId);
+    case "status": return manager.state.agentStatus(targetId, { detail: message.detail });
     default:
       if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
       if (message.action === "interrupt") return manager.interrupt(callerId, targetId);

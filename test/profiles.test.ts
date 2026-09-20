@@ -114,6 +114,12 @@ test("bridge requires an Agent name, accepts an optional profile, and lists prof
   assert.equal(isBridgeMessage({ type: "child_create", requestId: "c", parentAgentId: "r", config: { name: "Review", cwd: "/tmp", profile: "reviewer" } }), true);
   assert.equal(isBridgeMessage({ type: "child_create", requestId: "c", parentAgentId: "r", config: { cwd: "/tmp", profile: "reviewer" } }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "profiles" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "profiles", name: "reviewer" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "status", agentId: "a", detail: true }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "status", agentId: "a", detail: "yes" }), false);
+  // name/detail are scoped to their actions, like model/thinkingLevel on config.
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "read", agentId: "a", name: "x" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "list", detail: true }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "list", states: ["closed", "stopped"] }), true);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "list", states: [] }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "q", action: "list", states: ["bogus"] }), false);

@@ -125,8 +125,11 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
         body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(filters ? [`filter · ${filters}`] : []), ...(data.hasMore ? ["… continue with page"] : [])].join("\n");
       } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
       else if (action === "profiles") {
-        const profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
-        body = profiles.length ? profiles.map((profile) => [agentDisplayText(profile.name), ...(profile.description ? [agentDisplayText(profile.description)] : []), ...(profile.model ? [`Model: ${agentDisplayText(profile.model)}`] : []), ...(profile.thinking ? [`Thinking: ${agentDisplayText(profile.thinking)}`] : [])].join(" · ")).join("\n") : "No profiles";
+        const detail = record(data.profile), profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
+        if (detail.name) {
+          const meta = [agentDisplayText(detail.name), ...(detail.description ? [agentDisplayText(detail.description)] : []), ...(detail.model ? [`Model: ${agentDisplayText(detail.model)}`] : []), ...(detail.thinking ? [`Thinking: ${agentDisplayText(detail.thinking)}`] : []), ...(detail.path ? [agentDisplayText(detail.path)] : [])].join(" · ");
+          body = [meta, ...(detail.prompt ? [agentDisplayText(detail.prompt)] : [])].join("\n");
+        } else body = profiles.length ? profiles.map((profile) => [agentDisplayText(profile.name), ...(profile.description ? [agentDisplayText(profile.description)] : []), ...(profile.model ? [`Model: ${agentDisplayText(profile.model)}`] : []), ...(profile.thinking ? [`Thinking: ${agentDisplayText(profile.thinking)}`] : [])].join(" · ")).join("\n") : "No profiles";
       }
       else body = agentDisplayText(data);
     }

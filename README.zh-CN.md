@@ -34,17 +34,17 @@ pi --extension . \
 | 工具 | 行为 |
 | --- | --- |
 | `agent_create({name,cwd,profile?,model?,thinking?,message?,doneWithinMs?})` | name 必填，不要求唯一；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照；之后只能由祖先通过 `agent_config` 修改。`doneWithinMs` 限定初始消息的完成时限（见 `agent_send`） |
-| `agent_profiles({})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile` |
+| `agent_profiles({name?})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile`，或作为 `name` 读取该 profile 当前的磁盘定义（含 prompt 与 path） |
 | `agent_send({agentId,text,delivery?,doneWithinMs?})` | 工作、问题、回复、报告都用普通消息。`steer` 在接收方下一个安全边界送达；默认 `followUp` 等接收方整个回合结束，长回合会无限期推迟它。最多等 ~5s 读取确认，并报告 `readState`：`read`、`queued`（接收方忙，消息排在它的回合后）或 `unconfirmed`（接收方空闲却没冲刷）。`doneWithinMs` 限定等待回复的时限（1 分钟–24 小时，默认 30 分钟）：接收方读消息后向你发回任何消息即解除——只有回合结束不算数，因为它可能正空闲等待自己的 subagent。超时未收到回复则向发送方推一次 watchdog 告警，附证据（仍未读 / 已读未回）。它不中断也不杀死接收方 |
 | `agent_read({agentId,types?,limit?,page?,order?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。排序与翻页独立：`order` 排序合并时间线（默认 newest，页 1 从最新活动开始；oldest 按时间正序），`page` 在该序列上翻页；重新读页 1 即可看到新增条目（含投递状态更新） |
 | `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})` | self/直接 parent 固定头部，children/descendants 按创建时间排序分页（默认 newest，`order: "oldest"` 反转）；可选 `states` 只保留给定生命周期状态，`excludeStates` 在分页前先排除这些状态，两者默认都不筛选、都作用于候选集合，因此页码不会被空页打断；self/parent 始终返回；保留已退出记录 |
-| `agent_status({agentId})` | 执行观察，不是工作成功或业务结果；另报告 `pendingInbound`，即目标尚未读取的排队消息数 |
+| `agent_status({agentId,detail?})` | 执行观察，不是工作成功或业务结果；另报告 `pendingInbound`，即目标尚未读取的排队消息数。默认输出有界，省略冻结的 profile prompt；`detail: true` 返回完整记录 |
 | `agent_interrupt({agentId})` | 暂停后代的当前回合，保留进程、会话、后代与排队输入。排队消息仍可读，被中断的 Agent 之后仍能读到已发给它的内容，并接着执行那个排队回合。因为它要等子 Agent 变为 idle，所以会在队列排空后才返回；排队回合很长时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认，用 `agent_status` 查看），而不是报失败。不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 | `agent_config({agentId,model?,thinking?})` | 修改严格后代的 model 和/或 thinking；open 立即生效，stopped 在下次唤醒时使用。至少提供一个字段，不启动模型回合。Pi 可能按目标模型能力 clamp thinking，实际回读值会被保留 |
 
-生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。当子级 settle 的回合以模型/provider 错误结束时（自动重试耗尽后的 `fetch failed` 等），父级会话会收到一条 turn-error 系统消息（带唤醒触发），包含子级 ID、错误原因和时间戳；`agent_status` 也会以 `lastTurnError` 字段暴露同一原因。可由程序确定的运行时/协议故障会产生 runtime-fault 系统消息并持久化为 `lastRuntimeFault`。行为策略告警是另一类：每条消息都带完成上限（`doneWithinMs`，默认 30 分钟，按任务逐条设置），收到接收方回信即解除，超期未收到回复向发送方推一条 watchdog 系统消息——持久化为消息的 `deadlineAlertedAt`——不改变任何生命周期状态。设了 profile 的 Agent，`agent_status` 返回冻结的快照，`agent_list` 显示 profile 名。
+生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取；子 Agent 应按 Skill 主动发消息向父 Agent 报告结果或阻塞。当子级 settle 的回合以模型/provider 错误结束时（自动重试耗尽后的 `fetch failed` 等），父级会话会收到一条 turn-error 系统消息（带唤醒触发），包含子级 ID、错误原因和时间戳；`agent_status` 也会以 `lastTurnError` 字段暴露同一原因。可由程序确定的运行时/协议故障会产生 runtime-fault 系统消息并持久化为 `lastRuntimeFault`。行为策略告警是另一类：每条消息都带完成上限（`doneWithinMs`，默认 30 分钟，按任务逐条设置），收到接收方回信即解除，超期未收到回复向发送方推一条 watchdog 系统消息——持久化为消息的 `deadlineAlertedAt`——不改变任何生命周期状态。设了 profile 的 Agent，`agent_list` 与默认 `agent_status` 只显示 profile 名；`agent_status` 加 `detail` 返回创建时冻结的快照，它可能与 `agent_profiles` 读到的当前 profile 文件不同。
 
 身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`；设置 profile 时追加第三行 `Agent Profile: <name>`。只包含这些标识，消息正文保持原样。root 每回合在 `before_agent_start` 追加；child 在启动时通过 `--append-system-prompt <file>` 注入，因为消息触发的回合不会触发 `before_agent_start`。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
 

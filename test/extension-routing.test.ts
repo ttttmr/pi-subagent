@@ -35,11 +35,33 @@ async function setup(catalog?: AgentProfileCatalog) {
 }
 
 test("child profile listing is read-only and uses the root catalog", async () => {
-  const catalog: AgentProfileCatalog = { list: () => [{ name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high" }], resolve: () => undefined };
+  const catalog: AgentProfileCatalog = {
+    list: () => [{ name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high" }],
+    resolve: (name) => name === "reviewer" ? { name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high", prompt: "Review without editing.", path: "/profiles/reviewer.md" } : undefined,
+  };
   const { request } = await setup(catalog);
   const response = await request({ type: "child_action", requestId: "profiles", action: "profiles" });
   assert.equal(response.ok, true);
   assert.deepEqual((response.data as { profiles: unknown[] }).profiles, [{ name: "reviewer", model: "openai-codex/gpt-5.6-luna", thinking: "high" }]);
+  const detail = await request({ type: "child_action", requestId: "profile-detail", action: "profiles", name: "reviewer" });
+  assert.equal(detail.ok, true);
+  assert.equal((detail.data as { profile: { prompt?: string } }).profile.prompt, "Review without editing.");
+  const missing = await request({ type: "child_action", requestId: "profile-missing", action: "profiles", name: "missing" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error!, /PROFILE_NOT_FOUND/);
+});
+
+test("child status omits the frozen prompt unless detail is set", async () => {
+  const { manager, request } = await setup();
+  manager.state.createAgent({ name: "p", agentId: "p", parentAgentId: "a", cwd: "/tmp", childSessionFile: "p.jsonl", profile: { name: "reviewer", prompt: "Review without editing." } });
+  const compact = await request({ type: "child_action", requestId: "status-compact", action: "status", agentId: "p" });
+  assert.equal(compact.ok, true);
+  assert.deepEqual((compact.data as { agent: { profile: unknown } }).agent.profile, { name: "reviewer" });
+  const detail = await request({ type: "child_action", requestId: "status-detail", action: "status", agentId: "p", detail: true });
+  assert.equal(detail.ok, true);
+  assert.equal((detail.data as { agent: { profile?: { prompt?: string } } }).agent.profile?.prompt, "Review without editing.");
+  // The record itself is untouched; only the view is bounded.
+  assert.equal(manager.state.getAgent("p")?.profile?.prompt, "Review without editing.");
 });
 
 test("child lifecycle controls cannot target self, parent or sibling", async () => {

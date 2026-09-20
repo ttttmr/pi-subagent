@@ -7,12 +7,14 @@ const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
 const doneWithinMs = Type.Optional(Type.Integer({ minimum: DONE_WITHIN_MIN_MS, maximum: DONE_WITHIN_MAX_MS, description: "Completion bound in ms for the delegated work (1min–24h, default 30min). One overdue alert wakes you if the recipient has not replied in time." }));
 export const AgentCreateParameters = Type.Object({ name: id, cwd: id, profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id), doneWithinMs });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
-export const AgentProfilesParameters = Type.Object({});
+export const AgentProfilesParameters = Type.Object({ name: Type.Optional(id) });
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
 export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])), doneWithinMs });
 export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...pageQuery });
 export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...pageQuery });
 export const AgentIdParameters = Type.Object({ agentId: id });
+/** detail returns the full record including the frozen profile prompt; the default view is bounded. */
+export const AgentStatusParameters = Type.Object({ agentId: id, detail: Type.Optional(Type.Boolean()) });
 /** Tool schema for changing a strict descendant's model and/or thinking level. */
 export const AgentConfigParameters = Type.Object({ agentId: id, model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])) }, { minProperties: 2 });
 export type AgentConfigParameters = Static<typeof AgentConfigParameters>;

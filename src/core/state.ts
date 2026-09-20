@@ -222,10 +222,12 @@ export class StateCore {
   agentSummary(agent: AgentRecord) {
     return { agentId: agent.agentId, name: agent.name, parentAgentId: agent.parentAgentId, state: agent.state, activity: agent.activity, ...(agent.profile ? { profile: agent.profile.name } : {}) };
   }
-  agentStatus(agentId: string) {
+  agentStatus(agentId: string, options: { detail?: boolean } = {}) {
     const agent = this.requireAgent(agentId);
     return {
-      agent,
+      // The prompt snapshot stays on the record for respawn; the bounded default
+      // view keeps only the profile name — detail returns the frozen body.
+      agent: !options.detail && agent.profile ? { ...agent, profile: { name: agent.profile.name } } : agent,
       messageCount: this.countMessages(agentId),
       // Messages addressed TO this agent that it has not read yet; a non-zero value
       // behind a busy agent means input is waiting, not lost.

@@ -349,6 +349,8 @@ test("all tool renderers tolerate partial args, old results, errors and expand s
   assert.match(receipt, /delivered/); assert.doesNotMatch(receipt, /read|success/);
   const profiles = agentToolRenderers("agent_profiles").renderResult({ content: [], details: { profiles: [{ name: "reviewer", description: "Review code", model: "openai-codex/gpt-5.6-luna", thinking: "high" }] } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
   assert.match(profiles, /reviewer/); assert.match(profiles, /Review code/); assert.match(profiles, /openai-codex\/gpt-5.6-luna/); assert.match(profiles, /Thinking: high/);
+  const detail = agentToolRenderers("agent_profiles").renderResult({ content: [], details: { profile: { name: "reviewer", description: "Review code", prompt: "Review without editing.", path: "/profiles/reviewer.md" } } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
+  assert.match(detail, /reviewer/); assert.match(detail, /\/profiles\/reviewer\.md/); assert.match(detail, /Review without editing\./);
 });
 
 test("incoming renderer displays authenticated envelope without duplicating or changing content", () => {

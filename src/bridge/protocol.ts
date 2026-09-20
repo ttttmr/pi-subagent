@@ -18,7 +18,7 @@ export type BridgeMessage =
   | { type: "runtime_fault"; toAgentId: string; childAgentId: string; childName?: string; code: string; phase: RuntimeFaultPhase; message: string; observedAt: string }
   | { type: "watchdog_alert"; toAgentId: string; childAgentId: string; childName?: string; alertKind: "overdue"; message: string; messageId: string; deadlineAt: string; waitedMs: number; readAt?: string; activity?: string; agentState?: string; observedAt: string }
   | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string; doneWithinMs?: number }
-  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles" | "config"; agentId?: string; model?: { provider: string; id: string }; thinkingLevel?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
+  | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles" | "config"; agentId?: string; name?: string; detail?: boolean; model?: { provider: string; id: string }; thinkingLevel?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
   | { type: "error"; code: string; message: string };
@@ -80,7 +80,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
       const configFields = action === "config"
         ? (item.model !== undefined || item.thinkingLevel !== undefined) && validModel && oneOf("thinkingLevel", ["off", "minimal", "low", "medium", "high", "xhigh", "max"], true) && !("tools" in item) && !("instructions" in item)
         : item.model === undefined && item.thinkingLevel === undefined;
-      return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles", "config"]) && id("agentId", action === "list" || action === "profiles") && configFields && bool("recursive", true) &&
+      return id("requestId") && oneOf("action", ["read", "list", "status", "interrupt", "close", "resume", "profiles", "config"]) && id("agentId", action === "list" || action === "profiles") && (action === "profiles" ? id("name", true) : item.name === undefined) && (action === "status" ? bool("detail", true) : item.detail === undefined) && configFields && bool("recursive", true) &&
       (item.page === undefined || (typeof item.page === "number" && Number.isInteger(item.page) && item.page >= 1)) &&
       (item.order === undefined || item.order === "newest" || item.order === "oldest") &&
       (item.states === undefined || (Array.isArray(item.states) && item.states.length > 0 && item.states.every((state) => AGENT_STATES.includes(state)))) &&
