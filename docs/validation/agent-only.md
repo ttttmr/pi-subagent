@@ -51,7 +51,7 @@
 
 命令：`PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:watchdog`。该脚本直接使用真实 `NativeProcessRuntime` child 和 `AgentManager`，不依赖 root 模型是否注册扩展工具；模型为 **`openai-codex/gpt-5.6-luna` / high**。
 
-- 结果：**PASS**；证据 `.local/implementation/actual-watchdog-result-2026-09-20T18-17-29.244Z.json`。
+- 结果：**PASS**；证据 `.local/implementation/actual-watchdog-result-2026-09-20T18-36-46.688Z.json`。
 - 设置 `expectsReply: true` 的父→子消息在 60 秒后产生 `alertCount: 1`，自动续期后约 120 秒产生 `alertCount: 2`；`replyDueAt`、`replyAlertedAt` 和状态均符合预期，child 保持 `open/idle`。
 - child→parent 的 `DONE` 报告不带 `replyToMessageId`，返回 `delivered`，不产生第三次告警。
 - child 进程正常关闭，未遗留受控进程。
