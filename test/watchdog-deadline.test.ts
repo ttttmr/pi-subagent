@@ -426,6 +426,25 @@ test("bounds outside 1min–24h are rejected before a message exists", async () 
   await assert.rejects(manager.send({ fromAgentId: "r", toAgentId: "a", text: "x", replyWithinMs: 90_000.5 }), /WATCHDOG_BUDGET_INVALID/);
 });
 
+test("restore collapses superseded legacy edge watchdogs without ghost alerts", () => {
+  const scheduler = new ManualScheduler();
+  const port = new FakeNativeStatePort({ rootSessionId: "root-session" });
+  const now = new Date(scheduler.nowMs).toISOString();
+  const due = new Date(scheduler.nowMs + 60_000).toISOString();
+  port.append("agent", { agentId: "r", name: "Root", parentAgentId: null, rootSessionId: "root-session", childSessionFile: "root.jsonl", cwd: "/tmp", state: "open", activity: "idle", createdAt: now, updatedAt: now }, 1);
+  port.append("agent", { agentId: "a", name: "Child", parentAgentId: "r", rootSessionId: "root-session", childSessionFile: "a.jsonl", cwd: "/tmp", state: "open", activity: "idle", createdAt: now, updatedAt: now }, 2);
+  const legacyMessage = (messageId: string) => ({ messageId, fromAgentId: "r", toAgentId: "a", text: messageId, delivery: "followUp" as const, status: "delivered" as const, createdAt: now, updatedAt: now, readAt: now, doneWithinMs: 60_000, deadlineAt: due });
+  port.append("message", legacyMessage("m1"), 3);
+  port.append("message", legacyMessage("m2"), 4);
+  const restored = new AgentManager(port, { create() { return new WatchdogRuntime(); } }, undefined, { now: () => new Date(scheduler.nowMs).toISOString() }, scheduler);
+  const rootRuntime = new WatchdogRuntime();
+  restored.setRuntime("r", rootRuntime);
+  scheduler.advance(61_000);
+  assert.deepEqual(rootRuntime.alerts.map((alert) => alert.messageId), ["m2"]);
+  assert.equal(restored.state.getMessage("m1")?.replyAlertedAt, undefined);
+  assert.equal(restored.state.getMessage("m2")?.replyAlertedAt !== undefined, true);
+});
+
 test("restore keeps every request watchdog independently and renews it", async () => {
   const { manager, port, runtimes, scheduler, create, send } = setup();
   await create("a");

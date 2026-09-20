@@ -113,6 +113,8 @@ export interface MessageRecord {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  /** Internal compatibility marker for v2 edge-watchdog records; omitted from new writes. */
+  legacyWatchdog?: boolean;
   /** Whether the sender requests a correlated reply. */
   expectsReply: boolean;
   /** The request message this message completes; progress reports omit the field. */

@@ -57,10 +57,19 @@ export class MessageDeadlineWatchdog {
 
   armed(messageId: string): boolean { return this.timers.has(messageId); }
 
-  /** Restore every still-live request independently; progress has no timer. */
+  /** Restore every new request independently. Legacy v2 records came from one
+   * edge-wide watchdog, so retain only the last legacy record on each edge and
+   * keep new message-ID requests independent. */
   restore(messages: Iterable<MessageRecord>): void {
     this.dispose();
-    for (const message of messages) this.arm(message);
+    const latestLegacy = new Map<string, MessageRecord>();
+    const current = [] as MessageRecord[];
+    for (const message of messages) {
+      if (message.legacyWatchdog) latestLegacy.set(JSON.stringify([message.fromAgentId, message.toAgentId]), message);
+      else current.push(message);
+    }
+    current.push(...latestLegacy.values());
+    for (const message of current) this.arm(message);
   }
 
   dispose(): void {

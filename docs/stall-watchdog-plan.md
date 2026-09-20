@@ -69,7 +69,7 @@ Watchdog 只产生诊断告警，不改变 Agent 的 `state`/`activity`，不调
 - `replyAlertedAt`
 - `replyAlertCount`
 
-旧 v2 记录中的 `doneWithinMs`、`deadlineAt`、`deadlineAlertedAt` 和 `deadlineAlertCount` 仍可读取并映射到新字段；新写入只使用新名称。旧记录没有 `expectsReply` 时，只要存在旧回复时长，就按历史请求兼容恢复。
+旧 v2 记录中的 `doneWithinMs`、`deadlineAt`、`deadlineAlertedAt` 和 `deadlineAlertCount` 仍可读取并映射到新字段；新写入只使用新名称。旧记录没有 `expectsReply` 时，只要存在旧回复时长，就按历史请求兼容恢复。由于旧版本按 sender→recipient edge 覆盖 Watchdog，兼容恢复会对带旧字段的记录按 edge 只保留最后一条；新格式消息仍按 `messageId` 独立恢复，混合记录互不覆盖。
 
 ## 协议和实现位置
 

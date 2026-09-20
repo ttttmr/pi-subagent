@@ -124,6 +124,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   const delivery = version === 1 ? "followUp" : item.delivery;
   if (!["accepted", "delivered", "dropped", "failed", "unknown"].includes(String(status)) || !["steer", "followUp"].includes(String(delivery))) return;
   if (item.error !== undefined && typeof item.error !== "string") return;
+  if (item.legacyWatchdog !== undefined && item.legacyWatchdog !== true) return;
   const legacyReplyWithinMs = item.doneWithinMs;
   const replyWithinMs = item.replyWithinMs ?? legacyReplyWithinMs;
   if (item.replyWithinMs !== undefined && item.doneWithinMs !== undefined) return;
@@ -140,6 +141,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   const replyAlertedAt = item.replyAlertedAt ?? legacyReplyAlertedAt;
   const legacyReplyAlertCount = item.deadlineAlertCount;
   const replyAlertCount = item.replyAlertCount ?? legacyReplyAlertCount;
+  const legacyWatchdog = item.legacyWatchdog === true || legacyReplyWithinMs !== undefined || legacyReplyDueAt !== undefined || legacyReplyAlertedAt !== undefined || legacyReplyAlertCount !== undefined;
   if (item.replyDueAt !== undefined && item.deadlineAt !== undefined) return;
   if (item.replyAlertedAt !== undefined && item.deadlineAlertedAt !== undefined) return;
   if (item.replyAlertCount !== undefined && item.deadlineAlertCount !== undefined) return;
@@ -150,6 +152,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
     messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
     delivery: delivery as MessageRecord["delivery"], status: status as MessageRecord["status"],
     createdAt: item.createdAt, updatedAt: item.updatedAt, error: item.error as string | undefined,
+    ...(legacyWatchdog ? { legacyWatchdog: true } : {}),
     expectsReply,
     replyToMessageId: item.replyToMessageId as string | undefined,
     replyWithinMs: replyWithinMs as number | undefined,
