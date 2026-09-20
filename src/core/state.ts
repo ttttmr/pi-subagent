@@ -127,6 +127,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   if (item.doneWithinMs !== undefined && (typeof item.doneWithinMs !== "number" || !Number.isInteger(item.doneWithinMs) || item.doneWithinMs < DONE_WITHIN_MIN_MS || item.doneWithinMs > DONE_WITHIN_MAX_MS)) return;
   if (item.readAt !== undefined && !validText(item.readAt)) return;
   if (item.doneAt !== undefined && !validText(item.doneAt)) return;
+  if (item.completionCancelledAt !== undefined && !validText(item.completionCancelledAt)) return;
   if (item.deadlineAlertedAt !== undefined && !validText(item.deadlineAlertedAt)) return;
   return {
     messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
@@ -134,6 +135,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
     createdAt: item.createdAt, updatedAt: item.updatedAt, error: item.error as string | undefined,
     doneWithinMs: item.doneWithinMs as number | undefined,
     readAt: item.readAt as string | undefined, doneAt: item.doneAt as string | undefined,
+    completionCancelledAt: item.completionCancelledAt as string | undefined,
     deadlineAlertedAt: item.deadlineAlertedAt as string | undefined,
   };
 }
@@ -303,9 +305,10 @@ export class StateCore {
   markMessageDelivery(messageId: string, status: MessageRecord["status"], error?: string, readAt?: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
-    // A read is authoritative; a definite non-read outcome is not undone by a late timeout.
+    // A read is authoritative while a message remains live; lifecycle terminal outcomes
+    // cannot be resurrected by a late event from a closing or exited reader.
     if (message.status === "delivered") return clone(message);
-    if ((message.status === "dropped" || message.status === "failed") && status !== "delivered") return clone(message);
+    if (message.status === "dropped" || message.status === "failed") return clone(message);
     const updated = { ...message, status, error, updatedAt: this.clock.now(), ...(status === "delivered" && !message.readAt ? { readAt: readAt ?? this.clock.now() } : {}) };
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
@@ -314,8 +317,17 @@ export class StateCore {
   markMessageDone(messageId: string, doneAt: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
-    if (message.doneAt) return clone(message);
+    if (message.doneAt || message.completionCancelledAt) return clone(message);
     const updated = { ...message, doneAt, updatedAt: this.clock.now() };
+    this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
+  }
+
+  /** An explicit close cancels only the sender-owned completion expectation. */
+  markMessageCompletionCancelled(messageId: string, cancelledAt: string): MessageRecord {
+    const message = this.messages.get(messageId);
+    if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
+    if (message.doneAt || message.completionCancelledAt) return clone(message);
+    const updated = { ...message, completionCancelledAt: cancelledAt, updatedAt: this.clock.now() };
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 

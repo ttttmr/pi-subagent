@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AgentManager } from "../src/core/manager.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
-import type { AgentRuntime, RuntimeLifecycleEvent, RuntimeObservation } from "../src/core/types.ts";
+import type { AgentRuntime, OutcomeReceipt, RuntimeLifecycleEvent, RuntimeObservation } from "../src/core/types.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -20,6 +20,7 @@ class ControlledRuntime implements AgentRuntime {
   emitStartExit = false;
   emitCloseExit = false;
   closeCalls = 0;
+  receipts: OutcomeReceipt[] = [];
   readonly startEntered = deferred<void>();
   readonly sendEntered = deferred<void>();
   sends = 0;
@@ -34,6 +35,7 @@ class ControlledRuntime implements AgentRuntime {
   }
   async send() { this.sends++; this.sendEntered.resolve(); return this.sendGate ?? { delivered: true }; }
   async abort() { this.aborts++; return { accepted: true, observedAt: observation().observedAt }; }
+  deliverOutcomeReceipt(receipt: OutcomeReceipt) { this.receipts.push(receipt); }
   async close() {
     this.closes++; this.closeCalls++;
     if (this.closeGate) await this.closeGate;
@@ -97,6 +99,39 @@ test("interrupt does not discard a message already in flight", async () => {
   assert.equal(runtimes.get("a")!.sends, 1);
   assert.equal(manager.state.getAgent("a")?.state, "open");
   assert.equal((await send("later")).status, "delivered");
+});
+
+test("close does not let an in-flight unread delivery resurrect a dropped message", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const gate = deferred<{ delivered: boolean }>();
+  runtimes.get("a")!.sendGate = gate.promise;
+  const sending = manager.send({ messageId: "in-flight-close", fromAgentId: "r", toAgentId: "a", text: "work" });
+  await runtimes.get("a")!.sendEntered.promise;
+  const closing = manager.close("a", "r");
+  await closing;
+  assert.equal(manager.state.getMessage("in-flight-close")?.status, "dropped");
+  gate.resolve({ delivered: true });
+  assert.equal((await sending).status, "dropped");
+  assert.equal(manager.state.getMessage("in-flight-close")?.status, "dropped");
+});
+
+test("late delivery after stop does not emit a contradictory delivered receipt", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a");
+  const rootRuntime = new ControlledRuntime();
+  manager.setRuntime("r", rootRuntime);
+  const gate = deferred<{ delivered: boolean }>();
+  runtimes.get("a")!.sendGate = gate.promise;
+  const sending = manager.send({ messageId: "late-stop", fromAgentId: "r", toAgentId: "a", text: "work" });
+  await runtimes.get("a")!.sendEntered.promise;
+  manager.stop("a", "parent_exit");
+  assert.equal(manager.state.getMessage("late-stop")?.status, "dropped");
+  runtimes.get("a")!.listener?.({ type: "delivered", messageId: "late-stop", observation: observation() });
+  assert.equal(manager.state.getMessage("late-stop")?.status, "dropped");
+  gate.resolve({ delivered: true });
+  assert.equal((await sending).status, "dropped");
+  assert.deepEqual(rootRuntime.receipts.map((receipt) => receipt.outcome), ["dropped"]);
 });
 
 test("closed ancestors prevent resume and failed resume preserves closed state", async () => {

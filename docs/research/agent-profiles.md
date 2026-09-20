@@ -145,7 +145,7 @@ skills: agent-coordination           # 在环境 skills 之上追加
 - `src/core/profiles.ts`：markdown frontmatter 解析、Pi 目录发现（项目 `.pi`/祖先 `.agents` > 用户 `.pi`/`.agents`）、`createAgentProfileCatalog`。
 - `AgentRecord`/`AgentCreateInput` 增加可选 `profile: {name, prompt?}` 快照；`decodeAgentRecord` 校验并保留；`agentSummary` 输出 profile 名。
 - `createChild` 统一解析 model/thinking/prompt：显式参数 > profile > 调用者/父快照；model 仅在 `provider/id` 时生效，thinking 仅在 Pi 支持的级别时生效，prompt 上限 32 KiB，超限拒绝创建；name 直接取自参数。
-- 身份块在设置 profile 时追加 `Agent Profile: <name>`；profile prompt 在身份块之前。child 的身份与 profile 提示在启动时写入 `<childSessionFile>.system.md` 并作为 `--append-system-prompt` 注入基础系统提示（消息驱动回合不触发 `before_agent_start`），root 仍每回合 `before_agent_start`；`message` 仍作为初始用户消息发送。
+- child 启动时先注入固定的 own/parent 身份与 bundled coordination Skill 引导，再追加可选的 `Agent Profile: <name>` 与 profile prompt。内容写入 `<childSessionFile>.system.md` 并作为 `--append-system-prompt` 注入基础系统提示（消息驱动回合不触发 `before_agent_start`），root 仍每回合 `before_agent_start`；`message` 仍作为初始用户消息发送。
 - 真实模型验证 PASS（Luna/high，root + 1 child）：`agent_profiles` 元信息、profile 快照、系统提示注入、模型按 profile 行为（PURPLE）、全树退出 18 ms；见 [validation/profiles.md](../validation/profiles.md)。
 - 新增 `agent_profiles` 工具（根与子进程都可调用，子进程经 bridge `child_action: profiles` 回到根解析）。
 - 确定性测试：`test/profiles.test.ts`、`test/child-profile.test.ts`、`test/extension-routing.test.ts` 与 `test/fork-extension.test.ts` 的 profile 用例。

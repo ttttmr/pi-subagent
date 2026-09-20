@@ -17,7 +17,7 @@ export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "u
 export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
 /** A send receipt carries what the caller cannot already know. The echoed text
  * is omitted, and so is bookkeeping that adds nothing at return time: updatedAt
- * is re-stamped mid-send, and doneAt/deadlineAlertedAt cannot be set yet. */
+ * is re-stamped mid-send, and doneAt/completionCancelledAt/deadlineAlertedAt cannot be set yet. */
 export interface SendResult {
   messageId: string;
   fromAgentId: string;
@@ -117,6 +117,8 @@ export interface MessageRecord {
   readAt?: string;
   /** When a reply after readAt discharged the bound. */
   doneAt?: string;
+  /** When an explicit close cancelled the sender-owned completion expectation. */
+  completionCancelledAt?: string;
   /** When the overdue alert was delivered; dedupes restore re-arms. */
   deadlineAlertedAt?: string;
 }
@@ -135,6 +137,12 @@ export interface RuntimeFault {
   phase: RuntimeFaultPhase;
   message: string;
   observedAt: string;
+}
+
+/** Process exit evidence retained long enough to explain an unexpected child exit. */
+export interface RuntimeExitDiagnostics {
+  code: number | null;
+  signal: NodeJS.Signals | null;
 }
 
 export interface RuntimeFaultReceipt {
@@ -167,7 +175,7 @@ export interface WatchdogAlertReceipt {
 }
 
 export type RuntimeLifecycleEvent =
-  | { type: "exit"; reason: StopReason; observation: RuntimeObservation }
+  | { type: "exit"; reason: StopReason; observation: RuntimeObservation; diagnostics?: RuntimeExitDiagnostics }
   | { type: "delivered"; messageId: string; observation: RuntimeObservation }
   | { type: "activity"; activity: AgentActivity; observation: RuntimeObservation }
   | { type: "settled"; observation: RuntimeObservation }

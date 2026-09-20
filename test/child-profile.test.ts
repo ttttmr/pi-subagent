@@ -7,15 +7,23 @@ const agent = {
   model: { provider: "openai-codex", id: "gpt-5.6-luna" }, thinkingLevel: "high",
 };
 
-test("child adds the frozen profile prompt before the identity block", () => {
+test("child puts fixed runtime guidance before the profile prompt", () => {
   assert.deepEqual(
     childSystemPromptAdditions({ ...agent, profile: { name: "reviewer", prompt: "Review without editing." } }),
-    ["Review without editing.", "Your Agent ID: a\nParent Agent ID: r\nAgent Profile: reviewer"],
+    [
+      "Your Agent ID: a\nParent Agent ID: r",
+      "Before proceeding, read the bundled `agent-coordination` Skill and follow its guidance.",
+      "Agent Profile: reviewer",
+      "Review without editing.",
+    ],
   );
 });
 
-test("child without a profile keeps the minimal two-line identity", () => {
-  assert.deepEqual(childSystemPromptAdditions({ agentId: "a", parentAgentId: null }), ["Your Agent ID: a\nParent Agent ID: null"]);
+test("child without a profile still receives fixed runtime guidance", () => {
+  assert.deepEqual(childSystemPromptAdditions({ agentId: "a", parentAgentId: null }), [
+    "Your Agent ID: a\nParent Agent ID: null",
+    "Before proceeding, read the bundled `agent-coordination` Skill and follow its guidance.",
+  ]);
 });
 
 test("child args append the system prompt file and keep model and thinking", () => {

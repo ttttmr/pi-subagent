@@ -143,6 +143,7 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
   - 读后回信 → 解除计时（以回信 accept 入库为准，不要求送达；回信先于 readAt 入库时由 read 落库反向补判）；未读消息不被回信解除（回信与未读消息无因果关系）；
   - 读后 turn_error → 解除直接父级名下计时（父级已由事件一单独唤醒，不重复告警）；其他 owner 与未读消息保留计时；
   - `agent_interrupt` 成功 → 解除调用方名下未完成计时（调用方已手动接管）；其他 owner 的计时保留、到期各自告警；
+  - `agent_close` 成功 → 解除调用方名下、目标子树内已读取消息的计时，并持久化 `completionCancelledAt`；消息仍保持 delivered；
   - 消息 dropped/failed → 解除计时，由投递状态通道负责；unknown 保留计时（投递未决，到期仍告警）；
   - Agent 停止/退出 → 到期仍告警"已停止未回复"，runtime_fault 另有自己的通知。
 - 每次 `agent_send` / `agent_create` 的初始 `message` 都可带独立上限。未显式设置时使用 **30 分钟系统默认值**（`DEFAULT_DONE_WITHIN_MS`）——每条被委派的消息都受监管，父级只为非典型任务调大或调小。
@@ -154,8 +155,9 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 - `message.doneWithinMs` — decode 校验范围内整数；`deadlineAt` 由 `createdAt + doneWithinMs` 推出，不单独存。
 - `message.readAt` — `delivered` 时写入的 ISO 时间；`updatedAt` 不可靠（后续告警写入会覆盖），需独立字段。
+- `message.completionCancelledAt` — 调用者通过 `agent_close` 取消已读取消息完成等待的 ISO 时间；restore 不重新 arm。
 - `message.deadlineAlertedAt` — 告警发出的 ISO 时间；restore 去重 + 审计。
-- **restore**：manager 构造后扫描带 `doneWithinMs` 的消息重建计时器：未到期按剩余时间重排；已到期未告警的补发一次（停机期间确实违约）；已告警不重复；已满足的（read + 有 settle）不恢复。
+- **restore**：manager 构造后扫描带 `doneWithinMs` 的消息重建计时器：未到期按剩余时间重排；已到期未告警的补发一次（停机期间确实违约）；已告警或已取消不重复；已满足的（read + 有 settle）不恢复。
 
 ### 告警通道
 
@@ -181,7 +183,7 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 
 | 文件 | 内容 |
 |---|---|
-| `src/core/types.ts` | `WatchdogAlertReceipt`；`MessageRecord.doneWithinMs`/`readAt`/`deadlineAlertedAt`；`SendInput.doneWithinMs`；上下限常量；`AgentRuntime.deliverWatchdogAlert?` |
+| `src/core/types.ts` | `WatchdogAlertReceipt`；`MessageRecord.doneWithinMs`/`readAt`/`completionCancelledAt`/`deadlineAlertedAt`；`SendInput.doneWithinMs`；上下限常量；`AgentRuntime.deliverWatchdogAlert?` |
 | `src/core/watchdog.ts`（新） | `MessageDeadlineWatchdog`：arm/disarm/到期判定/restore 重排，注入式时钟 |
 | `src/core/manager.ts` | `delivered`/`settled`/消息终态接入 deadline watchdog；到期 → `notifyWatchdogAlert`（发消息发送方） |
 | `src/core/state.ts` | `acceptMessage` 接收 `doneWithinMs`；`markMessageDelivery` 写 `readAt`；`markDeadlineAlerted`；decode 校验三个新字段 |
@@ -202,6 +204,7 @@ agent_send({ doneWithinMs }) / agent_create({ message, doneWithinMs })
 - 回信晚于已读时刻 → 解除计时；回信早于已读（readAt 不存在或 createdAt < readAt）→ 不解除；回信先于 readAt 入库 → read 落库反向补判。
 - 读后 turn_error → 直接父级名下计时解除，不告警；其他 owner 与未读消息保留计时。
 - `agent_interrupt` 成功 → 调用方名下未完成计时解除；其他 owner 保留。
+- `agent_close` 成功 → 调用方名下、目标子树内已读取消息的计时解除，`completionCancelledAt` 落库。
 - dropped/failed 终态 → 解除计时，不告警；unknown 保留计时。
 - 告警发给消息发送方（非直接父级概念）；发送方无 runtime 时不写 `deadlineAlertedAt`，留给 restore 重试。
 - 每条消息只告警一次；告警后回信仍补记 `doneAt`（alerted, replied later）。

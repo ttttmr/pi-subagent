@@ -24,9 +24,9 @@ export class MessageDeadlineWatchdog {
   private readonly timers = new Map<string, unknown>();
   constructor(private readonly scheduler: DeadlineScheduler, private readonly onDeadline: (messageId: string) => void) {}
 
-  /** Arm the deadline for one message. No-op without a bound, once done/alerted, or on a terminal outcome. */
+  /** Arm the deadline for one message. No-op without a bound, once finished/cancelled/alerted, or on a terminal outcome. */
   arm(message: MessageRecord): void {
-    if (message.doneWithinMs === undefined || message.doneAt !== undefined || message.deadlineAlertedAt !== undefined) return;
+    if (message.doneWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined || message.deadlineAlertedAt !== undefined) return;
     if (message.status === "dropped" || message.status === "failed") return;
     this.disarm(message.messageId);
     const deadline = Date.parse(message.createdAt) + message.doneWithinMs;

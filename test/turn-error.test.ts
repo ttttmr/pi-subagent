@@ -82,6 +82,12 @@ test("unexpected runtime exit becomes a program fault", async () => {
   assert.deepEqual(runtimes.get("r")!.runtimeFaults, [{ toAgentId: "r", childAgentId: "a", childName: "a", code: "PI_SUBAGENT_UNEXPECTED_EXIT", phase: "process", message: "Agent runtime exited without a confirmed close", observedAt: "t" }]);
 });
 
+test("unexpected runtime exit includes process diagnostics", async () => {
+  const { manager, runtimes, create } = setup(); await create("a");
+  runtimes.get("a")!.emit({ type: "exit", reason: "unknown", diagnostics: { code: 1, signal: null }, observation: { observedAt: "t", connectionId: "a-1" } });
+  assert.equal(manager.state.getAgent("a")!.lastRuntimeFault?.message, "Agent runtime exited without a confirmed close (code=1 signal=null)");
+});
+
 test("lastTurnError survives a state restore", () => {
   const source = new FakeNativeStatePort({ rootSessionId: "root-session" });
   const manager = new AgentManager(source, { create: () => new TurnErrorRuntime() });
@@ -200,10 +206,12 @@ test("native runtime turns a settled error turn into a turn_error event, exactly
   try {
     await runtime.start(agent);
     runtime.onLifecycleEvent((event) => events.push(event));
-    rpc.emit({ type: "rpc_parse_error", error: "malformed output" });
+    rpc.emit({ type: "rpc_parse_error", error: "malformed output", lineHead: "D6ukwz8hYp", lineObservedBytes: 1_048_577 });
     rpc.emit({ type: "rpc_parse_error", error: "malformed output again" });
     rpc.emit({ type: "rpc_process_error", error: "spawn failed" });
-    assert.deepEqual(events.filter((event) => event.type === "runtime_fault").map((event) => event.type === "runtime_fault" ? event.fault.code : ""), ["PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PROCESS_ERROR"]);
+    const runtimeFaults = events.filter((event) => event.type === "runtime_fault");
+    assert.deepEqual(runtimeFaults.map((event) => event.type === "runtime_fault" ? event.fault.code : ""), ["PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PARSE_ERROR", "PI_SUBAGENT_RPC_PROCESS_ERROR"]);
+    assert.match(runtimeFaults[0]?.type === "runtime_fault" ? runtimeFaults[0].fault.message : "", /observed line bytes: 1048577 · line head: D6ukwz8hYp/);
     rpc.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "fetch failed" }] });
     rpc.emit({ type: "agent_settled" });
     assert.equal(events.filter((event) => event.type === "turn_error").length, 1);

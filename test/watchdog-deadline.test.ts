@@ -155,6 +155,54 @@ test("interrupt keeps other senders' bounds armed", async () => {
   assert.equal(runtimes.get("c")!.alerts[0]!.messageId, cBound.messageId);
 });
 
+test("close cancels the caller's delivered completion wait and persists it", async () => {
+  const { manager, runtimes, scheduler, port, create, send } = setup();
+  await create("a");
+  const message = await send("a", { doneWithinMs: 60_000 });
+  await manager.close("a", "r");
+  const stored = manager.state.getMessage(message.messageId);
+  assert.equal(stored?.status, "delivered");
+  assert.equal(stored?.doneAt, undefined);
+  assert.equal(stored?.completionCancelledAt, "t");
+  scheduler.advance(120_000);
+  assert.deepEqual(runtimes.get("r")!.alerts, []);
+
+  const restoredRuntimes = new Map<string, WatchdogRuntime>();
+  const restored = new AgentManager(port, { create(agent) {
+    const runtime = restoredRuntimes.get(agent.agentId) ?? new WatchdogRuntime();
+    restoredRuntimes.set(agent.agentId, runtime); return runtime;
+  } }, undefined, { now: () => new Date(scheduler.nowMs).toISOString() }, scheduler);
+  const rootRuntime = new WatchdogRuntime();
+  restoredRuntimes.set("r", rootRuntime);
+  restored.setRuntime("r", rootRuntime);
+  scheduler.advance(0);
+  assert.equal(restored.state.getMessage(message.messageId)?.completionCancelledAt, stored?.completionCancelledAt);
+  assert.deepEqual(rootRuntime.alerts, []);
+});
+
+test("close drops restored unread messages and disarms their bounds", async () => {
+  const { manager, port, runtimes, scheduler, create, send } = setup();
+  await create("a");
+  runtimes.get("a")!.readConfirmed = false;
+  const message = await send("a", { doneWithinMs: 60_000 });
+  assert.equal(message.status, "accepted");
+  manager.dispose();
+
+  const restoredRuntimes = new Map<string, WatchdogRuntime>();
+  const restored = new AgentManager(port, { create(agent) {
+    const runtime = restoredRuntimes.get(agent.agentId) ?? new WatchdogRuntime();
+    restoredRuntimes.set(agent.agentId, runtime); return runtime;
+  } }, undefined, { now: () => new Date(scheduler.nowMs).toISOString() }, scheduler);
+  const rootRuntime = new WatchdogRuntime();
+  restoredRuntimes.set("r", rootRuntime);
+  restored.setRuntime("r", rootRuntime);
+  assert.equal(restored.state.getMessage(message.messageId)?.status, "unknown");
+  await restored.close("a", "r");
+  assert.equal(restored.state.getMessage(message.messageId)?.status, "dropped");
+  scheduler.advance(120_000);
+  assert.deepEqual(rootRuntime.alerts, []);
+});
+
 test("a turn_error disarms only the direct parent's bounds on the agent", async () => {
   const { manager, runtimes, scheduler, create, send } = setup();
   await create("a"); await create("c", "a");

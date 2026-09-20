@@ -2,6 +2,9 @@ import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_ACTIVITIES, AGENT_STATES, DONE_WITHIN_MAX_MS, DONE_WITHIN_MIN_MS } from "../core/types.ts";
 import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeFaultPhase } from "../core/types.ts";
 
+/** Maximum bridge frame size; business fields are validated separately before routing. */
+export const MAX_BRIDGE_LINE_BYTES = 1024 * 1024;
+
 export type BridgeAgentConfig = { name: string; cwd?: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
@@ -23,12 +26,14 @@ export type BridgeMessage =
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
   | { type: "error"; code: string; message: string };
 
-export function encodeBridgeMessage(message: BridgeMessage): string { return encodeJsonl(message); }
+export function encodeBridgeMessage(message: BridgeMessage): string {
+  return encodeJsonl(message, { maxLineBytes: MAX_BRIDGE_LINE_BYTES });
+}
 export function createBridgeDecoder(onMessage: (message: BridgeMessage) => void, onMalformed?: (line: string, error: Error) => void): StrictJsonlDecoder<BridgeMessage> {
   return new StrictJsonlDecoder((value) => {
     if (!isBridgeMessage(value)) throw new Error("BRIDGE_MESSAGE_INVALID: malformed bridge envelope");
     onMessage(value);
-  }, onMalformed);
+  }, onMalformed, { maxLineBytes: MAX_BRIDGE_LINE_BYTES });
 }
 /** Validate untrusted envelopes before routing; obsolete business fields are rejected. */
 export function isBridgeMessage(value: unknown): value is BridgeMessage {

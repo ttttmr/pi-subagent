@@ -233,6 +233,7 @@ test("runtime faults bound hostile errors and preserve unexpected exits", async 
     rpc.emit({ type: "rpc_exit", code: 1, signal: null });
     const exits = events.filter((event) => event.type === "exit");
     assert.equal(exits.length, 1);
+    assert.deepEqual(exits[0]?.type === "exit" ? exits[0].diagnostics : undefined, { code: 1, signal: null });
   } finally { await cleanup(); }
 });
 

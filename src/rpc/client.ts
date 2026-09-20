@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
+import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
 
 export interface RpcCommand {
   type: string;
@@ -37,7 +37,7 @@ interface Pending {
 }
 
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
-const STDERR_TAIL_LIMIT = 8192;
+const RPC_PARSE_LINE_HEAD_LIMIT = 200;
 
 export class RpcClient {
   private readonly pending = new Map<string, Pending>();
@@ -45,7 +45,6 @@ export class RpcClient {
   private readonly decoder: StrictJsonlDecoder<RpcResponse | RpcEvent>;
   private readonly process: ChildProcessWithoutNullStreams;
   private nextRequest = 0;
-  private stderrTail = "";
   private exitResult?: { code: number | null; signal: NodeJS.Signals | null };
 
   private constructor(private readonly options: RpcSpawnOptions) {
@@ -56,25 +55,27 @@ export class RpcClient {
     });
     this.decoder = new StrictJsonlDecoder(
       (value) => this.receive(value),
-      (line, error) => this.emit({ type: "rpc_parse_error", line, error: error.message }),
+      (line, error) => this.emit({ type: "rpc_parse_error", lineHead: line.slice(0, RPC_PARSE_LINE_HEAD_LIMIT), lineObservedBytes: Buffer.byteLength(line, "utf8"), error: error.message }),
+      { maxLineBytes: MAX_RPC_LINE_BYTES },
     );
     this.process.stdout.on("data", (chunk: Buffer) => this.decoder.push(chunk));
     this.process.stdout.on("end", () => this.decoder.end());
-    this.process.stderr.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      this.stderrTail = (this.stderrTail + text).slice(-STDERR_TAIL_LIMIT);
-      this.emit({ type: "rpc_stderr", text });
-    });
+    this.process.stderr.on("data", (chunk: Buffer) => this.emit({ type: "rpc_stderr", text: chunk.toString("utf8") }));
     this.process.on("exit", (code, signal) => {
       this.exitResult = { code, signal };
-      const stderr = this.stderrTail.trim();
-      const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}${stderr ? `: ${stderr.slice(-2000)}` : ""}`);
+      const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}`);
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
         pending.reject(error);
       }
       this.pending.clear();
-      this.emit({ type: "rpc_exit", code, signal });
+    });
+    // Publish exit only after stdout/stderr have closed, so consumers receive
+    // the final process outcome after all stdio data has been delivered.
+    this.process.on("close", (code, signal) => {
+      const result = this.exitResult ?? { code, signal };
+      this.exitResult ??= result;
+      this.emit({ type: "rpc_exit", code: result.code, signal: result.signal });
     });
     this.process.on("error", (error) => this.emit({ type: "rpc_process_error", error: error.message }));
   }
@@ -107,7 +108,7 @@ export class RpcClient {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.process.stdin.write(encodeJsonl(wire));
+        this.process.stdin.write(encodeJsonl(wire, { maxLineBytes: MAX_RPC_LINE_BYTES }));
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -148,7 +149,7 @@ export class RpcClient {
       const request = value as RpcEvent & { id?: unknown; method?: unknown };
       if (typeof request.id === "string" && typeof request.method === "string" && DIALOG_METHODS.has(request.method)) {
         try {
-          this.process.stdin.write(encodeJsonl({ type: "extension_ui_response", id: request.id, cancelled: true }));
+          this.process.stdin.write(encodeJsonl({ type: "extension_ui_response", id: request.id, cancelled: true }, { maxLineBytes: MAX_RPC_LINE_BYTES }));
         } catch {
           // The process may already be gone; the exit path reports the failure.
         }

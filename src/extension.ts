@@ -242,7 +242,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!params.model && params.thinking === undefined) throw new StateError("CONFIG_EMPTY", "model or thinking is required");
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action: "config", agentId: params.agentId, ...(params.model ? { model: parseModel(params.model) } : {}), ...(params.thinking === undefined ? {} : { thinkingLevel: params.thinking }) }));
   } });
-  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only. The frozen profile prompt is omitted unless detail is true.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: action === "status" ? AgentStatusParameters : AgentIdParameters, execute: async (_id, params) => {
+  for (const action of ["status", "interrupt", "close", "resume"] as const) pi.registerTool({ ...agentToolRenderers(`agent_${action}`, agentIdentity), name: `agent_${action}`, label: `Agent ${action}`, description: { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only. The frozen profile prompt is omitted unless detail is true.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining history; cancel the caller's completion waits for already-read messages in it.", resume: "Reopen a closed descendant without a model turn; reopen closed ancestors first." }[action], parameters: action === "status" ? AgentStatusParameters : AgentIdParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(action === "status");
     if (action !== "status") ensureRoot(ctx, current);
     return textResult(await agentAction(current, rootAgentId, { type: "child_action", requestId: "root", action, ...params }));
@@ -310,7 +310,7 @@ async function agentAction(manager: AgentManager, callerId: string, message: Ext
       if (callerId === targetId) throw new StateError("ACTION_FORBIDDEN", "lifecycle controls require a descendant");
       if (message.action === "interrupt") { const result = await manager.interrupt(callerId, targetId); return { ...result, agent: agentActionView(result.agent) }; }
       if (message.action === "resume") return { agent: agentActionView(await manager.resume(targetId)) };
-      return { agents: (await manager.close(targetId)).map(agentActionView) };
+      return { agents: (await manager.close(targetId, callerId)).map(agentActionView) };
   }
 }
 

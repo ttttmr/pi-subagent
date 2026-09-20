@@ -7,7 +7,7 @@ import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNT
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
-import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
+import type { AgentActivity, AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeExitDiagnostics, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -43,10 +43,16 @@ export interface AgentRpc {
 
 /**
  * Children are driven by `sendMessage`, which does not fire `before_agent_start`,
- * so identity and profile prompt are appended at spawn instead of per turn.
+ * so fixed runtime guidance is appended first, followed by the optional profile
+ * prompt, at spawn instead of per turn.
  */
 export function childSystemPromptAdditions(agent: Pick<AgentRecord, "agentId" | "parentAgentId" | "profile">): string[] {
-  return [agent.profile?.prompt, agentIdentityText(agent.agentId, agent.parentAgentId, agent.profile?.name)].filter((value): value is string => !!value);
+  return [
+    agentIdentityText(agent.agentId, agent.parentAgentId),
+    "Before proceeding, read the bundled `agent-coordination` Skill and follow its guidance.",
+    agent.profile?.name ? `Agent Profile: ${agent.profile.name}` : undefined,
+    agent.profile?.prompt,
+  ].filter((value): value is string => !!value);
 }
 
 export function childSystemPromptFile(childSessionFile: string): string { return `${childSessionFile}.system.md`; }
@@ -138,10 +144,11 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.rpc.onEvent((event) => {
         if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
         if (event.type === "rpc_parse_error" && !this.expectedClose) {
-          // The decoder already drops the offending line; keep a bounded head excerpt
-          // so the fault identifies which event overran or malformed the stream.
-          const head = typeof event.line === "string" && event.line.length > 0 ? ` · line head: ${event.line.slice(0, 200)}` : "";
-          this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: `${String(event.error ?? "RPC output could not be parsed")}${head}`, observedAt: new Date().toISOString() });
+          // The decoder already drops the offending line; keep only bounded
+          // diagnostics so a malformed giant frame is not retained in memory.
+          const head = typeof event.lineHead === "string" && event.lineHead.length > 0 ? ` · line head: ${event.lineHead}` : "";
+          const size = typeof event.lineObservedBytes === "number" ? ` · observed line bytes: ${event.lineObservedBytes}` : "";
+          this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: `${String(event.error ?? "RPC output could not be parsed")}${size}${head}`, observedAt: new Date().toISOString() });
         }
         const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
         if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, observation: this.observation(agent) });
@@ -173,7 +180,11 @@ export class NativeProcessRuntime implements AgentRuntime {
           this.inboundWaiting.clear();
           for (const resolve of this.waiting.values()) resolve(undefined);
           this.waiting.clear();
-          this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", observation: this.observation(agent) });
+          const diagnostics: RuntimeExitDiagnostics = {
+            code: typeof event.code === "number" ? event.code : null,
+            signal: typeof event.signal === "string" ? event.signal as NodeJS.Signals : null,
+          };
+          this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", diagnostics, observation: this.observation(agent) });
         }
       });
     }

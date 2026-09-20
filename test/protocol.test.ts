@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createBridgeDecoder, isBridgeMessage } from "../src/bridge/protocol.ts";
-import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder } from "../src/rpc/line-codec.ts";
+import { createBridgeDecoder, isBridgeMessage, MAX_BRIDGE_LINE_BYTES } from "../src/bridge/protocol.ts";
+import { encodeJsonl, MAX_RPC_LINE_BYTES, StrictJsonlDecoder } from "../src/rpc/line-codec.ts";
 
 test("bridge rejects malformed JSON shapes before routing", () => {
   const received: unknown[] = [];
@@ -49,14 +49,52 @@ test("parent-to-child inbound frames validate their own shapes", () => {
   assert.equal(isBridgeMessage({ type: "close_request" }), true);
 });
 
-test("oversized complete and partial lines use the malformed callback", () => {
+test("oversized complete and partial bridge lines use the malformed callback", () => {
   const errors: Error[] = [];
   const values: unknown[] = [];
-  const decoder = new StrictJsonlDecoder((value) => values.push(value), (_line, error) => errors.push(error));
-  decoder.push(JSON.stringify("x".repeat(MAX_RPC_LINE_BYTES)) + "\n");
-  decoder.push("x".repeat(MAX_RPC_LINE_BYTES + 1));
+  const decoder = new StrictJsonlDecoder((value) => values.push(value), (_line, error) => errors.push(error), { maxLineBytes: MAX_BRIDGE_LINE_BYTES });
+  decoder.push(JSON.stringify("x".repeat(MAX_BRIDGE_LINE_BYTES)) + "\n");
+  decoder.push("x".repeat(MAX_BRIDGE_LINE_BYTES + 1));
   assert.equal(errors.length, 2);
   assert.equal(values.length, 0);
-  decoder.push("{}\n");
+  decoder.push("\n{}\n");
   assert.deepEqual(values, [{}]);
+});
+
+test("oversized partial lines discard only through the next LF", () => {
+  const errors: Error[] = [];
+  const values: unknown[] = [];
+  const decoder = new StrictJsonlDecoder((value) => values.push(value), (_line, error) => errors.push(error), { maxLineBytes: 32 });
+  decoder.push("x".repeat(33));
+  decoder.push("D6ukwz8hYp");
+  decoder.push("\n{\"ok\":true}\n");
+  assert.equal(errors.length, 1);
+  assert.equal(values.length, 1);
+  assert.deepEqual(values[0], { ok: true });
+});
+
+test("split CRLF stays within the configured JSONL bound", () => {
+  const errors: Error[] = [];
+  const values: unknown[] = [];
+  const decoder = new StrictJsonlDecoder((value) => values.push(value), (_line, error) => errors.push(error), { maxLineBytes: 2 });
+  decoder.push("{}\r");
+  decoder.push("\n");
+  assert.deepEqual(values, [{}]);
+  assert.deepEqual(errors, []);
+});
+
+test("encoder and decoder validate configured JSONL bounds", () => {
+  assert.throws(() => encodeJsonl({}, { maxLineBytes: Number.NaN }), /positive safe integer/);
+  assert.throws(() => encodeJsonl({}, { maxLineBytes: 1.5 }), /positive safe integer/);
+  const values: unknown[] = [];
+  const decoder = new StrictJsonlDecoder((value) => values.push(value), undefined, { maxLineBytes: MAX_RPC_LINE_BYTES });
+  decoder.push(JSON.stringify({ text: "x".repeat(1_100_000) }) + "\n");
+  assert.equal(values.length, 1);
+});
+
+test("unbounded JSONL accepts large valid frames when no protocol bound is supplied", () => {
+  const values: unknown[] = [];
+  const decoder = new StrictJsonlDecoder((value) => values.push(value));
+  decoder.push(JSON.stringify({ text: "x".repeat(1_100_000) }) + "\n");
+  assert.equal(values.length, 1);
 });

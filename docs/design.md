@@ -84,15 +84,16 @@ doneWithinMs 到期未收到回复      → notifyWatchdogAlert→ watchdog_aler
 ### doneWithinMs 计时器生命周期
 
 ```text
-arm（send 时，guard：无上限 / 已 done / 已 alert / failed|dropped 不排）
+arm（send 时，guard：无上限 / 已 done / 已取消 / 已 alert / failed|dropped 不排）
   │ deadline = createdAt + doneWithinMs（含排队）
   │ 完成判据 = 收到回信：settle 不算（可能在等自己的 subagent），回复才算
   ├─取消·回复：接收方→发送方任何消息，且 readAt ≤ 回信 createdAt → doneAt + disarm
   ├─取消·终态：failed / dropped（发送被拒、接收方退出丢未读入站）
   ├─取消·干预：interrupt 成功解除调用方名下 bound；
   │             读后 turn_error 解除直接父级名下 bound（父级已被唤醒）
+  ├─取消·关闭：agent_close 成功解除调用方名下、目标子树内已读取消息的 bound，持久化 completionCancelledAt
   ├─取消·清理：dispose；restore 对未到期按剩余时间重排，已到期未告警补发一次判定
-  └─到期 → 守卫：done | alerted | failed | dropped 静默跳过；
+  └─到期 → 守卫：done | cancelled | alerted | failed | dropped 静默跳过；
            发送方无 live runtime → 不写 deadlineAlertedAt，留待 restore 重试
            └► 一次 watchdog_alert 给发送方（附 unread / read-no-reply 证据
               与当前 activity/state）；不改任何状态，不 interrupt，不杀进程；
@@ -114,9 +115,9 @@ close：manager 标整树 closing → runtime.close
 
 ## 身份和上下文
 
-运行时追加身份：root 会话用每回合 `before_agent_start`；child 的 own/parent ID 与 profile 提示由 runtime 在启动时写入文件并用 `--append-system-prompt <file>` 注入基础系统提示（消息触发的回合不会触发 `before_agent_start`，不能用逐回合钩子）。每次有 profile 时追加第三行 `Agent Profile: <name>`。原生 session 名固定为 `subagent: <name>`（注册表仍保存纯 name），恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
+运行时追加身份：root 会话用每回合 `before_agent_start`；child 的 own/parent ID 与一条引导读取 bundled `agent-coordination` Skill 的简短提示先由 runtime 写入文件，随后追加可选的 profile 名称与 prompt，再通过 `--append-system-prompt <file>` 注入基础系统提示（消息触发的回合不会触发 `before_agent_start`，不能用逐回合钩子）。每次有 profile 时追加第三行 `Agent Profile: <name>`。原生 session 名固定为 `subagent: <name>`（注册表仍保存纯 name），恢复仍保留。来信正文固定 `[From Agent <sender-id>]\n<text>`；发送者取认证连接，不信任模型。
 
-可选的 agent profile 从 Pi 自己的资源目录读取：项目 `CONFIG_DIR_NAME/agents/**/*.md`（当前 `.pi/agents`）与从 cwd 到 git root 的 `.agents/agents/**/*.md`，用户 `getAgentDir()/agents/**/*.md`（跟随 `PI_CODING_AGENT_DIR`）与 `~/.agents/agents/**/*.md`；格式为标准 agent markdown，只适配 name（仅作选择键）/model/thinking/prompt：model 仅接受 `provider/id`，thinking 仅接受 Pi 支持的级别，prompt 追加在身份块之前且上限 32 KiB，其余字段忽略。Agent 的 name 始终由调用参数给出，一个 profile 可创建多个 Agent；显式 model/thinking 覆盖 profile，初始 message 作为用户消息追加、不覆盖 profile 提示。解析结果（profile name 与 prompt）在创建时写入 `AgentRecord.profile` 快照，resume 只读快照、不重读文件；profile 是可观察配置，不是工具/文件系统权限边界，也不引入角色状态机。`agent_profiles` 只读列举 profile 元信息，传 `name` 返回该 profile 当前文件定义（含 prompt 与 path）；两个读取口径不同——`agent_profiles` 读磁盘现状，`agent_status` 默认只给 profile 名，`detail` 才返回 record 中冻结的创建时快照。
+可选的 agent profile 从 Pi 自己的资源目录读取：项目 `CONFIG_DIR_NAME/agents/**/*.md`（当前 `.pi/agents`）与从 cwd 到 git root 的 `.agents/agents/**/*.md`，用户 `getAgentDir()/agents/**/*.md`（跟随 `PI_CODING_AGENT_DIR`）与 `~/.agents/agents/**/*.md`；格式为标准 agent markdown，只适配 name（仅作选择键）/model/thinking/prompt：model 仅接受 `provider/id`，thinking 仅接受 Pi 支持的级别，prompt 追加在固定身份与 Skill 引导之后且上限 32 KiB，其余字段忽略。Agent 的 name 始终由调用参数给出，一个 profile 可创建多个 Agent；显式 model/thinking 覆盖 profile，初始 message 作为用户消息追加、不覆盖 profile 提示。解析结果（profile name 与 prompt）在创建时写入 `AgentRecord.profile` 快照，resume 只读快照、不重读文件；profile 是可观察配置，不是工具/文件系统权限边界，也不引入角色状态机。`agent_profiles` 只读列举 profile 元信息，传 `name` 返回该 profile 当前文件定义（含 prompt 与 path）；两个读取口径不同——`agent_profiles` 读磁盘现状，`agent_status` 默认只给 profile 名，`detail` 才返回 record 中冻结的创建时快照。
 
 子进程是与父同权的完整 Pi 会话：按正常发现与项目信任规则加载全部扩展/skills/context files，再显式叠加受控 child 扩展和 bundled Skill；本包 root 入口检测到子进程环境变量后不初始化。父对话不复制。允许宿主工具不等于安全沙箱；鉴权仍由原生 Pi 负责，不把凭证写入注册表或查询。
 
@@ -130,15 +131,16 @@ Message `status`：accepted/delivered/dropped/failed/unknown。
 
 接收方最后一公里按会话合批（`core/message-box.ts`）：所有要注入本会话上下文的消息先进缓存窗，窗口从批内第一条起算（非 debounce，延迟有界），一批在一次 flush 中按序注入、只有最后一条带 triggerTurn，因此空闲接收方用同一个回合读到整批突发；满容量或 steer 立即 flush（steer 语义就是立刻到达当前回合，顺带带出已缓存消息）；单条注入失败不拖垮批内其它条目。关闭路径 dispose 后残余与后续到达一并丢弃。发送方不可见合批：ack/delivered 语义不变。
 
-send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退（delivered 最强）。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
+send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退，关闭/退出造成的 dropped 不会被晚到 delivered 事件复活。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted/unknown 且无 readAt 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
-每条消息携带完成上限 `doneWithinMs`（整数 1min–24h，缺省 30min），deadline = `createdAt + doneWithinMs`，从发送时刻起算、排队等待计入。它衡量的是"委派后多久收到回复"：接收方可以把活转给自己的 subagent 再 idle 等待，所以回合 settle 不算完成，回复才算。manager 持有的 `MessageDeadlineWatchdog`（`core/watchdog.ts`）为每条带上限的消息排一个一次性计时器；它永不作用于 Agent，只在到期时上报发送方。计时器在四种情况下取消：
+每条消息携带完成上限 `doneWithinMs`（整数 1min–24h，缺省 30min），deadline = `createdAt + doneWithinMs`，从发送时刻起算、排队等待计入。它衡量的是"委派后多久收到回复"：接收方可以把活转给自己的 subagent 再 idle 等待，所以回合 settle 不算完成，回复才算。manager 持有的 `MessageDeadlineWatchdog`（`core/watchdog.ts`）为每条带上限的消息排一个一次性计时器；它永不作用于 Agent，只在到期时上报发送方。计时器在以下情况下取消：
 
 - **回复**：接收方向发送方发出任何消息且 `readAt ≤ 回信 createdAt` → `doneAt` + disarm，以回信被 accept 入库为准（不要求送达——接收方的报告义务以发出为界）。不要求 replyTo 关联——回信本身就代表委派有了交代；未读消息不被回信解除（`readAt` 必须已存在；若回信先于 readAt 入库，read 落库时反向补判）。
 - **终态**：消息进入 `failed`/`dropped`（发送被拒，或接收方退出丢弃未读入站），由投递状态通道负责，不再计时；`unknown` 保留计时（投递未决，到期仍告警）。
 - **干预**：`agent_interrupt` 成功时解除**调用方名下**未完成 bound——调用方已手动接管，其他 owner 的 bound 保留计时、到期各自告警；读后 turn_error 只解除**直接父级名下** bound（父级已被 turn_error 唤醒，不重复告警），未读 bound 同样保留。
+- **关闭**：`agent_close` 成功时解除**调用方名下**、目标子树内已读取消息的 bound，并持久化 `completionCancelledAt`；消息仍保留 `delivered`，不伪装成回复或丢弃。
 - **清理**：manager dispose 全部取消（计时器 unref，不阻止进程退出）；restore 对未到期消息按剩余时间重排，已到期未告警的补发一次判定。
 
 到期不等于告警：触发时再核对记录，已 done/已告警/终态静默跳过；发送方无 live runtime 时不写 `deadlineAlertedAt`，留给 restore 重试而非丢警。告警经 `deliverWatchdogAlert` 发给消息发送方（谁设上限谁收），每条消息只发一次，附未读/已读未回证据与当前 activity/state；不改 status/activity/state，不 interrupt 不杀进程；告警后回复仍补记 `doneAt`（"alerted, replied later"）。

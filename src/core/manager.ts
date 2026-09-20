@@ -7,6 +7,14 @@ import type {
 } from "./types.ts";
 import { BUSY_ACTIVITIES, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
 
+function formatUnexpectedExitMessage(event: Extract<RuntimeLifecycleEvent, { type: "exit" }>): string {
+  const base = "Agent runtime exited without a confirmed close";
+  const diagnostics = event.diagnostics;
+  if (!diagnostics) return base;
+  const detail = ` (code=${diagnostics.code ?? "null"} signal=${diagnostics.signal ?? "null"})`;
+  return boundedText(`${base}${detail}`, RUNTIME_FAULT_MESSAGE_MAX, base);
+}
+
 /** Synchronous state transitions never hold a global lock across native runtime I/O. */
 export class AgentManager {
   readonly state: StateCore;
@@ -59,7 +67,7 @@ export class AgentManager {
     // peer set on messages it sent us earlier and we already read.
     for (const pending of this.state.getMessages()) {
       if (pending.toAgentId !== message.fromAgentId || pending.fromAgentId !== message.toAgentId) continue;
-      if (pending.doneWithinMs === undefined || !pending.readAt || pending.doneAt) continue;
+      if (pending.doneWithinMs === undefined || !pending.readAt || pending.doneAt || pending.completionCancelledAt) continue;
       if (pending.readAt <= message.createdAt) { this.state.markMessageDone(pending.messageId, message.createdAt); this.deadlines.disarm(pending.messageId); }
     }
     return this.deliver(message);
@@ -192,7 +200,8 @@ export class AgentManager {
     return this.requireAgent(agentId);
   }
 
-  async close(agentId: string): Promise<AgentRecord[]> {
+  /** Close a descendant; an optional caller cancels only its own completion waits. */
+  async close(agentId: string, callerId?: string): Promise<AgentRecord[]> {
     const pending = this.state.descendants(agentId);
     for (const agent of pending) if (agent.state === "unknown" && !this.runtimes.has(agent.agentId)) throw new StateError("CLOSE_NOT_CONFIRMED", agent.agentId);
     // Persistence failure must never prevent best-effort process teardown.
@@ -215,6 +224,7 @@ export class AgentManager {
             unconfirmed.push(agent.agentId);
           } else {
             this.state.markClosed(agent.agentId, { ...current.lastObservation, observedAt: result.observedAt });
+            if (callerId) this.cancelCompletionExpectations(callerId, agent.agentId, result.observedAt);
             this.dropUndeliveredInbound(agent.agentId, "reader-closed");
           }
         } catch (error) { failures.push(error); }
@@ -240,11 +250,12 @@ export class AgentManager {
       const message = this.state.getMessage(event.messageId);
       if (message?.toAgentId !== agentId) return;
       const wasDelivered = message.status === "delivered";
-      this.markDelivered(event.messageId, event.observation.observedAt);
+      const stored = this.markDelivered(event.messageId, event.observation.observedAt);
       // A read that arrives after the send settled upgrades any pending outcome and
       // notifies the sender once; an in-window read is consumed by the send itself
-      // and emits no event here, so it stays receipt-free.
-      if (!wasDelivered) this.notifyOutcome(message, "delivered", event.observation.observedAt);
+      // and emits no event here, so it stays receipt-free. A late event cannot
+      // resurrect a dropped/failed terminal outcome or emit a contradictory receipt.
+      if (!wasDelivered && stored.status === "delivered") this.notifyOutcome(stored, "delivered", event.observation.observedAt);
     } else if (event.type === "settled") {
       // A settle alone does not discharge: the turn may have ended to wait on its
       // own subagent, so completion is measured by a reply, not by going idle.
@@ -274,7 +285,7 @@ export class AgentManager {
       if (event.reason === "unknown") {
         // A preceding process/bridge fault is diagnostic context, not proof of the
         // exit itself, so preserve the deterministic exit evidence too.
-        const fault = { code: "PI_SUBAGENT_UNEXPECTED_EXIT", phase: "process" as const, message: "Agent runtime exited without a confirmed close", observedAt: event.observation.observedAt };
+        const fault = { code: "PI_SUBAGENT_UNEXPECTED_EXIT", phase: "process" as const, message: formatUnexpectedExitMessage(event), observedAt: event.observation.observedAt };
         this.state.markRuntimeFault(agentId, fault, event.observation);
         this.notifyRuntimeFault(agentId, fault);
       }
@@ -311,10 +322,19 @@ export class AgentManager {
     catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
   }
 
+  /** An explicit close cancels only completion waits owned by the caller. */
+  private cancelCompletionExpectations(callerId: string, agentId: string, cancelledAt: string): void {
+    for (const message of this.state.getMessages()) {
+      if (message.fromAgentId !== callerId || message.toAgentId !== agentId || !message.readAt || message.doneAt || message.completionCancelledAt || message.deadlineAlertedAt) continue;
+      const cancelled = this.state.markMessageCompletionCancelled(message.messageId, cancelledAt);
+      this.deadlines.disarm(cancelled.messageId);
+    }
+  }
+
   /** A recipient that ended before reading cannot read queued messages; record and report that. */
   private dropUndeliveredInbound(agentId: string, reason: string): void {
     for (const message of this.state.getMessages()) {
-      if (message.toAgentId !== agentId || message.status !== "accepted") continue;
+      if (message.toAgentId !== agentId || !["accepted", "unknown"].includes(message.status) || message.readAt) continue;
       const dropped = this.state.markMessageDelivery(message.messageId, "dropped", `PI_SUBAGENT_DROPPED: ${reason}`);
       this.deadlines.disarm(message.messageId);
       if (dropped.status === "dropped") this.notifyOutcome(dropped, "dropped", dropped.updatedAt, dropped.error);
@@ -339,7 +359,7 @@ export class AgentManager {
   /** Deadline expiry is a behavior-policy alert: persist the alert, then wake the sender. */
   private onDeadline(messageId: string): void {
     const message = this.state.getMessage(messageId);
-    if (!message || message.doneAt || message.deadlineAlertedAt) return;
+    if (!message || message.doneAt || message.completionCancelledAt || message.deadlineAlertedAt) return;
     // "done" here means a reply was observed; a message only read is still unanswered.
     if (message.status === "dropped" || message.status === "failed") return;
     // No live sender runtime means nobody can be woken: leave the bound unalerted so a
