@@ -1,5 +1,5 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
-import { AGENT_ACTIVITIES, AGENT_STATES, DONE_WITHIN_MAX_MS, DONE_WITHIN_MIN_MS } from "../core/types.ts";
+import { AGENT_ACTIVITIES, AGENT_STATES, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "../core/types.ts";
 import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeFaultPhase } from "../core/types.ts";
 
 /** Maximum bridge frame size; business fields are validated separately before routing. */
@@ -9,18 +9,18 @@ export type BridgeAgentConfig = { name: string; cwd?: string; model?: { provider
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
-  | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; doneWithinMs?: number }
+  | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; expectsReply?: boolean; replyToMessageId?: string; replyWithinMs?: number }
   | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string }
   // Parent → child business delivery; the separate type keeps the two directions distinct.
-  | { type: "inbound_message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery }
+  | { type: "inbound_message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; createdAt: string; expectsReply: boolean; replyToMessageId?: string; replyWithinMs?: number }
   | { type: "inbound_result"; messageId: string; accepted: boolean; error?: string }
   | { type: "close_request" }
   | { type: "delivered"; messageId: string; agentId: string; sessionFile?: string; observedAt: string }
   | { type: "delivery_receipt"; messageId: string; toAgentId: string; peerAgentId: string; outcome: "delivered" | "dropped"; observedAt: string; senderName?: string; peerName?: string; error?: string }
   | { type: "turn_error"; toAgentId: string; childAgentId: string; childName?: string; error: string; observedAt: string }
   | { type: "runtime_fault"; toAgentId: string; childAgentId: string; childName?: string; code: string; phase: RuntimeFaultPhase; message: string; observedAt: string }
-  | { type: "watchdog_alert"; toAgentId: string; childAgentId: string; childName?: string; alertKind: "overdue"; message: string; alertCount?: number; messageId: string; deadlineAt: string; waitedMs: number; readAt?: string; activity?: string; agentState?: string; observedAt: string }
-  | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string; doneWithinMs?: number }
+  | { type: "watchdog_alert"; toAgentId: string; childAgentId: string; childName?: string; alertKind: "overdue"; message: string; alertCount?: number; messageId: string; replyDueAt: string; waitedMs: number; readAt?: string; activity?: string; agentState?: string; observedAt: string }
+  | { type: "child_create"; requestId: string; parentAgentId: string; config: BridgeAgentConfig; message?: string; expectsReply?: boolean; replyWithinMs?: number }
   | { type: "child_action"; requestId: string; action: "read" | "list" | "status" | "interrupt" | "close" | "resume" | "profiles" | "config"; agentId?: string; name?: string; detail?: boolean; model?: { provider: string; id: string }; thinkingLevel?: string; recursive?: boolean; states?: string[]; excludeStates?: string[]; limit?: number; page?: number; order?: "newest" | "oldest"; types?: AgentReadType[] }
   | { type: "child_result"; requestId: string; ok: boolean; data?: unknown; error?: string }
   | { type: "close"; agentId: string; reason: "normal" | "parent_exit" | "unknown" }
@@ -54,23 +54,23 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
   switch (item.type) {
     case "hello": return id("agentId") && id("connectionId") && id("token");
     case "hello_ack": return id("connectionId");
-    case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && boundedInt("doneWithinMs", DONE_WITHIN_MIN_MS, DONE_WITHIN_MAX_MS, true);
+    case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && bool("expectsReply", true) && id("replyToMessageId", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true);
     case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true);
-    case "inbound_message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]);
+    case "inbound_message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && text("createdAt") && bool("expectsReply") && id("replyToMessageId", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true);
     case "inbound_result": return id("messageId") && bool("accepted") && text("error", true);
     case "close_request": return true;
     case "delivered": return id("messageId") && id("agentId") && text("sessionFile", true) && text("observedAt");
     case "delivery_receipt": return id("messageId") && id("toAgentId") && id("peerAgentId") && oneOf("outcome", ["delivered", "dropped"]) && text("observedAt") && text("senderName", true, 256) && text("peerName", true, 256) && text("error", true);
     case "turn_error": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && text("error") && text("observedAt");
     case "runtime_fault": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && textValue(item.code, 256) && oneOf("phase", ["process", "protocol", "transport", "control", "persistence"]) && text("message") && text("observedAt");
-    case "watchdog_alert": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && oneOf("alertKind", ["overdue"]) && text("message", false, 2048) && boundedInt("alertCount", 1, Number.MAX_SAFE_INTEGER, true) && id("messageId") && text("deadlineAt") && boundedInt("waitedMs", 0, Number.MAX_SAFE_INTEGER) && text("readAt", true) && oneOf("activity", AGENT_ACTIVITIES, true) && oneOf("agentState", AGENT_STATES, true) && text("observedAt");
+    case "watchdog_alert": return id("toAgentId") && id("childAgentId") && text("childName", true, 256) && oneOf("alertKind", ["overdue"]) && text("message", false, 2048) && boundedInt("alertCount", 1, Number.MAX_SAFE_INTEGER, true) && id("messageId") && text("replyDueAt") && boundedInt("waitedMs", 0, Number.MAX_SAFE_INTEGER) && text("readAt", true) && oneOf("activity", AGENT_ACTIVITIES, true) && oneOf("agentState", AGENT_STATES, true) && text("observedAt");
     case "child_create": {
       const config = item.config;
       if (typeof config !== "object" || config === null || Array.isArray(config)) return false;
       const fields = config as Record<string, unknown>;
       const model = fields.model as Record<string, unknown> | undefined;
       const validProfile = fields.profile === undefined || (typeof fields.profile === "string" && fields.profile.trim().length > 0 && fields.profile.length <= 256);
-      return id("requestId") && id("parentAgentId") && text("message", true) && boundedInt("doneWithinMs", DONE_WITHIN_MIN_MS, DONE_WITHIN_MAX_MS, true) &&
+      return id("requestId") && id("parentAgentId") && text("message", true) && bool("expectsReply", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true) &&
         typeof fields.name === "string" && fields.name.trim().length > 0 && fields.name.length <= 256 &&
         validProfile &&
         (fields.cwd === undefined || (typeof fields.cwd === "string" && fields.cwd.length > 0 && fields.cwd.length <= 4096)) &&

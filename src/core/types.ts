@@ -17,7 +17,7 @@ export type MessageStatus = "accepted" | "delivered" | "dropped" | "failed" | "u
 export type ReadState = "read" | "queued" | "unconfirmed" | "rejected" | "dropped" | "unknown";
 /** A send receipt carries what the caller cannot already know. The echoed text
  * is omitted, and so is bookkeeping that adds nothing at return time: updatedAt
- * is re-stamped mid-send, and doneAt/completionCancelledAt/deadlineAlertedAt cannot be set yet. */
+ * is re-stamped mid-send, and doneAt/completionCancelledAt/replyAlertedAt cannot be set yet. */
 export interface SendResult {
   messageId: string;
   fromAgentId: string;
@@ -27,7 +27,9 @@ export interface SendResult {
   readState: ReadState;
   createdAt: string;
   error?: string;
-  doneWithinMs?: number;
+  expectsReply: boolean;
+  replyToMessageId?: string;
+  replyWithinMs?: number;
   readAt?: string;
 }
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
@@ -52,12 +54,12 @@ export function boundedText(value: unknown, max: number, fallback = "unspecified
  * read is returned inline, a later read confirms via the delivered event plus a receipt. */
 export const READ_CONFIRM_TIMEOUT_MS = 5_000;
 
-/** Bounds for a parent→descendant completion deadline `doneWithinMs`. The parent knows the
- * task's magnitude, so the bound is a delegation policy, not a system-guessed timeout. */
-export const DONE_WITHIN_MIN_MS = 60_000;
-export const DONE_WITHIN_MAX_MS = 86_400_000;
-/** Every downward delegation carries a completion bound; unset means the 30-minute floor. Upward reports do not arm a watchdog. */
-export const DEFAULT_DONE_WITHIN_MS = 1_800_000;
+/** Bounds for a requested reply timeout `replyWithinMs`; the sender chooses the
+ * policy and the system never guesses from Agent activity. */
+export const REPLY_WITHIN_MIN_MS = 60_000;
+export const REPLY_WITHIN_MAX_MS = 86_400_000;
+/** A requested reply defaults to 30 minutes when no timeout is supplied. */
+export const DEFAULT_REPLY_WITHIN_MS = 1_800_000;
 
 /** Interrupt waits for the child to become idle, which includes draining its queue. */
 export const ABORT_TIMEOUT_MS = 120_000;
@@ -111,20 +113,24 @@ export interface MessageRecord {
   createdAt: string;
   updatedAt: string;
   error?: string;
-  /** Completion bound in ms from `createdAt`; defaulted to DEFAULT_DONE_WITHIN_MS at accept. */
-  doneWithinMs?: number;
+  /** Whether the sender requests a correlated reply. */
+  expectsReply: boolean;
+  /** The request message this message completes; progress reports omit the field. */
+  replyToMessageId?: string;
+  /** Reply bound in ms from `createdAt`; defaulted to DEFAULT_REPLY_WITHIN_MS when expectsReply is true. */
+  replyWithinMs?: number;
   /** When the recipient's delivered event landed; distinct from updatedAt, which later writes overwrite. */
   readAt?: string;
   /** When a reply after readAt discharged the bound. */
   doneAt?: string;
   /** When an explicit close cancelled the sender-owned completion expectation. */
   completionCancelledAt?: string;
-  /** The active watchdog deadline; each expiry advances it by doneWithinMs. */
-  deadlineAt?: string;
-  /** When the most recent overdue alert was delivered. */
-  deadlineAlertedAt?: string;
-  /** Number of automatic watchdog renewals/alerts for this message. */
-  deadlineAlertCount?: number;
+  /** The absolute time by which the correlated reply is expected; each alert advances it. */
+  replyDueAt?: string;
+  /** When the most recent overdue reply alert was delivered. */
+  replyAlertedAt?: string;
+  /** Number of automatic overdue reply alerts for this message. */
+  replyAlertCount?: number;
 }
 
 export interface RuntimeObservation {
@@ -172,7 +178,7 @@ export interface WatchdogAlertReceipt {
   /** Which automatic renewal this alert represents, starting at one. */
   alertCount?: number;
   messageId: string;
-  deadlineAt: string;
+  replyDueAt: string;
   waitedMs: number;
   readAt?: string;
   activity?: AgentActivity;
@@ -252,8 +258,12 @@ export interface SendInput {
   toAgentId: string;
   text: string;
   delivery?: MessageDelivery;
-  /** Expected completion bound in ms for a parent→descendant delegation; defaults to DEFAULT_DONE_WITHIN_MS. */
-  doneWithinMs?: number;
+  /** Ask the recipient for a correlated reply; omitted means ordinary notification/progress. */
+  expectsReply?: boolean;
+  /** Complete a prior request with this message; progress reports omit the field. */
+  replyToMessageId?: string;
+  /** Reply bound in ms; defaults to DEFAULT_REPLY_WITHIN_MS when expectsReply is true. */
+  replyWithinMs?: number;
 }
 
 export interface AgentRuntime {

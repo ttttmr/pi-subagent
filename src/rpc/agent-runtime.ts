@@ -258,7 +258,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ackTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const sent = this.options.bridge.sendToAgent(agent.agentId, { type: "inbound_message", messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery });
+      const sent = this.options.bridge.sendToAgent(agent.agentId, { type: "inbound_message", messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, text: message.text, delivery: message.delivery, createdAt: message.createdAt, expectsReply: message.expectsReply, ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}), ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }) });
       if (!sent) { this.submitted.delete(message.messageId); const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); this.reportControlFault(agent, error); return { delivered: false, error: error.message }; }
       const ack = await Promise.race([acked, new Promise<InboundAck>((resolve) => { ackTimer = setTimeout(() => resolve({ accepted: false, timeout: true }), this.options.controlTimeoutMs ?? 30_000); })]);
       if (ack.disconnected) { this.submitted.delete(message.messageId); const error = new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); this.reportControlFault(agent, error); return { delivered: false, error: error.message }; }

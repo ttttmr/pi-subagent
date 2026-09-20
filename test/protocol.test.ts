@@ -35,8 +35,8 @@ test("bridge rejects malformed JSON shapes before routing", () => {
 test("parent-to-child inbound frames validate their own shapes", () => {
   // inbound_message carries a full business envelope; inbound_result is the queue ack;
   // close_request is a bare shutdown signal. None reuse the child-to-parent `message` shape.
-  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp" }), true);
-  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "steer" }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp", createdAt: "t", expectsReply: false }), true);
+  assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "steer", createdAt: "t", expectsReply: true, replyWithinMs: 60_000 }), true);
   assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "hello" }), false);
   assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "", delivery: "followUp" }), false);
   assert.equal(isBridgeMessage({ type: "inbound_message", messageId: "m", fromAgentId: "r", toAgentId: "a", text: "x".repeat(65_537), delivery: "followUp" }), false);

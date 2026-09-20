@@ -92,13 +92,13 @@ try {
     "For this validation, do not call any tools and do not send any agent message.",
     "Reply with exactly WATCHDOG_CHILD_READ and then stop.",
   ].join(" ");
-  const sent = await manager.send({ fromAgentId: "r", toAgentId: "a", text: instruction, doneWithinMs: boundMs });
+  const sent = await manager.send({ fromAgentId: "r", toAgentId: "a", text: instruction, expectsReply: true, replyWithinMs: boundMs });
   assert.equal(sent.toAgentId, "a");
   const initial = manager.state.getMessage(sent.messageId);
   assert.ok(initial?.readAt, "real child must read the bounded message");
-  const initialDeadlineAt = initial.deadlineAt;
+  const initialDeadlineAt = initial.replyDueAt;
   assert.ok(initialDeadlineAt);
-  evidence.message = { messageId: sent.messageId, createdAt: initial.createdAt, readAt: initial.readAt, deadlineAt: initialDeadlineAt };
+  evidence.message = { messageId: sent.messageId, createdAt: initial.createdAt, readAt: initial.readAt, replyDueAt: initialDeadlineAt };
 
   const first = await waitFor(() => {
     if (manager.state.getMessage(sent.messageId)?.doneAt) throw new Error("real child sent a reply instead of remaining silent");
@@ -106,11 +106,11 @@ try {
   }, boundMs + 30_000, "first real watchdog alert");
   const afterFirst = manager.state.getMessage(sent.messageId);
   assert.equal(afterFirst?.doneAt, undefined, "watchdog alert must not mark the delegation complete");
-  assert.equal(afterFirst?.deadlineAlertCount, 1);
-  assert.ok(Date.parse(afterFirst?.deadlineAt ?? "") > Date.parse(afterFirst?.deadlineAlertedAt ?? ""), "alert must persist the next deadline");
+  assert.equal(afterFirst?.replyAlertCount, 1);
+  assert.ok(Date.parse(afterFirst?.replyDueAt ?? "") > Date.parse(afterFirst?.replyAlertedAt ?? ""), "alert must persist the next deadline");
   assert.equal(first.alertKind, "overdue");
   assert.equal(first.messageId, sent.messageId);
-  assert.equal(first.deadlineAt, initialDeadlineAt, "alert evidence must name the expired deadline");
+  assert.equal(first.replyDueAt, initialDeadlineAt, "alert evidence must name the expired deadline");
   evidence.firstAlert = first;
 
   const second = await waitFor(() => {
@@ -118,15 +118,15 @@ try {
     return alerts.find((alert) => alert.messageId === sent.messageId && alert.alertCount === 2);
   }, boundMs + 30_000, "renewed real watchdog alert");
   const afterSecond = manager.state.getMessage(sent.messageId);
-  assert.equal(afterSecond?.deadlineAlertCount, 2);
+  assert.equal(afterSecond?.replyAlertCount, 2);
   assert.equal(second.messageId, sent.messageId);
   assert.equal(outgoing.length, 0, "silent real child must not send a report or nudge");
   evidence.secondAlert = second;
   evidence.childEntries = (await childEntries()).filter((entry) => entry.type === "message" && entry.message.role === "assistant").length;
 
-  const report = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "DONE: no reply expected", doneWithinMs: boundMs });
-  assert.equal(report.doneWithinMs, undefined, "child→parent reports must not carry a completion bound");
-  assert.equal(manager.state.getMessage(report.messageId)?.doneWithinMs, undefined);
+  const report = await manager.send({ fromAgentId: "a", toAgentId: "r", text: "DONE: no reply expected", expectsReply: false });
+  assert.equal(report.replyWithinMs, undefined, "child→parent reports without expectsReply must not carry a reply bound");
+  assert.equal(manager.state.getMessage(report.messageId)?.replyWithinMs, undefined);
   assert.equal(alerts.length, 2, "the upward report must not create another watchdog alert");
   evidence.upwardReport = { messageId: report.messageId, status: report.status };
 

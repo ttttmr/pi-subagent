@@ -1,15 +1,17 @@
 import { Type, type Static } from "typebox";
-import { AGENT_STATES, DONE_WITHIN_MAX_MS, DONE_WITHIN_MIN_MS } from "./core/types.ts";
+import { AGENT_STATES, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "./core/types.ts";
 
 const id = Type.String({ minLength: 1 });
 const pageQuery = { limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), page: Type.Optional(Type.Integer({ minimum: 1 })), order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])) };
 const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
-const doneWithinMs = Type.Optional(Type.Integer({ minimum: DONE_WITHIN_MIN_MS, maximum: DONE_WITHIN_MAX_MS, description: "Completion bound in ms for parent→descendant delegated work (1min–24h, default 30min). An overdue alert renews the sender→recipient watchdog for another bound until a reply arrives; a newer message on that edge replaces it. Child→parent reports do not arm a watchdog." }));
-export const AgentCreateParameters = Type.Object({ name: id, cwd: Type.Optional(id), profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id), doneWithinMs });
+const expectsReply = Type.Optional(Type.Boolean({ description: "Request a correlated reply; omitted means an ordinary notification or progress report and creates no watchdog." }));
+const replyToMessageId = Type.Optional(id);
+const replyWithinMs = Type.Optional(Type.Integer({ minimum: REPLY_WITHIN_MIN_MS, maximum: REPLY_WITHIN_MAX_MS, description: "Reply timeout in ms when expectsReply is true (1min–24h, default 30min). Alerts renew this request watchdog until the correlated reply arrives." }));
+export const AgentCreateParameters = Type.Object({ name: id, cwd: Type.Optional(id), profile: Type.Optional(id), model: Type.Optional(id), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(id), expectsReply, replyWithinMs });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({ name: Type.Optional(id) });
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
-export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])), doneWithinMs });
+export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])), expectsReply, replyToMessageId, replyWithinMs });
 export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...pageQuery });
 export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...pageQuery });
 export const AgentIdParameters = Type.Object({ agentId: id });

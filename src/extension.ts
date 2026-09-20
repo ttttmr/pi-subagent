@@ -51,7 +51,7 @@ export class RootRuntime implements AgentRuntime {
   async start(): Promise<RuntimeObservation> { return this.observation; }
   async send(_agent: AgentRecord, message: MessageRecord) {
     this.submitted.add(message.messageId);
-    const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery, fromAgentName: this.agentName(message.fromAgentId), toAgentName: this.agentName(message.toAgentId) };
+    const details = { messageId: message.messageId, fromAgentId: message.fromAgentId, toAgentId: message.toAgentId, delivery: message.delivery, createdAt: message.createdAt, expectsReply: message.expectsReply, ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}), ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }), fromAgentName: this.agentName(message.fromAgentId), toAgentName: this.agentName(message.toAgentId) };
     const confirmed = new Promise<boolean>((resolve) => this.waiting.set(message.messageId, resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -215,17 +215,17 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const details = message.details as { messageId?: string } | undefined;
     if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. doneWithinMs bounds the parent→descendant initial delegation (default 30min); an overdue alert renews the sender→recipient watchdog until the recipient replies. Child→parent reports do not arm a watchdog.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (default 30min). Ordinary messages and progress reports do not arm a watchdog.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await createChild(current, ctx, rootAgentId, {
       name: params.name, cwd: params.cwd, profile: params.profile,
       ...(params.thinking ? { thinkingLevel: params.thinking } : {}),
       ...(params.model ? { model: parseModel(params.model) } : {}),
-    }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel, params.doneWithinMs));
+    }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel, params.expectsReply, params.replyWithinMs));
   } });
-  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy, message waits behind its turn), or unconfirmed (idle recipient did not flush it). doneWithinMs bounds parent→descendant completion (1min–24h, default 30min); an overdue alert renews the sender→recipient watchdog until the recipient replies. A newer message on that edge replaces it. Child→parent reports do not arm a watchdog. Set it per message to match the task's size.", parameters: AgentSendParameters, execute: async (_id, params) => {
+  pi.registerTool({ ...agentToolRenderers("agent_send", agentIdentity), name: "agent_send", label: "Send Agent Message", description: "Send text by Agent ID. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy, message waits behind its turn), or unconfirmed (idle recipient did not flush it). Set expectsReply to request a correlated reply and create a watchdog; replyWithinMs is the reply timeout (1min–24h, default 30min). Progress reports omit replyToMessageId; a final reply names the request message ID to clear its watchdog.", parameters: AgentSendParameters, execute: async (_id, params) => {
     const { ctx, manager: current } = requireRuntime(); ensureRoot(ctx, current);
-    return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery, doneWithinMs: params.doneWithinMs }));
+    return textResult(await current.send({ fromAgentId: rootAgentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery, expectsReply: params.expectsReply, replyToMessageId: params.replyToMessageId, replyWithinMs: params.replyWithinMs }));
   } });
   pi.registerTool({ ...agentToolRenderers("agent_read", agentIdentity), name: "agent_read", label: "Read Agent", description: "Immediately read bounded native history and delivery updates; ordering (newest first by default, oldest for chronological) and paging are independent. Page 1 shows the latest activity with the newest entry on top; type filters shrink the candidate set before paging. No wait parameter.", parameters: AgentReadParameters, execute: async (_id, params) => {
     const { manager: current } = requireRuntime(true); return textResult(readAgentHistory(current.state, rootAgentId, params.agentId, params));
@@ -250,7 +250,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", shutdown);
 }
 
-export async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string, doneWithinMs?: number) {
+export async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string, expectsReply?: boolean, replyWithinMs?: number) {
   const parent = current.state.getAgent(parentAgentId);
   const profile = config.profile === undefined ? undefined : catalog?.resolve(config.profile);
   if (config.profile !== undefined && !profile) throw new StateError("PROFILE_NOT_FOUND", config.profile);
@@ -276,7 +276,7 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
     if (!current.state.getAgent(session.sessionId)) { try { rmSync(session.sessionFile, { force: true }); } catch { /* keep the original creation error */ } }
     throw error;
   }
-  const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText, ...(doneWithinMs === undefined ? {} : { doneWithinMs }) });
+  const message = messageText === undefined ? undefined : await current.send({ fromAgentId: parentAgentId, toAgentId: created.agent.agentId, text: messageText, ...(expectsReply === undefined ? {} : { expectsReply }), ...(replyWithinMs === undefined ? {} : { replyWithinMs }) });
   return { agent: agentActionView(created.agent), message };
 }
 
@@ -326,7 +326,7 @@ export async function handleBridgeMessage(message: BridgeMessage, socket: import
   } else if (message.type === "child_create" || message.type === "child_action") {
     if (message.type === "child_create" && peer !== message.parentAgentId) return;
     try {
-      const data = message.type === "child_create" ? await createChild(manager, ctx, peer, message.config, message.message, catalog, undefined, undefined, message.doneWithinMs) : await agentAction(manager, peer, message, catalog);
+      const data = message.type === "child_create" ? await createChild(manager, ctx, peer, message.config, message.message, catalog, undefined, undefined, message.expectsReply, message.replyWithinMs) : await agentAction(manager, peer, message, catalog);
       bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: true, data });
     } catch (error) { bridge.send(socket, { type: "child_result", requestId: message.requestId, ok: false, error: String(error) }); }
   }

@@ -8,7 +8,7 @@ function fakeAgent(): AgentRecord {
 }
 
 function message(id: string) {
-  return { messageId: id, fromAgentId: "child", toAgentId: "root-test", text: "hello", delivery: "followUp" as const, status: "accepted" as const, createdAt: "t", updatedAt: "t" };
+  return { messageId: id, fromAgentId: "child", toAgentId: "root-test", text: "hello", delivery: "followUp" as const, status: "accepted" as const, createdAt: "t", updatedAt: "t", expectsReply: false };
 }
 
 test("root send finishes as confirmed when the read lands inside the fast-path window", async () => {

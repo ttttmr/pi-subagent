@@ -15,81 +15,52 @@ export const systemDeadlineScheduler: DeadlineScheduler = {
   cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-export function watchdogKey(message: Pick<MessageRecord, "fromAgentId" | "toAgentId">): string {
-  return JSON.stringify([message.fromAgentId, message.toAgentId]);
-}
-
 interface ActiveWatchdog {
-  messageId: string;
   handle: unknown;
 }
 
 /**
- * One renewable completion watchdog per directed sender→recipient edge. A new
- * message on the same edge replaces the previous watchdog; different senders
- * keep independent timers even when they target the same Agent.
+ * One renewable reply watchdog per request message. Progress messages do not
+ * arm a timer; a correlated reply disarms exactly the request it names.
  */
 export class MessageDeadlineWatchdog {
   private readonly timers = new Map<string, ActiveWatchdog>();
-  constructor(
-    private readonly scheduler: DeadlineScheduler,
-    private readonly onDeadline: (messageId: string) => void,
-    private readonly eligible: (message: MessageRecord) => boolean = () => true,
-  ) {}
+  constructor(private readonly scheduler: DeadlineScheduler, private readonly onReplyDue: (messageId: string) => void) {}
 
-  /** Arm or replace the edge watchdog for one live message. */
+  /** Arm the request's watchdog when it explicitly expects a reply. */
   arm(message: MessageRecord): void {
-    const key = watchdogKey(message);
-    this.disarmKey(key);
-    if (!this.eligible(message)) return;
-    if (message.doneWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined) return;
+    this.disarm(message.messageId);
+    if (!message.expectsReply || message.replyWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined) return;
     if (message.status === "dropped" || message.status === "failed") return;
-    // Records written by the previous one-shot implementation have an alert
-    // timestamp but no next deadline; resume that edge one full period after
-    // its last alert instead of immediately replaying the old expiry.
-    const deadlineBase = message.deadlineAt ?? message.deadlineAlertedAt ?? message.createdAt;
-    const derivedDeadline = Date.parse(deadlineBase) + message.doneWithinMs;
-    const deadline = Date.parse(message.deadlineAt ?? new Date(derivedDeadline).toISOString());
-    const delay = Math.max(0, deadline - this.scheduler.now());
-    const handle = this.scheduler.schedule(() => {
-      const active = this.timers.get(key);
-      if (!active || active.messageId !== message.messageId) return;
-      this.timers.delete(key);
-      this.onDeadline(message.messageId);
+    // Records from the previous one-shot implementation may have an alert
+    // timestamp but no next deadline; resume them one full period after it.
+    const dueBase = message.replyDueAt ?? message.replyAlertedAt ?? message.createdAt;
+    const derivedDue = Date.parse(dueBase) + message.replyWithinMs;
+    const dueAt = Date.parse(message.replyDueAt ?? new Date(derivedDue).toISOString());
+    const delay = Math.max(0, dueAt - this.scheduler.now());
+    let handle: unknown;
+    handle = this.scheduler.schedule(() => {
+      const active = this.timers.get(message.messageId);
+      if (!active || active.handle !== handle) return;
+      this.timers.delete(message.messageId);
+      this.onReplyDue(message.messageId);
     }, delay);
-    this.timers.set(key, { messageId: message.messageId, handle });
+    this.timers.set(message.messageId, { handle });
   }
 
-  /** Disarm whichever edge currently owns this message. */
   disarm(messageId: string): void {
-    for (const [key, active] of this.timers) {
-      if (active.messageId !== messageId) continue;
-      this.scheduler.cancel(active.handle);
-      this.timers.delete(key);
-    }
-  }
-
-  private disarmKey(key: string): void {
-    const active = this.timers.get(key);
+    const active = this.timers.get(messageId);
     if (active === undefined) return;
     this.scheduler.cancel(active.handle);
-    this.timers.delete(key);
+    this.timers.delete(messageId);
   }
 
-  armed(messageId: string): boolean {
-    return [...this.timers.values()].some((active) => active.messageId === messageId);
-  }
+  armed(messageId: string): boolean { return this.timers.has(messageId); }
 
-  /**
-   * Restore one watchdog per directed edge. Map insertion order is the native
-   * append order, so the last message on an edge is the one that supersedes
-   * earlier messages, including when timestamps share the same millisecond.
-   */
+  /** Restore every still-live request independently; progress has no timer. */
   restore(messages: Iterable<MessageRecord>): void {
     this.dispose();
-    const latest = new Map<string, MessageRecord>();
-    for (const message of messages) latest.set(watchdogKey(message), message);
-    for (const message of latest.values()) this.arm(message);
+    for (const message of messages) this.arm(message);
   }
 
   dispose(): void {

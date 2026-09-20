@@ -4,7 +4,7 @@ import type {
   AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
   NativeStatePort, RuntimeFault, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
-import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_DONE_WITHIN_MS, DONE_WITHIN_MAX_MS, DONE_WITHIN_MIN_MS } from "./types.ts";
+import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_REPLY_WITHIN_MS, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "./types.ts";
 
 export class StateError extends Error {
   constructor(readonly code: string, message: string) {
@@ -124,23 +124,40 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   const delivery = version === 1 ? "followUp" : item.delivery;
   if (!["accepted", "delivered", "dropped", "failed", "unknown"].includes(String(status)) || !["steer", "followUp"].includes(String(delivery))) return;
   if (item.error !== undefined && typeof item.error !== "string") return;
-  if (item.doneWithinMs !== undefined && (typeof item.doneWithinMs !== "number" || !Number.isInteger(item.doneWithinMs) || item.doneWithinMs < DONE_WITHIN_MIN_MS || item.doneWithinMs > DONE_WITHIN_MAX_MS)) return;
+  const legacyReplyWithinMs = item.doneWithinMs;
+  const replyWithinMs = item.replyWithinMs ?? legacyReplyWithinMs;
+  if (item.replyWithinMs !== undefined && item.doneWithinMs !== undefined) return;
+  const expectsReply = item.expectsReply === undefined ? replyWithinMs !== undefined : item.expectsReply;
+  if (typeof expectsReply !== "boolean" || (!expectsReply && replyWithinMs !== undefined)) return;
+  if (replyWithinMs !== undefined && (typeof replyWithinMs !== "number" || !Number.isInteger(replyWithinMs) || replyWithinMs < REPLY_WITHIN_MIN_MS || replyWithinMs > REPLY_WITHIN_MAX_MS)) return;
+  if (item.replyToMessageId !== undefined && !validText(item.replyToMessageId, 256)) return;
   if (item.readAt !== undefined && !validText(item.readAt)) return;
   if (item.doneAt !== undefined && !validText(item.doneAt)) return;
   if (item.completionCancelledAt !== undefined && !validText(item.completionCancelledAt)) return;
-  if (item.deadlineAt !== undefined && !validText(item.deadlineAt)) return;
-  if (item.deadlineAlertedAt !== undefined && !validText(item.deadlineAlertedAt)) return;
-  if (item.deadlineAlertCount !== undefined && (typeof item.deadlineAlertCount !== "number" || !Number.isInteger(item.deadlineAlertCount) || item.deadlineAlertCount < 1 || item.deadlineAlertCount > Number.MAX_SAFE_INTEGER)) return;
+  const legacyReplyDueAt = item.deadlineAt;
+  const replyDueAt = item.replyDueAt ?? legacyReplyDueAt;
+  const legacyReplyAlertedAt = item.deadlineAlertedAt;
+  const replyAlertedAt = item.replyAlertedAt ?? legacyReplyAlertedAt;
+  const legacyReplyAlertCount = item.deadlineAlertCount;
+  const replyAlertCount = item.replyAlertCount ?? legacyReplyAlertCount;
+  if (item.replyDueAt !== undefined && item.deadlineAt !== undefined) return;
+  if (item.replyAlertedAt !== undefined && item.deadlineAlertedAt !== undefined) return;
+  if (item.replyAlertCount !== undefined && item.deadlineAlertCount !== undefined) return;
+  if (replyDueAt !== undefined && !validText(replyDueAt)) return;
+  if (replyAlertedAt !== undefined && !validText(replyAlertedAt)) return;
+  if (replyAlertCount !== undefined && (typeof replyAlertCount !== "number" || !Number.isInteger(replyAlertCount) || replyAlertCount < 1 || replyAlertCount > Number.MAX_SAFE_INTEGER)) return;
   return {
     messageId: item.messageId, fromAgentId: item.fromAgentId, toAgentId: item.toAgentId, text: item.text,
     delivery: delivery as MessageRecord["delivery"], status: status as MessageRecord["status"],
     createdAt: item.createdAt, updatedAt: item.updatedAt, error: item.error as string | undefined,
-    doneWithinMs: item.doneWithinMs as number | undefined,
+    expectsReply,
+    replyToMessageId: item.replyToMessageId as string | undefined,
+    replyWithinMs: replyWithinMs as number | undefined,
     readAt: item.readAt as string | undefined, doneAt: item.doneAt as string | undefined,
     completionCancelledAt: item.completionCancelledAt as string | undefined,
-    deadlineAt: item.deadlineAt as string | undefined,
-    deadlineAlertedAt: item.deadlineAlertedAt as string | undefined,
-    deadlineAlertCount: item.deadlineAlertCount as number | undefined,
+    replyDueAt: replyDueAt as string | undefined,
+    replyAlertedAt: replyAlertedAt as string | undefined,
+    replyAlertCount: replyAlertCount as number | undefined,
   };
 }
 
@@ -298,14 +315,25 @@ export class StateCore {
     this.requireAgent(input.fromAgentId); this.requireAgent(input.toAgentId);
     if (input.fromAgentId !== input.toAgentId && !this.isAncestor(input.fromAgentId, input.toAgentId) && !this.isAncestor(input.toAgentId, input.fromAgentId)) throw new StateError("MESSAGE_FORBIDDEN", "messages require an ancestor/descendant relationship");
     this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);
-    if (input.doneWithinMs !== undefined && (!Number.isInteger(input.doneWithinMs) || input.doneWithinMs < DONE_WITHIN_MIN_MS || input.doneWithinMs > DONE_WITHIN_MAX_MS)) throw new StateError("WATCHDOG_BUDGET_INVALID", `doneWithinMs must be an integer in ${DONE_WITHIN_MIN_MS}..${DONE_WITHIN_MAX_MS} ms`);
+    if (input.expectsReply !== undefined && typeof input.expectsReply !== "boolean") throw new StateError("MESSAGE_EXPECTATION_INVALID", "expectsReply must be a boolean");
+    if (input.replyWithinMs !== undefined && (!Number.isInteger(input.replyWithinMs) || input.replyWithinMs < REPLY_WITHIN_MIN_MS || input.replyWithinMs > REPLY_WITHIN_MAX_MS)) throw new StateError("WATCHDOG_BUDGET_INVALID", `replyWithinMs must be an integer in ${REPLY_WITHIN_MIN_MS}..${REPLY_WITHIN_MAX_MS} ms`);
+    const expectsReply = input.expectsReply ?? input.replyWithinMs !== undefined;
+    if (!expectsReply && input.replyWithinMs !== undefined) throw new StateError("WATCHDOG_EXPECTATION_REQUIRED", "replyWithinMs requires expectsReply=true");
+    let replyTarget: MessageRecord | undefined;
+    if (input.replyToMessageId !== undefined) {
+      replyTarget = this.messages.get(input.replyToMessageId);
+      if (!replyTarget || replyTarget.fromAgentId !== input.toAgentId || replyTarget.toAgentId !== input.fromAgentId || !replyTarget.expectsReply) {
+        throw new StateError("REPLY_TARGET_INVALID", "replyToMessageId must identify a request from the recipient that expects a reply");
+      }
+    }
     const now = this.clock.now();
-    const downwardDelegation = this.isAncestor(input.fromAgentId, input.toAgentId);
-    const doneWithinMs = downwardDelegation ? (input.doneWithinMs ?? DEFAULT_DONE_WITHIN_MS) : undefined;
+    const replyWithinMs = expectsReply ? (input.replyWithinMs ?? DEFAULT_REPLY_WITHIN_MS) : undefined;
     const message = decodeMessageRecord({
       ...input,
       messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now,
-      ...(downwardDelegation ? { doneWithinMs, deadlineAt: new Date(Date.parse(now) + doneWithinMs!).toISOString() } : { doneWithinMs: undefined, deadlineAt: undefined }),
+      expectsReply,
+      ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+      ...(expectsReply ? { replyWithinMs, replyDueAt: new Date(Date.parse(now) + replyWithinMs!).toISOString() } : { replyWithinMs: undefined, replyDueAt: undefined }),
     }, 2);
     if (!message) throw new StateError("MESSAGE_INPUT_INVALID", "text must be 1..65536 bytes and delivery steer or followUp");
     if (this.messages.has(message.messageId)) throw new StateError("DUPLICATE_MESSAGE", message.messageId);
@@ -323,7 +351,7 @@ export class StateCore {
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
-  /** A reply at-or-after readAt discharged the completion bound. */
+  /** A correlated reply at-or-after readAt discharged the reply expectation. */
   markMessageDone(messageId: string, doneAt: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
@@ -341,16 +369,16 @@ export class StateCore {
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
-  markDeadlineAlerted(messageId: string, observedAt: string, nextDeadlineAt?: string): MessageRecord {
+  markReplyAlerted(messageId: string, observedAt: string, nextReplyDueAt?: string): MessageRecord {
     const message = this.messages.get(messageId);
     if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
-    const next = nextDeadlineAt ?? new Date(Date.parse(observedAt) + (message.doneWithinMs ?? 0)).toISOString();
-    if (!validText(next)) throw new StateError("WATCHDOG_DEADLINE_INVALID", "next deadline must be a non-empty timestamp");
+    const next = nextReplyDueAt ?? new Date(Date.parse(observedAt) + (message.replyWithinMs ?? 0)).toISOString();
+    if (!validText(next)) throw new StateError("WATCHDOG_DEADLINE_INVALID", "next reply due time must be a non-empty timestamp");
     const updated = {
       ...message,
-      deadlineAt: next,
-      deadlineAlertedAt: observedAt,
-      deadlineAlertCount: (message.deadlineAlertCount ?? (message.deadlineAlertedAt ? 1 : 0)) + 1,
+      replyDueAt: next,
+      replyAlertedAt: observedAt,
+      replyAlertCount: (message.replyAlertCount ?? (message.replyAlertedAt ? 1 : 0)) + 1,
       updatedAt: this.clock.now(),
     };
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);

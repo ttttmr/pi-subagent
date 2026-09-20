@@ -1,6 +1,6 @@
 # Agent-only 设计
 
-状态：Agent-only 基线、`agent_config`、runtime fault 通知与消息完成上限看门狗已实现；验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。公共接口以 [README](../README.md#ten-tools) 和[Agent 配置计划](agent-config-plan.md)为准。
+状态：Agent-only 基线、`agent_config`、runtime fault 通知与消息回复 Watchdog 已实现；验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。公共接口以 [README](../README.md#ten-tools) 和[Agent 配置计划](agent-config-plan.md)为准。
 
 ## 架构和原生事实
 
@@ -23,7 +23,7 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 ```text
 ┌──────────────────────── root Pi 进程 ────────────────────────┐
 │ AgentManager + StateCore（注册表唯一事实，native entries）     │
-│ MessageDeadlineWatchdog（按 source→target 有向边计时）       │
+│ MessageDeadlineWatchdog（按要求回复的 messageId 计时）        │
 │ RootRuntime：root 自己的会话（MessageBox → pi.sendMessage）   │
 │ BridgeServer：每树一个 UDS（tmp/pi-subagent/<rootSid>.sock）  │
 └───────┬───────────────────────────────────────┬─────────────┘
@@ -42,12 +42,12 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 
 所有 child 的 `agent_*` 工具调用都经 bridge 回到同一个 root AgentManager；嵌套 send 不复制 manager，只在 root 汇聚后再按目标分发。
 
-### send 时序（父 → child）
+### send 时序（任意方向）
 
 ```text
 agent_send ─► manager.send
-  │ ① acceptMessage：向下委派持久化 status=accepted + doneWithinMs（缺省 30min）；向上报告仅持久化消息
-  │ ② deadlines.arm(message)（仅向下；同一 source→target 覆盖旧 Watchdog）
+  │ ① acceptMessage：持久化 status=accepted + expectsReply；要求回复时 replyWithinMs 缺省 30min
+  │ ② deadlines.arm(message)（仅 expectsReply=true；按 messageId 独立计时）
   │ ③ deliver → wakeChain（懒唤醒 stopped 祖先与目标）→ NativeProcessRuntime.send
   │       │── inbound_message ─────────────► child extension
   │       │                                    │ MessageBox.enqueue ◄─ 接受点
@@ -71,8 +71,8 @@ send 已按 queued 返回后，`delivered` 帧走生命周期事件通道：`mar
 queued 消息后被读 / 未读被丢弃  → notifyOutcome      → delivery_receipt
 settled 回合带 model/provider 错 → notifyTurnError    → turn_error（直接父）
 RPC/bridge/control 确定性故障   → notifyRuntimeFault → runtime_fault（直接父）
-doneWithinMs 到期未收到回复      → notifyWatchdogAlert→ watchdog_alert（消息发送方）
-                                  → 自动复制并推进同一 source→target Watchdog
+replyWithinMs 到期未收到关联回复 → notifyWatchdogAlert→ watchdog_alert（消息发送方）
+                                  → 自动复制并推进同一 messageId Watchdog
 普通来信                        → 目标 runtime.send  → pi-subagent-message（root display:true / child false）
                                    │
                                    ▼
@@ -82,25 +82,24 @@ doneWithinMs 到期未收到回复      → notifyWatchdogAlert→ watchdog_aler
 
 通知与来信共用同一个 MessageBox 合批窗口，一阵突发只唤醒接收方一个回合；回执是尽力送达的簿记，不改变投递状态机。
 
-### doneWithinMs 计时器生命周期
+### replyWithinMs 计时器生命周期
 
 ```text
-arm（send 时；同一 source→target 覆盖旧 Watchdog）
-  │ deadline = deadlineAt（首次为 createdAt + doneWithinMs，含排队）
-  │ 完成判据 = 收到回信：settle 不算（可能在等自己的 subagent），回复才算
-  ├─取消·回复：接收方→发送方任何消息，且 readAt ≤ 回信 createdAt → doneAt + disarm
+arm（send 时；仅 expectsReply=true，按 messageId 独立）
+  │ replyDueAt = createdAt + replyWithinMs（含排队）
+  │ 完成判据 = 另一条消息显式携带 replyToMessageId；settle 或进度报告不算
+  ├─取消·回复：replyToMessageId 指向本请求，且 request.readAt ≤ 回复 createdAt
   ├─取消·终态：failed / dropped（发送被拒、接收方退出丢未读入站）
   ├─取消·干预：interrupt 成功解除调用方名下 bound；
   │             读后 turn_error 解除直接父级名下 bound（父级已被唤醒）
   ├─取消·关闭：agent_close 成功解除调用方名下、目标子树内已读取消息的 bound，持久化 completionCancelledAt
-  ├─取消·替换：同一 source→target 的新消息覆盖旧 Watchdog；不同来源各自保留
-  ├─取消·清理：dispose；restore 按有向边只恢复最新 Watchdog，未到期按剩余时间重排，已到期补发并自动延期
+  ├─取消·清理：dispose；restore 按 messageId 恢复所有 Watchdog，未到期按剩余时间重排，已到期补发并自动延期
   └─到期 → 守卫：done | cancelled | failed | dropped 静默跳过；
-           发送方无 live runtime → 不写 alert/deadline，留待 restore 重试
+           发送方无 live runtime → 不写 replyAlertedAt，留待 restore 重试
            └► watchdog_alert 给发送方（附 unread / read-no-reply 证据与当前 activity/state）
-              → 持久化 deadlineAlertedAt/alertCount，deadlineAt 自动推进一个 doneWithinMs 周期
-              → 复制同一 source→target Watchdog；告警不改 status/activity/state，不 interrupt，不杀进程
-              → 后续回复仍补记 doneAt（alerted, replied later）
+              → 持久化 replyAlertedAt/replyAlertCount，replyDueAt 自动推进一个 replyWithinMs 周期
+              → 告警不改 status/activity/state，不 interrupt，不杀进程
+              → 后续关联回复仍补记 doneAt（alerted, replied later）
 ```
 
 ### 关闭与父死
@@ -138,15 +137,15 @@ send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
-每条父→后代委派消息携带完成上限 `doneWithinMs`（整数 1min–24h，缺省 30min），首次 deadline = `createdAt + doneWithinMs`，从发送时刻起算、排队等待计入。它衡量的是"委派后多久收到回复"：接收方可以把活转给自己的 subagent 再 idle 等待，所以回合 settle 不算完成，回复才算。子→父的报告只做投递，不携带完成等待。manager 持有的 `MessageDeadlineWatchdog`（`core/watchdog.ts`）按发送方→接收方有向边维护一个活动 Watchdog：同一来源对同一目标的新消息覆盖旧 Watchdog，不同来源互不覆盖；到期后自动推进 deadline 并复制 Watchdog，直到回复或显式终止。它永不作用于 Agent，只在到期时上报发送方。
+任何方向的消息都可设置 `expectsReply=true`，此时 `replyWithinMs`（1min–24h，缺省 30min）创建一个按 `messageId` 维护的独立 Watchdog。首次 `replyDueAt = createdAt + replyWithinMs`，从发送时刻起算、排队等待计入。进度消息不带 `replyToMessageId`，不会解除请求；最终报告带上请求 ID，才会写入 `doneAt` 并 disarm 对应 Watchdog。接收方通过来信的 messageId、createdAt、expectsReply 和 replyWithinMs 知道请求语义。
 
-- **回复**：接收方向发送方发出任何消息且 `readAt ≤ 回信 createdAt` → `doneAt` + disarm，以回信被 accept 入库为准（不要求送达——接收方的报告义务以发出为界）。不要求 replyTo 关联——回信本身就代表委派有了交代；未读消息不被回信解除（`readAt` 必须已存在；若回信先于 readAt 入库，read 落库时反向补判）。
+- **回复**：`replyToMessageId` 指向本请求、且 `readAt ≤ 回复 createdAt` → `doneAt` + disarm；未读消息不被回复解除，若回复先入库，read 落库时反向补判。
 - **终态**：消息进入 `failed`/`dropped`（发送被拒，或接收方退出丢弃未读入站），由投递状态通道负责，不再计时；`unknown` 保留计时（投递未决，到期仍告警）。
-- **干预**：`agent_interrupt` 成功时解除**调用方名下**未完成 bound——调用方已手动接管，其他 owner 的 bound 保留计时、到期各自告警；读后 turn_error 只解除**直接父级名下** bound（父级已被 turn_error 唤醒，不重复告警），未读 bound 同样保留。
-- **关闭**：`agent_close` 成功时解除**调用方名下**、目标子树内已读取消息的 bound，并持久化 `completionCancelledAt`；消息仍保留 `delivered`，不伪装成回复或丢弃。
-- **清理**：manager dispose 全部取消（计时器 unref，不阻止进程退出）；restore 按 source→target 有向边只恢复最新 Watchdog，未到期按剩余时间重排，已到期补发并自动延期。
+- **干预**：`agent_interrupt` 成功时解除**调用方名下**未完成 bound；读后 turn_error 解除**直接父级名下** bound，其他请求仍各自计时。
+- **关闭**：`agent_close` 成功时解除**调用方名下**、目标子树内已读取请求的 bound，并持久化 `completionCancelledAt`；消息仍保留 `delivered`。
+- **清理**：manager dispose 全部取消；restore 按 `messageId` 恢复所有请求 Watchdog，未到期按剩余时间重排，已到期补发并自动延期。
 
-到期不等于告警：触发时再核对记录，已 done/取消/终态静默跳过；发送方无 live runtime 时不写 alert/deadline，留待 restore 重试而非丢警。告警经 `deliverWatchdogAlert` 发给消息发送方（谁设上限谁收），每次自动延期都有递增 `alertCount`，附未读/已读未回证据与当前 activity/state；不改 status/activity/state，不 interrupt 不杀进程；告警后回复仍补记 `doneAt`（"alerted, replied later"）。
+到期不等于告警：触发时再核对记录，已 done/取消/终态静默跳过；发送方无 live runtime 时不写 `replyAlertedAt`，留待 restore 重试。告警经 `deliverWatchdogAlert` 发给消息发送方，每次自动延期递增 `replyAlertCount`，附未读/已读未回证据与当前 activity/state；不改 status/activity/state，不 interrupt、不杀进程。告警后关联回复仍补记 `doneAt`。
 
 ## 生命周期
 

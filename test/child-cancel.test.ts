@@ -139,11 +139,11 @@ test("inbound_message is acknowledged only after the session accepts the injecti
       if (message.type === "inbound_result") results.push({ messageId: message.messageId, accepted: message.accepted });
     });
     // A message addressed to a different agent is refused without touching the session.
-    server.sendToAgent("a", { type: "inbound_message", messageId: "bad", fromAgentId: "r", toAgentId: "someone-else", text: "hi", delivery: "followUp" });
+    server.sendToAgent("a", { type: "inbound_message", messageId: "bad", fromAgentId: "r", toAgentId: "someone-else", text: "hi", delivery: "followUp", createdAt: "t", expectsReply: false });
     // The addressed ones are injected as pi-subagent-messages and then acknowledged; the
     // injections land when the message-box window flushes, so wait past it.
-    server.sendToAgent("a", { type: "inbound_message", messageId: "good", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp" });
-    server.sendToAgent("a", { type: "inbound_message", messageId: "good-2", fromAgentId: "r", toAgentId: "a", text: "again", delivery: "followUp" });
+    server.sendToAgent("a", { type: "inbound_message", messageId: "good", fromAgentId: "r", toAgentId: "a", text: "hello", delivery: "followUp", createdAt: "t", expectsReply: false });
+    server.sendToAgent("a", { type: "inbound_message", messageId: "good-2", fromAgentId: "r", toAgentId: "a", text: "again", delivery: "followUp", createdAt: "t", expectsReply: false });
     // Poll past the 200ms box window instead of racing a fixed sleep on loaded machines.
     const deadline = Date.now() + 2_000;
     while (injected.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));

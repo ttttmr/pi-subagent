@@ -66,7 +66,7 @@ async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
       return rpc;
     },
   });
-  const message = (id: string): MessageRecord => ({ messageId: id, fromAgentId: "root", toAgentId: agent.agentId, text: "hello", delivery: "followUp", status: "accepted", createdAt: "t", updatedAt: "t" });
+  const message = (id: string): MessageRecord => ({ messageId: id, fromAgentId: "root", toAgentId: agent.agentId, text: "hello", delivery: "followUp", status: "accepted", createdAt: "t", updatedAt: "t", expectsReply: false });
   const cleanup = async () => { await runtime.close(agent); client?.close(); await bridge.close(); await rm(dir, { recursive: true, force: true }); };
   return { agent, runtime, rpc, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
