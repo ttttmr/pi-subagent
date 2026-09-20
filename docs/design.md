@@ -1,6 +1,6 @@
 # Agent-only 设计
 
-状态：Agent-only 基线与 `agent_config` 已实现；验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。门狗仍未实施。公共接口以 [README](../README.md#ten-tools) 和[Agent 配置计划](agent-config-plan.md)为准。
+状态：Agent-only 基线、`agent_config`、runtime fault 通知与消息完成上限看门狗已实现；验收结果与保留缺口见[新版验证记录](validation/agent-only.md)。公共接口以 [README](../README.md#ten-tools) 和[Agent 配置计划](agent-config-plan.md)为准。
 
 ## 架构和原生事实
 
@@ -15,6 +15,102 @@
 - `tool-contract.ts`、`skills/agent-coordination/`：共享十工具合同与轻量工作流说明。
 
 root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
+
+## 交互与消息流
+
+### 拓扑：每 child 两条通道
+
+```text
+┌──────────────────────── root Pi 进程 ────────────────────────┐
+│ AgentManager + StateCore（注册表唯一事实，native entries）     │
+│ MessageDeadlineWatchdog（逐消息 doneWithinMs 计时）            │
+│ RootRuntime：root 自己的会话（MessageBox → pi.sendMessage）   │
+│ BridgeServer：每树一个 UDS（tmp/pi-subagent/<rootSid>.sock）  │
+└───────┬───────────────────────────────────────┬─────────────┘
+        │ stdio JSONL RPC（控制面）              │ UDS bridge（数据面，hello 认证）
+        │ 下发：get_state / set_model /          │ 父→子：inbound_message、close_request、
+        │   set_thinking_level / abort；         │   delivery_receipt、turn_error、
+        │ 兜底：stdin EOF                        │   runtime_fault、watchdog_alert
+        │ 事件：agent_start、tool_*、            │ 子→父：message、child_create、child_action、
+        │   compaction/retry、agent_end、        │   inbound_result（入队 ack）、
+        │   agent_settled、rpc_*                 │   delivered（已读确认）、close
+┌───────┴───────────────────────────────────────┴─────────────┐
+│ child = 独立 `pi --mode rpc` 进程                              │
+│ child-extension：BridgeClient + MessageBox + ParentWatchdog    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+所有 child 的 `agent_*` 工具调用都经 bridge 回到同一个 root AgentManager；嵌套 send 不复制 manager，只在 root 汇聚后再按目标分发。
+
+### send 时序（父 → child）
+
+```text
+agent_send ─► manager.send
+  │ ① acceptMessage：持久化 status=accepted + doneWithinMs（缺省 30min）
+  │ ② deadlines.arm(message)
+  │ ③ deliver → wakeChain（懒唤醒 stopped 祖先与目标）→ NativeProcessRuntime.send
+  │       │── inbound_message ─────────────► child extension
+  │       │                                    │ MessageBox.enqueue ◄─ 接受点
+  │       │◄── inbound_result(accepted) ──────┤（ack 只证明进了入站管道）
+  │       │                                    │ flush：200ms 窗口 / 满 8 条 /
+  │       │                                    │   steer 立即；仅批末 triggerTurn
+  │       │                                    │ message_end 钩子（注入进会话=已读）
+  │       │◄── delivered ─────────────────────┤
+  │       ▼ 等读确认 ≤5s（READ_CONFIRM_TIMEOUT）
+  └─ 返回：delivered(read) │ accepted(queued/unconfirmed) │ failed │ unknown
+          failed/dropped → deadlines.disarm
+```
+
+send 已按 queued 返回后，`delivered` 帧走生命周期事件通道：`markDelivered`（写 readAt）+ 给发送方推一次 `delivery_receipt` 唤醒；完成判据是回信，readAt 只是回信解除的前提。目标为 root 时走同一条 `manager.send`，只是 `RootRuntime.send` 的末公里是 root 自己的 MessageBox。
+
+### 回流通知：统一经接收方 MessageBox 唤醒会话
+
+```text
+事件源                          manager               接收方会话注入
+────────────────────────────────────────────────────────────────────
+queued 消息后被读 / 未读被丢弃  → notifyOutcome      → delivery_receipt
+settled 回合带 model/provider 错 → notifyTurnError    → turn_error（直接父）
+RPC/bridge/control 确定性故障   → notifyRuntimeFault → runtime_fault（直接父）
+doneWithinMs 到期未收到回复      → notifyWatchdogAlert→ watchdog_alert（消息发送方）
+普通来信                        → 目标 runtime.send  → pi-subagent-message（root display:true / child false）
+                                   │
+                                   ▼
+   RootRuntime.box.enqueue ／ bridge 帧 → child box.enqueue
+   → pi.sendMessage（display:true，followUp，批末 triggerTurn）
+```
+
+通知与来信共用同一个 MessageBox 合批窗口，一阵突发只唤醒接收方一个回合；回执是尽力送达的簿记，不改变投递状态机。
+
+### doneWithinMs 计时器生命周期
+
+```text
+arm（send 时，guard：无上限 / 已 done / 已 alert / failed|dropped 不排）
+  │ deadline = createdAt + doneWithinMs（含排队）
+  │ 完成判据 = 收到回信：settle 不算（可能在等自己的 subagent），回复才算
+  ├─取消·回复：接收方→发送方任何消息，且 readAt ≤ 回信 createdAt → doneAt + disarm
+  ├─取消·终态：failed / dropped（发送被拒、接收方退出丢未读入站）
+  ├─取消·干预：interrupt 成功解除调用方名下 bound；
+  │             读后 turn_error 解除直接父级名下 bound（父级已被唤醒）
+  ├─取消·清理：dispose；restore 对未到期按剩余时间重排，已到期未告警补发一次判定
+  └─到期 → 守卫：done | alerted | failed | dropped 静默跳过；
+           发送方无 live runtime → 不写 deadlineAlertedAt，留待 restore 重试
+           └► 一次 watchdog_alert 给发送方（附 unread / read-no-reply 证据
+              与当前 activity/state）；不改任何状态，不 interrupt，不杀进程；
+              告警后回复仍补记 doneAt（alerted, replied later）
+```
+
+### 关闭与父死
+
+```text
+close：manager 标整树 closing → runtime.close
+  → bridge close_request → child：停 ParentWatchdog、dispose box、
+    回 close 帧、ctx.shutdown → rpc_exit 确认 → closed
+  wedged 时 stdin EOF 兜底；退出无法证明 → unknown
+
+父死：child 的 ParentWatchdog 每 100ms 校验 parentPid 启动身份，或 bridge 断开
+  → parentLost：在飞请求全部失败返回、ctx.abort + shutdown、1s force-exit 兜底
+  只结束自己进程；root 侧收到 exit 事件后 stopDescendants 级联停止其后代
+```
 
 ## 身份和上下文
 
