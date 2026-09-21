@@ -36,17 +36,24 @@ test("invalid state, ancestry and authority cannot be restored for spawning", ()
   }
 });
 
-test("resource limits reject before appending native records", () => {
+test("historical agents and messages do not exhaust lifetime creation or restore quotas", () => {
   const { port, state } = fixture();
-  for (let i = 2; i < 128; i++) state.createAgent({ name: `a${i}`, agentId: `a${i}`, parentAgentId: "r", cwd: "/tmp", childSessionFile: `${i}.jsonl` });
-  let count = port.entries.length;
-  assert.throws(() => state.createAgent({ name: "overflow", parentAgentId: "r", cwd: "/tmp", childSessionFile: "overflow.jsonl" }), /AGENT_LIMIT/);
-  assert.equal(port.entries.length, count);
-  for (let i = 0; i < 2048; i++) state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: "bounded" });
-  count = port.entries.length;
-  assert.throws(() => state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: "overflow" }), /MESSAGE_LIMIT/);
-  assert.equal(port.entries.length, count);
-  assert.equal(new StateCore(port).getAgents().length, 128);
+  for (let i = 2; i < 130; i++) {
+    state.createAgent({ name: `a${i}`, agentId: `a${i}`, parentAgentId: "r", cwd: "/tmp", childSessionFile: `${i}.jsonl` });
+    state.markClosed(`a${i}`);
+  }
+  for (let i = 0; i < 2050; i++) {
+    const message = state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: `message ${i}` });
+    state.markMessageDelivery(message.messageId, "delivered");
+  }
+  const restored = new StateCore(port);
+  assert.equal(restored.getAgents().length, 130);
+  assert.equal(restored.getAgents().filter((agent) => agent.state === "closed").length, 128);
+  assert.equal(restored.getMessages().length, 2050);
+  restored.createAgent({ name: "new", agentId: "new", parentAgentId: "r", cwd: "/tmp", childSessionFile: "new.jsonl" });
+  restored.acceptMessage({ fromAgentId: "r", toAgentId: "new", text: "still usable" });
+  assert.equal(new StateCore(port).getAgents().length, 131);
+  assert.equal(new StateCore(port).getMessages().length, 2051);
 });
 
 test("restored unconfirmed process is not lazily duplicated", async () => {

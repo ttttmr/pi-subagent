@@ -201,7 +201,6 @@ export class StateCore {
       // A validated v1 task envelope is historical: never reconstruct or execute it.
     }
     if (this.diagnostics.malformed || this.diagnostics.duplicateSequence) throw new StateError("STATE_CORRUPT", "invalid or duplicate native state record; automatic recovery refused");
-    if (this.agents.size > 128 || this.messages.size > 2048) throw new StateError("STATE_CORRUPT", "restored tree exceeds resource limits");
     if (this.agents.size && this.getAgents().filter((agent) => agent.parentAgentId === null).length !== 1) throw new StateError("STATE_CORRUPT", "tree must have exactly one root");
     for (const agent of this.agents.values()) {
       if (agent.rootSessionId !== this.port.rootSessionId) throw new StateError("STATE_CORRUPT", "agent authority mismatch");
@@ -304,7 +303,6 @@ export class StateCore {
     return this.createRecord(input, "starting");
   }
   private createRecord(input: AgentCreateInput, state: AgentRecord["state"]): AgentRecord {
-    if (this.agents.size >= 128) throw new StateError("AGENT_LIMIT", "tree retains at most 128 agents");
     const now = this.clock.now();
     const agent = decodeAgentRecord({ ...input, name: input.name?.trim(), agentId: input.agentId ?? this.ids.next("agent"), rootSessionId: this.port.rootSessionId, state, activity: "idle", createdAt: now, updatedAt: now }, 2);
     if (!agent) throw new StateError("AGENT_INPUT_INVALID", "name, cwd, session path, model and thinking must be valid");
@@ -314,7 +312,6 @@ export class StateCore {
 
   acceptMessage(input: SendInput): MessageRecord {
     this.ensureWritable();
-    if (this.messages.size >= 2048) throw new StateError("MESSAGE_LIMIT", "tree retains at most 2048 messages");
     this.requireAgent(input.fromAgentId); this.requireAgent(input.toAgentId);
     if (input.fromAgentId !== input.toAgentId && !this.isAncestor(input.fromAgentId, input.toAgentId) && !this.isAncestor(input.toAgentId, input.fromAgentId)) throw new StateError("MESSAGE_FORBIDDEN", "messages require an ancestor/descendant relationship");
     this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);

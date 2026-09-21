@@ -91,7 +91,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。
 - 子进程是与父同权的完整 Pi 会话：按同样的项目信任规则加载全部扩展、skills、prompt 模板、主题和项目上下文，并叠加受控 child 扩展与 bundled Skill；不复制父对话。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
 - 读取排除 hidden reasoning、原始 RPC/认证数据与 token stream；可见工具输出仍可能包含使用者自己打印的敏感文本，不能当作通用脱敏器。单页最多 100 条并截断内容；目前仍整文件读取原生历史。
-- 每棵树最多 128 个 Agent、2048 条 Message（包括保留历史）；达到上限拒绝新增，不自动删除历史。
+- Agent 和 Message 不设历史累计数量上限，已关闭 Agent 与旧消息不会阻止新增或恢复，也不自动删除历史。输入大小校验和查询分页保留；历史量很大时，内存占用及恢复/读取耗时仍会增长。
 - child 工具的 AbortSignal 只取消本地桥接等待，不撤销 root 已接受的操作。先查询收据/历史，不盲目重试。
 - 生命周期持久化失败后 manager 拒绝继续协调，但仍尝试清理全部已拥有进程；不能宣称状态记录已经更新。
 - 同 root 的 owner 标记独占创建，正常关闭释放。崩溃后可能残留 `<root-session-file>.pi-subagent-owner`；遇到 `ROOT_OWNER_CONFLICT`，须确认原 owner/全部后代退出且无其它 owner，再由用户明确处理该单个标记。不要批量删除标记或 native sessions。
