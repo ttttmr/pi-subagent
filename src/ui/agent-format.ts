@@ -50,6 +50,12 @@ export function agentDisplayName(agent: Pick<AgentRecord, "name" | "agentId">, i
   const budget = width - visibleWidth(id) - 1;
   return budget > 0 ? `${agentClipLine(name, budget)} ${id}` : agentClipLine(id, width);
 }
+/** Maximum characters shown for live detail previews in the Agent tree. */
+export const AGENT_PREVIEW_DETAIL_MAX = 10;
+/** Sanitize and cap live detail previews without changing the full value kept in state/history. */
+export function agentPreviewText(value: unknown): string {
+  return Array.from(agentDisplayText(value).replace(/[\r\n]/g, " ")).slice(0, AGENT_PREVIEW_DETAIL_MAX).join("");
+}
 /** Clip a utility row without overflowing CJK or terminal-width boundaries. */
 export function agentClipLine(text: string, width: number): string { return truncateToWidth(text, Math.max(1, width), ""); }
 /** Wrap content before applying a visible-line budget, so single huge lines cannot flood the transcript. */

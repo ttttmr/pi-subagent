@@ -1,7 +1,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentRecord, MessageRecord } from "../core/types.ts";
 import { messageReplyDeadline, watchdogRequests } from "../core/watchdog.ts";
-import { agentClipLine, agentDisplayText, agentStateLabel } from "./agent-format.ts";
+import { agentClipLine, agentDisplayText, agentPreviewText, agentStateLabel } from "./agent-format.ts";
 
 export function agentDuration(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -30,9 +30,9 @@ export function agentRowText(agent: AgentRecord, label: string, prefix: string, 
   let available = Math.max(0, room - visibleWidth(name));
   const model = agent.model ? ` · ${clean(agent.model.id)}${agent.thinkingLevel ? `/${clean(agent.thinkingLevel)}` : ""}` : "";
   const detail = agent.state === "open" && agent.activity === "tool" && agent.currentTool
-    ? ` · ${clean(agent.currentTool)}`
+    ? ` · ${agentPreviewText(agent.currentTool)}`
     : agent.state === "open" && agent.activity === "generating" && publicText
-      ? ` · ${Array.from(clean(publicText)).slice(0, 10).join("")}`
+      ? ` · ${agentPreviewText(publicText)}`
       : "";
   const fit = (text: string): string => {
     if (!text || available < 4) return "";

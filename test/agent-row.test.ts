@@ -43,6 +43,18 @@ test("narrow rows preserve counters before model detail and history does not inv
   assert.doesNotMatch(historical, / · \d+[smh]/);
 });
 
+test("tree previews cap tool details and generated text at ten characters", () => {
+  const { state } = fixture();
+  state.markActivity("child", "tool", undefined, "1234567890abcdefgh");
+  const toolRow = agentRowText(state.getAgent("child")!, "检查", "", 400, "", "", Date.now(), false);
+  assert.match(toolRow, /tool · 1234567890 ·/);
+  assert.doesNotMatch(toolRow, /1234567890a/);
+  state.markActivity("child", "generating");
+  const generatedRow = agentRowText(state.getAgent("child")!, "检查", "", 400, "", "", Date.now(), false, "生成文本超过十个字符再");
+  assert.match(generatedRow, /generating · 生成文本超过/);
+  assert.doesNotMatch(generatedRow, /生成文本超过十个字符再/);
+});
+
 test("public output is bounded, ephemeral and cleared at activity boundaries", () => {
   const { state, port } = fixture();
   state.markActivity("child", "generating");
