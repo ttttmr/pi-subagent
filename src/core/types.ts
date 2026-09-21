@@ -46,7 +46,8 @@ export const RUNTIME_FAULT_MESSAGE_MAX = 2048;
 /** Byte-safe truncation for text that crosses process/session boundaries. */
 export function boundedText(value: unknown, max: number, fallback = "unspecified"): string {
   const text = String(value ?? fallback).replace(/[\u0000-\u001f\u007f]/g, " ").trim();
-  const result = Buffer.from(text || fallback, "utf8").subarray(0, max).toString("utf8").trimEnd();
+  let result = Buffer.from(text || fallback, "utf8").subarray(0, max).toString("utf8").trimEnd();
+  while (result && Buffer.byteLength(result, "utf8") > max) result = result.slice(0, -1).trimEnd();
   return result || fallback;
 }
 

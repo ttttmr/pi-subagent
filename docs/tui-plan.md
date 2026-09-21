@@ -7,7 +7,7 @@
 用户确认保留 RPC 架构，只增加可直接复用的组件，不实现整个子 Agent TUI 镜像。
 
 - `AgentViewer` 同时用于常驻卡片、`/agents` 与详情内的后代关系区。卡片最多五个树行，完整树可滚动访问，不再裁剪为五个直属子级或展示 `+ N more`。统一沿用树的注册表顺序；默认 live 隐藏 closed，历史 fork 不筛选。
-- 每个 Agent 只占一行，增加模型/thinking、当前工具名或公开文本短预览、真实状态起始时间推导的耗时、接收方回复 Watchdog 数量与最近期限。窄屏优先裁剪细节。紧凑卡片隐藏 filter，仅完整 `/agents` 保留筛选。公开文本只保留内存中最后 256 字符，独立 UI 秒级定时刷新，不逐 token 写注册表；不展示工具参数或隐藏推理。历史视图不伪造实时计时，旧记录缺少起始时间时省略耗时。
+- 每个 Agent 只占一行，增加模型/thinking、当前工具及其紧凑参数预览、公开文本短预览、真实状态起始时间推导的耗时、接收方回复 Watchdog 数量与最近期限。Bash 显示具体 command，其他工具优先显示 path、pattern、query 等标量参数。窄屏优先裁剪细节。紧凑卡片隐藏 filter，仅完整 `/agents` 保留筛选。公开文本只保留内存中最后 256 字符，概览最多显示 10 个字，独立 UI 秒级定时刷新，不逐 token 写注册表；不展示隐藏推理。历史视图不伪造实时计时，旧记录缺少起始时间时省略耗时。
 - fullscreen 下复用 Pi 的 `handleMouse`：滚轮只滚动命中的列表；点击行立即打开详情，点击 `↓N` 打开 `AgentMessageBox`。常驻卡片不请求键盘焦点；按 `tui.mode` 区分 fullscreen/regular，regular 禁用树鼠标处理并只提示 `/agents` 键盘入口，详情内关系区提示 Tab/方向键，不展示不可用的点击/滚动操作。
 - Message Box 从注册表读取该 Agent 的 accepted 入向消息，显示来源、完整正文、delivery、ID 和时间，覆盖缓冲窗口及 native queue。按 `m` 或点击详情 `Inbound` 行也可打开；随状态刷新，不发送或重投。
 - 详情保留基础属性、分页、贴底跟随与只读边界。工具使用 Pi 的 `ToolExecutionComponent` 和已知的 builtin/coordination renderer；edit 禁止实时预览，只使用已记录的 diff。UI 显式请求有界、脱敏的 tool details，不改变 `agent_read` 默认返回。

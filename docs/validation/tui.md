@@ -16,7 +16,7 @@
 - `npm run typecheck` 与全量 264 项测试通过，包含 RPC 公共文本/隐藏推理边界、状态计时、非持久化预览、Watchdog 与窄屏回归测试。末尾分隔符裁剪修正后，单行遥测 4 项测试再次通过。
 - Pi 0.86.1 fullscreen、110×40、合成数据实机确认：紧凑卡片五行、模型/工具/中文预览、计时和 WD、展开 13 行，以及新增遥测后中文队列徽标命中。Message Box 的 Markdown 卡片与 End 到队尾也已实机确认，无模型调用。
 - 捕获位于 `.local/validation/interactive-ui/telemetry-{widget,expanded,message-box,message-box-bottom}.txt`。展开视图捕获中发现预览裁剪留下孤立分隔符，随后已移除裁剪末尾分隔符。
-- 历史视图不展示实时倒计时；旧记录无起始时间时不猜测耗时。工具参数不展示，公开预览仅内存保留最后 256 字符；不是子 TUI 镜像。
+- 历史视图不展示实时倒计时；旧记录无起始时间时不猜测耗时。工具信息在概览中以紧凑形式展示，Bash 包含 command，公开预览仅内存保留最后 256 字符且概览最多显示 10 个字；不是子 TUI 镜像。
 
 ## Message Box 展示优化
 

@@ -4,7 +4,7 @@ import type {
   AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
   NativeStatePort, RuntimeFault, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
-import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_REPLY_WITHIN_MS, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "./types.ts";
+import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_REPLY_WITHIN_MS, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS, boundedText } from "./types.ts";
 
 export class StateError extends Error {
   constructor(readonly code: string, message: string) {
@@ -422,7 +422,7 @@ export class StateCore {
   markActivity(agentId: string, activity: AgentActivity, observation?: RuntimeObservation, toolName?: string): AgentRecord {
     const agent = this.requireAgent(agentId);
     if (agent.state !== "open") return agent;
-    const currentTool = activity === "tool" && typeof toolName === "string" ? toolName.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 128) : undefined;
+    const currentTool = activity === "tool" && typeof toolName === "string" ? boundedText(toolName, 128, "tool") : undefined;
     return this.updateAgent(agentId, { activity, currentTool, lastObservation: observation ?? agent.lastObservation });
   }
   markStopped(agentId: string, reason: StopReason, observation?: RuntimeObservation): AgentRecord {

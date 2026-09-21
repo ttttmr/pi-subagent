@@ -16,23 +16,31 @@ export function agentWatchdogLabel(agentId: string, messages: MessageRecord[], n
   return ` · WD${deadlines.length > 1 ? `×${deadlines.length}` : ""} ${remaining <= 0 ? "due" : agentDuration(remaining)}`;
 }
 
-/** One row: shrink model/tool detail before the identity, state and counters. */
+/** One row: name, model, state, detail, elapsed time, watchdog and queue. */
 export function agentRowText(agent: AgentRecord, label: string, prefix: string, width: number, badge: string, watchdog: string, now: number, historical: boolean, publicText?: string, paintState: (text: string) => string = (text) => text): string {
   const clean = (value: string) => agentDisplayText(value).replace(/[\r\n]/g, " ");
   const state = agentStateLabel(agent.state, agent.activity);
   const since = Date.parse(agent.activitySince ?? "");
   const duration = !historical && Number.isFinite(since) ? ` · ${agentDuration(now - since)}` : "";
-  const suffix = `${paintState(` · ${state}`)}${duration}${watchdog}${badge}`;
-  const room = Math.max(0, width - visibleWidth(prefix + suffix));
+  const stateText = paintState(` · ${state}`);
+  const counters = `${duration}${watchdog}${badge}`;
+  const stateAndCounters = `${stateText}${counters}`;
+  const room = Math.max(0, width - visibleWidth(prefix + stateAndCounters));
   const name = agentClipLine(label, Math.max(1, room));
-  let extra = "";
-  const tool = agent.state === "open" && agent.activity === "tool" && agent.currentTool ? ` · ${clean(agent.currentTool)}` : "";
+  let available = Math.max(0, room - visibleWidth(name));
   const model = agent.model ? ` · ${clean(agent.model.id)}${agent.thinkingLevel ? `/${clean(agent.thinkingLevel)}` : ""}` : "";
-  const available = room - visibleWidth(name);
-  if (available > 4) {
-    const text = agent.state === "open" && agent.activity === "generating" && publicText ? ` · ${clean(publicText)}` : "";
-    const detail = tool + model + text;
-    extra = agentClipLine(detail, available).replace(/\s*·\s*$/, "").trimEnd();
-  }
-  return `${prefix}${name}${extra}${suffix}`;
+  const detail = agent.state === "open" && agent.activity === "tool" && agent.currentTool
+    ? ` · ${clean(agent.currentTool)}`
+    : agent.state === "open" && agent.activity === "generating" && publicText
+      ? ` · ${Array.from(clean(publicText)).slice(0, 10).join("")}`
+      : "";
+  const fit = (text: string): string => {
+    if (!text || available < 4) return "";
+    const fitted = agentClipLine(text, available).replace(/\s*·\s*$/, "").trimEnd();
+    available -= visibleWidth(fitted);
+    return fitted;
+  };
+  const modelText = fit(model);
+  const detailText = fit(detail);
+  return `${prefix}${name}${modelText}${stateText}${detailText}${counters}`;
 }

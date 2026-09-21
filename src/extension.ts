@@ -22,6 +22,7 @@ import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/a
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
+import { formatToolActivity } from "./core/tool-activity.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
@@ -210,7 +211,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (event.assistantMessageEvent.type === "text_delta") rootRuntime?.recordPublicText(event.assistantMessageEvent.delta);
   });
   pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
-  pi.on("tool_execution_start", (event) => rootRuntime?.recordActivity("tool", event.toolName));
+  pi.on("tool_execution_start", (event) => rootRuntime?.recordActivity("tool", formatToolActivity(event.toolName, event.args)));
   pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
   // The settled lifecycle event marks the agent idle.
   pi.on("agent_settled", () => rootRuntime?.recordSettled());

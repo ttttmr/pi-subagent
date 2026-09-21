@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { StateCore } from "../src/core/state.ts";
+import { decodeAgentRecord, StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+import { formatToolActivity } from "../src/core/tool-activity.ts";
 import { agentRowText, agentWatchdogLabel } from "../src/ui/agent-row.ts";
 
 function fixture() {
@@ -24,7 +25,7 @@ test("row activity clock survives metadata updates and repeated observations", (
   state.markActivity("child", "tool", undefined, "bash");
   assert.equal(state.getAgent("child")!.activitySince, since);
   const row = agentRowText(state.getAgent("child")!, "检查", "└ ", 100, " · ↓2", " · WD 12m", Date.parse("2026-01-01T00:00:42.000Z"), false);
-  assert.match(row, /检查 · bash · model\/low · tool · 42s · WD 12m · ↓2/);
+  assert.match(row, /检查 · model\/low · tool · bash · 42s · WD 12m · ↓2/);
   assert.equal(row.split("\n").length, 1);
   state.markActivity("child", "generating");
   assert.equal(state.getAgent("child")!.currentTool, undefined);
@@ -49,9 +50,21 @@ test("public output is bounded, ephemeral and cleared at activity boundaries", (
   state.appendPublicText("child", "x".repeat(1024) + "visible");
   assert.equal(state.getPublicText("child")!.length, 256);
   assert.equal(port.readEntries().length, writes);
-  assert.match(agentRowText(state.getAgent("child")!, "检查", "", 400, "", "", Date.now(), false, "hello\nworld"), /hello world/);
+  const row = agentRowText(state.getAgent("child")!, "检查", "", 400, "", "", Date.now(), false, "1234567890abc");
+  assert.match(row, /generating · 1234567890/);
+  assert.doesNotMatch(row, /12345678901/);
   state.markStopped("child", "normal");
   assert.equal(state.getPublicText("child"), undefined);
+});
+
+test("tool details stay UTF-8 bounded and survive restore", () => {
+  const currentTool = formatToolActivity("bash", { command: "中".repeat(100) });
+  assert.ok(Buffer.byteLength(currentTool) <= 128);
+  const restored = decodeAgentRecord({
+    agentId: "a", name: "A", parentAgentId: null, rootSessionId: "r", childSessionFile: "/tmp/a", cwd: "/tmp",
+    state: "open", activity: "tool", currentTool, createdAt: "t", updatedAt: "t",
+  }, 2);
+  assert.equal(restored?.currentTool, currentTool);
 });
 
 test("watchdog counts receiver requests, excludes completed requests and shows nearest deadline", () => {

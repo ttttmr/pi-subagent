@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
 import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNTIME_FAULT_MESSAGE_MAX, boundedText } from "../core/types.ts";
+import { formatToolActivity } from "../core/tool-activity.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
@@ -155,7 +156,7 @@ export class NativeProcessRuntime implements AgentRuntime {
           if (update?.type === "text_delta" && typeof update.delta === "string") this.emit({ type: "public_text", delta: update.delta });
         }
         const activity: Record<string, AgentActivity> = { agent_start: "generating", tool_execution_start: "tool", tool_execution_end: "generating", auto_compaction_start: "compacting", auto_compaction_end: "generating", auto_retry_start: "retrying", auto_retry_end: "generating" };
-        if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, ...(event.type === "tool_execution_start" && typeof event.toolName === "string" ? { toolName: event.toolName } : {}), observation: this.observation(agent) });
+        if (activity[event.type]) this.emit({ type: "activity", activity: activity[event.type]!, ...(event.type === "tool_execution_start" && typeof event.toolName === "string" ? { toolName: formatToolActivity(event.toolName, event.args) } : {}), observation: this.observation(agent) });
         // Pi forwards the settled run's messages on agent_end; the last assistant
         // carries stopReason/errorMessage. Buffer it so agent_settled can tell a
         // silent model/provider death apart from an ordinary idle return.

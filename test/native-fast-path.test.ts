@@ -71,7 +71,7 @@ async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
   return { agent, runtime, rpc, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
 
-test("native telemetry forwards tool names and public text but never thinking or tool arguments", async () => {
+test("native telemetry forwards tool details and public text but never thinking", async () => {
   const { agent, runtime, rpc, cleanup } = await setup(1_000);
   try {
     await runtime.start(agent);
@@ -82,9 +82,10 @@ test("native telemetry forwards tool names and public text but never thinking or
     rpc.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "public progress" } });
     assert.equal(events.length, 2);
     assert.equal(events[0]!.type, "activity");
-    if (events[0]!.type === "activity") assert.equal(events[0]!.toolName, "bash");
+    if (events[0]!.type === "activity") assert.equal(events[0]!.toolName, "bash: PRIVATE_ARGUMENT");
     assert.deepEqual(events[1], { type: "public_text", delta: "public progress" });
-    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
+    assert.match(JSON.stringify(events), /PRIVATE_ARGUMENT/);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_THINKING/);
   } finally { await cleanup(); }
 });
 
