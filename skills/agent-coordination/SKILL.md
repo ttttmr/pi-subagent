@@ -5,39 +5,87 @@ description: "Coordinate persistent Pi child Agents using agent_create, agent_se
 
 # Agent coordination
 
-There are only Agents and Messages. An Agent is a persistent Pi session, not a unit of work. Use the runtime-provided own and parent Agent IDs; never guess them from names or message history. A message's sender is not necessarily your parent: any authorized ancestor can message you directly. Receiving such a message never changes your parent. If uncertain, call `agent_list` once and use its parent header. Names describe purpose and need not be unique. Configuration is mutable only through `agent_config` from a strict ancestor; self, parent, sibling, and root targets are forbidden.
+There are only Agents and Messages. An Agent is a persistent Pi session, not a task or a success state. These tools manage local processes and communication; they do not define a business workflow or provide a filesystem/network sandbox.
 
-## Tools
+## Identity and relationships
 
-- `agent_create({name,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: create a child. `name` is always required; a profile never supplies it, so one profile can create several named Agents. An omitted `cwd` inherits your own working directory. `profile` is optional and supplies model, thinking, and system prompt from a Pi `.pi/agents` or `.agents/agents` markdown file. Explicit `model`/`thinking` override the profile; `message` is the initial task message, not an override of the profile prompt. Omit `message` to leave it idle. Model (`provider/id`) and thinking inherit at creation and remain fixed. Set `expectsReply` when the initial message needs a correlated result; `replyWithinMs` defaults to 30 minutes.
-- `agent_profiles({name?})`: read-only metadata list of optional profiles (name, description, model, thinking). Pass `name` to read one profile's current on-disk definition, including its prompt and path. Call it before `agent_create` when a reusable role might fit; pass a listed name as `profile`. It only reads files; it does not create an Agent. Note it reports the file as it exists now — an Agent's creation-time snapshot can differ; see `agent_status`.
-- `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send text to an ancestor or descendant. `steer` intervenes at a safe model/tool boundary, not by aborting an executing tool. Default `followUp` waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely—use `steer` when the recipient must see it sooner. The send waits up to ~5s for the recipient's session to flush the message and reports `readState`: `read` (read-confirmed, returned as `delivered`), `queued` (recipient is busy; the message waits behind its current turn), `unconfirmed` (the recipient is idle yet did not flush it—inspect before resending), `rejected`, or `dropped`. A hard failure (rejected target, bridge down, enqueue error) is returned inline as `failed`, not as a receipt. Inbound messages coalesce at the receiver: messages and receipts buffered in the same short window land inside one of your turns as an ordered batch, so a burst reads as a single turn, not one wake per item. Only `accepted` can still resolve later, so a later outcome arrives as a **delivery-receipt system message in your own session that wakes you**: `delivered` when a queued message is read later, `dropped` when the recipient ended (close/exit) before reading it. An interrupt no longer drops queued messages: it pauses the turn and the recipient still reads them afterwards. Receipts carry message id + sender → recipient + outcome, never the body. `unknown` is not a receipt; it means restart recovery or an undeterminable delivery — inspect with `agent_read` and never resend blindly.
-  - `expectsReply` (boolean, default false): creates a reply Watchdog for this message in either direction.
-  - `replyWithinMs` (integer, 1min–24h, default 30min when `expectsReply` is true): the relative reply timeout. A progress report omits `replyToMessageId`; a final reply includes the request's message ID, which clears only that request. Overdue alerts renew the same per-message Watchdog. It is diagnostic only: it never changes delivery status, interrupts, or kills the recipient.
-- `agent_read({agentId,types?,limit?,page?,order?})`: immediately read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Ordering and paging are independent: `order` sorts the merged timeline (`newest` first by default, so page 1 opens on the latest activity; `oldest` reads chronologically), and `page` walks that sequence. Every read is a fresh snapshot: newly appended entries (including delivery-status updates) shift into page 1, so re-read page 1 to observe new activity. Injected delivery receipts, turn errors, runtime faults, and watchdog alerts surface as `event` items. Ancestor private dialog is not readable.
-- `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})`: self and immediate parent are fixed headers; children/descendants are paged by creation time, newest first by default (`order: "oldest"` flips it). Optional `states` selects lifecycle states (`starting/open/closing/stopped/closed/unknown`) and `excludeStates` drops them; both filter the candidate set before paging, so pages stay full, and nothing is filtered by default. The self/parent headers are always returned, and `total` reports the filtered-set size. It is caller-relative, not a global registry.
-- `agent_status({agentId,detail?})`: execution observation. Parent status exposes only compact metadata. Also reports `pendingInbound`, the queued messages the target has not read yet. The default view is bounded — a profiled agent shows only the profile name; `detail: true` returns the frozen creation-time snapshot including its prompt, which can differ from the file `agent_profiles` reads today.
-- `agent_interrupt({agentId})`: pause a descendant's current turn. Keep the Agent, its descendants, and its queued input—the recipient still reads messages that were already sent, then runs that queued turn. It waits for the child to become idle, so it returns once the queue drains; a long queued turn can outlast the RPC timeout, reported as `PI_SUBAGENT_ABORT_PENDING` (pause requested, completion unconfirmed; check `agent_status`) rather than a failure. Existing side effects are not undone.
-- `agent_close({agentId})`: close a descendant and its entire subtree. Keep history. The caller's own completion waits for already-read messages to that subtree are cancelled; unread messages are dropped by lifecycle teardown.
-- `agent_resume({agentId})`: explicitly reopen a closed descendant with the same ID, session, and configuration, without starting a model turn. Reopen closed ancestors first.
-- `agent_config({agentId,model?,thinking?})`: change the model and/or thinking level of a strict descendant (at least one field). Open agents update immediately; stopped agents use the new configuration on their next wake. It never starts a model turn. Pi may clamp thinking to the selected model's supported level; use the returned observation as authoritative.
+Use the runtime-provided own and parent Agent IDs; never infer them from names. Names need not be unique. If uncertain, call `agent_list` once and use its self/parent headers.
 
-## Simple workflow
+Messages can travel between ancestors and descendants, not siblings. A sender is not necessarily your direct parent, and receiving a message never changes your parent. **Reply to the sender of the request you are answering.** Use your parent as the default recipient only for unsolicited reports. If your parent is `null`, deliver those reports to the user.
 
-Create a child with a concrete goal, relevant inputs, constraints, and expected evidence in the message. Parent dialog is not automatically copied. Read ordinary assistant output or explicit Agent messages to inspect results.
+A child does not inherit the parent's conversation. Include the context needed to understand a message. Model and thinking resolve at creation from explicit values, then compatible profile values, then the caller's configuration. This is a snapshot, not ongoing synchronization; a strict ancestor can later change it with `agent_config`.
 
-### Completion handoff
+## Communication
 
-When assigned work reaches a result or blocker, **proactively use `agent_send` to your parent Agent ID** with the result/evidence or the decision needed before ending the turn. If your parent is `null`, deliver the result to the user instead. An ordinary final answer is not a handoff. Do not repeatedly echo incoming acknowledgements or auto-forward every reply. Continue handling later messages in the same session.
+### Choose the delivery mode
 
-Treat your own children the same way: dispatch is asynchronous. After `agent_create` or `agent_send`, do not sleep, poll, or wait for the result — it arrives as an `agent_message` or delivery receipt and wakes you. Continue other work, or end your turn; ending the turn is the right move when you have nothing else to do.
+- `followUp` (default) waits until the recipient's whole turn ends. Use it when the message can wait; a long-running turn can delay it indefinitely.
+- `steer` reaches a busy recipient at a safe model/tool boundary. Use it when the message should affect current execution. It does not abort an executing tool.
 
-`open` + `idle` means not currently generating, not work success. Activity can be `generating`, `tool`, `compacting`, or `retrying`. Parent loss stops descendants. Sending to a confirmed `stopped` Agent lazily wakes it and needed stopped ancestors, so that send can take longer than the 5s window. Sending never reopens `closed` Agents. Consume results only from your own inbox (a delivered `agent_message` or a delivery receipt); a recipient's transcript is not your delivery channel, and a receipt means the message reached or left the recipient's session, never that it acted on it. A delivery receipt wakes you, but it is bookkeeping: do not reply to it, re-acknowledge it, or forward it; act only if you have real work. For `unknown` state or an undeterminable delivery, inspect first; do not create a replacement or retry a side effect blindly.
+Inbound messages with the same delivery mode may coalesce into one native batch. Each keeps its own message ID, reply correlation and read confirmation; `steer` does not promote buffered `followUp` messages.
 
-When a descendant's settled turn ends with a model/provider error (for example `fetch failed` after auto-retries are exhausted), the harness pushes a **turn-error system message into your own session** — it wakes you, so you never wait for a child that silently died mid-report. It carries the child ID/name, the error reason, and the timestamp; the child's own state records the same reason as its `lastTurnError`. A reasonable reaction is one `agent_send` asking it to continue (its session, context, and children are intact), or a page-1 `agent_read` with `types: ["assistant", "tool_call", "event"]` if the error repeats.
+### Request a reply only when needed
 
-Deterministic process/protocol failures (RPC exit, bridge loss, control timeouts) arrive as **runtime-fault system messages** with a `PI_SUBAGENT_*` code. Separately, when any message with `expectsReply` exceeds its `replyWithinMs` bound without a correlated reply, a **watchdog alert** wakes its sender: it means no reply came back in time — still unread, or read but unanswered — not that anything failed. The per-message Watchdog renews after each alert. Progress reports without `replyToMessageId` do not clear it; a final report names the request ID. An explicit `agent_close` cancels the caller's own reply waits for already-read messages in the closed subtree. Check `agent_status` and `agent_read`, then decide whether to wait, nudge, `agent_interrupt`, or send a newer request. None of these notifications ever acts on the child for you.
+For a message that needs an explicit reply, **prefer setting `expectsReply: true`** on `agent_send`, or on `agent_create` with an initial message. This creates a per-message reply Watchdog in either direction. Whether a reply is needed is the sender's decision, not a consequence of the parent/child relationship.
 
-Close children when their retained sessions are no longer needed. Interrupt is not close, and neither operation rolls back work already done. These tools coordinate local processes; they do not provide a filesystem or network sandbox.
+- Omit `replyWithinMs` for the 30-minute default, or choose a timeout from 1 minute to 24 hours. It starts at acceptance, so allow for queue time.
+- Omitting both fields creates no Watchdog. Supplying only `replyWithinMs` also enables one; prefer the explicit boolean for clarity.
+- Notifications, progress updates, acknowledgements and replies normally omit both fields. Do not create a reciprocal reply wait unless another response is genuinely needed.
+- Creating an idle child without a message does not need a Watchdog.
 
-Session files are runtime-owned: each Agent's native session is a Pi session stored directly in the root session directory, with its id equal to the Agent ID and a `parentSession` header, so it appears in Pi's session picker (and in `pi -c`). The tree registry lives in the root session. Refer to Agents by ID through these tools; do not create, edit, move, or delete session files.
+### Send correlated replies
+
+Use `agent_send` to send a reply; an ordinary assistant final answer is not an inter-Agent handoff.
+
+For a request carrying `expectsReply: true`, send the conclusive answer to its **original sender** and set `replyToMessageId` to that request's message ID. This clears only that request's Watchdog. Interim updates omit `replyToMessageId` so the reply wait stays active. Do not attach it to an unrelated message or a message that did not request a reply.
+
+A conclusive answer can report a result, inability to proceed, or a decision needed. Ending a reply wait means a response was supplied, not that anything succeeded. If reporting a temporary condition while a later answer is still expected, send it as an interim update instead.
+
+### Distinguish delivery from response
+
+A send waits up to about 5 seconds for native read confirmation:
+
+- `accepted`: accepted but not yet read. `readState: queued` means the recipient is busy; `unconfirmed` means it has not confirmed reading despite being idle.
+- `delivered` / `readState: read`: the recipient's session consumed the message, not proof that it acted on it.
+- `failed`: hard rejection or transport failure; inspect the error before retrying.
+- `dropped`: the recipient ended before reading the message.
+- `unknown`: restart recovery or an undeterminable delivery; inspect before retrying to avoid duplicate side effects.
+
+A later delivered/dropped outcome arrives as a delivery-receipt message that wakes the sender. A receipt contains identifiers and the outcome, not the reply body. **Do not reply to, re-acknowledge or forward automatic receipts.** Do not mechanically acknowledge every ordinary message either.
+
+After creating a child or sending a message, continue independent work or end your turn. Do not sleep, poll or block waiting for the child's result or a response; incoming messages and notifications wake you. Ending a turn does not close the Agent. Read history for diagnosis, not as a substitute for receiving an explicit reply in your own inbox.
+
+## Lifecycle and configuration
+
+- `agent_create` creates a named child; omit `message` to start idle without a model call. An omitted `cwd` inherits the caller's working directory.
+- `open` + `idle` means not currently generating, not business completion. Activity may be `generating`, `tool`, `compacting` or `retrying`.
+- Sending to a confirmed `stopped` Agent lazily wakes it and any necessary stopped ancestors, retaining IDs, sessions and configuration. It can take longer than the send's read-confirmation window.
+- `agent_interrupt` pauses a descendant's current turn but retains its session, descendants and queued input. Queued messages may still run; it is not queue cancellation. A drain can outlast the control timeout and return `PI_SUBAGENT_ABORT_PENDING`; inspect status rather than assuming refusal.
+- `agent_close` closes a descendant subtree and retains history. Unread messages are dropped; it cancels the caller's own reply waits for already-read requests in that subtree.
+- Sending does not reopen a `closed` Agent. Use `agent_resume`, reopening closed ancestors first. Resume alone starts no model turn.
+- `agent_config` changes model and/or thinking only for strict descendants. Open Agents update immediately; stopped Agents use the new values on their next wake. It starts no model turn. Pi may clamp thinking to the model's supported level; use the returned observation.
+
+Parent loss stops descendants. Interrupting or closing does not roll back side effects. Close children when their retained sessions are no longer needed; do not interpret process state as a business outcome.
+
+## Observation and exceptions
+
+Use `agent_status` for execution state and `pendingInbound`, `agent_list` for relationships, and `agent_read` for visible history. These are snapshots, not completion oracles. Ancestor private conversations cannot be read; parent status exposes only compact metadata.
+
+- **Watchdog alert:** no correlated reply arrived before the timeout, whether unread or read but unanswered. Alerts renew the same per-message Watchdog. They never change delivery status, interrupt or kill the recipient.
+- **Turn-error message:** a descendant's settled turn ended with a model/provider error. Its session and history remain; inspect the error before deciding whether to ask it to continue.
+- **Runtime-fault message:** a process/protocol/control failure with a `PI_SUBAGENT_*` code. Inspect the reported failure and current state before retrying.
+
+On a relevant alert, inspect status and, if needed, recent history once; then decide whether to leave it running, send a clarification, interrupt or close. Do not turn notifications into a polling loop or blindly recreate Agents/resend messages. An `unknown` state does not prove that the original process or side effect is absent.
+
+Session files are runtime-owned. Refer to Agents by ID through these tools; do not create, edit, move or delete their session files. Each child is a Pi-native session with a `parentSession` link; the tree registry lives in the root session.
+
+## Tool reference
+
+- `agent_create({name,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt.
+- `agent_profiles({name?})`: list optional profiles from Pi's `.pi/agents` and `.agents/agents` directories, or read a named definition. Use when a reusable configuration is relevant. It reads the current file; `agent_status({detail:true})` exposes an Agent's frozen creation-time profile snapshot instead.
+- `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send to an ancestor or descendant, using the communication rules above.
+- `agent_read({agentId,types?,limit?,page?,order?})`: read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Newest first by default; page 1 is the latest activity, `oldest` reverses the order. Every read is fresh, so new entries can shift page boundaries. Receipts and fault/watchdog notices are `event` items; hidden reasoning is excluded.
+- `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})`: self/parent headers plus direct children, or descendants with `recursive`. Newest first by default. State filters apply before pagination to child/descendant entries, not the fixed headers. This is caller-relative, not a global registry.
+- `agent_status({agentId,detail?})`: observe self or descendants; a parent target is allowed only in compact form. `detail:true` includes the frozen profile prompt.
+- `agent_interrupt({agentId})`, `agent_close({agentId})`, `agent_resume({agentId})`: descendant lifecycle controls, with the distinctions above.
+- `agent_config({agentId,model?,thinking?})`: provide at least one configuration field; only strict descendants may be changed.
