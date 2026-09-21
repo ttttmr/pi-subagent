@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { agentBatchPayload } from "../src/core/message-batch.ts";
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { readAgentHistory } from "../src/native/agent-history.ts";
@@ -84,6 +85,25 @@ test("injected receipts surface as events while coordination messages stay regis
     // The coordination message copy is not duplicated — the registry owns it.
     assert.equal(events.includes("pi-subagent-message"), false);
     assert.equal(readAgentHistory(state, "r", "a").items.some((item) => item.text === "[From Agent r]\nhi"), false);
+  } finally { cleanup(); }
+});
+
+test("native batch history keeps receipts separate and never duplicates registry arrivals", () => {
+  const { state, path, cleanup } = fixture();
+  try {
+    const request = state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: "work" });
+    const batch = agentBatchPayload([
+      { customType: "pi-subagent-message", content: "work", display: true, details: { messageId: request.messageId } },
+      { customType: "pi-subagent-watchdog", content: "deadline", display: true, details: { messageId: "watch", token: "PRIVATE_TOKEN" } },
+      { customType: "pi-subagent-delivery-receipt", content: "read", display: true, details: { messageId: "receipt" } },
+    ]);
+    writeFileSync(path, JSON.stringify({ type: "custom_message", id: "batch", ...batch }) + "\n");
+    const items = readAgentHistory(state, "r", "a", { order: "oldest" }).items;
+    assert.equal(items.filter((item) => item.type === "agent_message").length, 1);
+    const events = items.filter((item) => item.entryId.startsWith("batch:"));
+    assert.deepEqual(events.map((item) => item.event), ["pi-subagent-watchdog", "pi-subagent-delivery-receipt"]);
+    assert.equal(new Set(events.map((item) => item.entryId)).size, 2);
+    assert.doesNotMatch(JSON.stringify(items), /PRIVATE_TOKEN/);
   } finally { cleanup(); }
 });
 

@@ -7,7 +7,8 @@ import { CustomMessageComponent, ToolExecutionComponent, initTheme, type Extensi
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
-import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds, agentWidgetLines, agentWidgetCardLines } from "../src/ui/agent-format.ts";
+import { agentDisplayText, agentLabels, agentStateLabel, agentShortIds } from "../src/ui/agent-format.ts";
+import { AGENT_MESSAGE_BATCH_TYPE, agentBatchPayload } from "../src/core/message-batch.ts";
 import { agentToolRenderers, registerAgentMessageRenderer, registerCoordinationMessageRenderers, registerDeliveryReceiptRenderer, registerTurnErrorRenderer } from "../src/ui/agent-renderers.ts";
 import { agentMessageLines } from "../src/ui/agent-messages.ts";
 import { AgentViewer } from "../src/ui/agent-viewer.ts";
@@ -57,23 +58,6 @@ test("minimal labels anchor Self and disambiguate only duplicate names", () => {
   assert.equal(labels.get("root_id"), "Self"); assert.equal(labels.get("c"), "Implement");
   assert.equal(labels.get("a"), "Review a"); assert.equal(labels.get("b"), "Review b");
   assert.equal(agentStateLabel("open", "tool"), "tool"); assert.equal(agentStateLabel("closed", "idle"), "closed");
-});
-
-test("widget shows parent, Self and direct children only", () => {
-  const { state, child } = fixture();
-  child("self", "root_test", "Hidden self"); child("sibling", "root_test", "Hidden sibling");
-  child("child", "self", "Review"); state.markStarted("child", { observedAt: "now" }); child("grandchild", "child", "Hidden grandchild");
-  const lines = agentWidgetLines(state.getAgents(), "self", false, 100);
-  assert.deepEqual(lines, ["Root (parent) · idle", "└─ Self", "   └─ Review · idle"]);
-  assert.doesNotMatch(lines.join("\n"), /Hidden|accepted|\/agents|root_test/);
-  for (const activity of ["idle", "generating", "tool", "compacting", "retrying", "unknown"] as const) {
-    state.markActivity("child", activity);
-    for (const width of [30, 60, 120]) {
-      const rendered = agentWidgetLines(state.getAgents(), "self", false, width);
-      assert.equal(rendered[1], "└─ Self");
-      assert.equal(rendered[2], `   └─ Review · ${activity}`);
-    }
-  }
 });
 
 test("tool calls share one receipt and freeze identity across later state changes", () => {
@@ -182,52 +166,6 @@ test("list template reports include and exclude state filters", () => {
   assert.doesNotMatch(render({}), /filter/);
 });
 
-test("widget colors only Self and status text according to execution semantics", () => {
-  const { state, child } = fixture(); child("a", "root_test", "Review");
-  const colors: [string, string][] = [];
-  const coloredTheme = { fg: (role: string, text: string) => { colors.push([role, text]); return text; } } as Theme;
-  for (const [lifecycle, activity, role] of [
-    ["starting", "idle", "accent"], ["closing", "idle", "accent"],
-    ["open", "generating", "accent"], ["open", "tool", "accent"], ["open", "compacting", "accent"],
-    ["open", "idle", "muted"], ["open", "retrying", "warning"], ["open", "unknown", "warning"],
-    ["stopped", "idle", "warning"], ["unknown", "unknown", "warning"],
-  ] as const) {
-    colors.length = 0;
-    const agents = state.getAgents().map((agent) => agent.agentId === "a" ? { ...agent, state: lifecycle, activity } : agent);
-    const status = agentStateLabel(lifecycle, activity);
-    assert.deepEqual(agentWidgetLines(agents, "root_test", false, 80, coloredTheme), ["Self", `└─ Review · ${status}`]);
-    assert.deepEqual(colors, [["accent", "Self"], [role, status]]);
-  }
-  // Closed children are hidden, so the closed color is asserted on the parent row instead.
-  colors.length = 0;
-  const closed = state.getAgents().map((agent) => agent.agentId === "root_test" ? { ...agent, state: "closed" as const, activity: "idle" as const } : agent);
-  assert.deepEqual(agentWidgetLines(closed, "a", false, 80, coloredTheme), ["Root (parent) · closed", "└─ Self"]);
-  assert.deepEqual(colors, [["accent", "Self"], ["dim", "closed"]]);
-});
-
-test("widget, tree and detail mark pending inbound with read-state colors", () => {
-  const { state, child } = fixture();
-  child("busy", "root_test", "Busy"); child("idle", "root_test", "Idle");
-  state.markStarted("busy", { observedAt: "now" }); state.markStarted("idle", { observedAt: "now" });
-  state.markActivity("busy", "tool");
-  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "busy", text: "one" });
-  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "busy", text: "two" });
-  state.acceptMessage({ fromAgentId: "root_test", toAgentId: "idle", text: "ping" });
-  state.acceptMessage({ fromAgentId: "busy", toAgentId: "root_test", text: "report" });
-  const pending = (agentId: string) => state.countInbound(agentId, "accepted");
-  // Self is idle with one unread report, so its badge is the unconfirmed warning;
-  // a busy child queues normally in dim, an idle child flags warning.
-  const colors: [string, string][] = [];
-  const coloredTheme = { fg: (role: string, text: string) => { colors.push([role, text]); return text; } } as Theme;
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 100, coloredTheme, pending),
-    ["Self · ↓1", "├─ Busy · tool · ↓2", "└─ Idle · idle · ↓1"]);
-  assert.deepEqual(colors, [["accent", "Self"], ["warning", "↓1"], ["accent", "tool"], ["dim", "↓2"], ["muted", "idle"], ["warning", "↓1"]]);
-  for (const width of [20, 40]) assertWidth(agentWidgetCardLines(state.getAgents(), "root_test", false, width, theme, pending), width);
-  // Delivered inbound drops the badge; an idle Self with nothing pending stays bare.
-  for (const message of state.getMessages()) state.markMessageDelivery(message.messageId, "delivered");
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 100, theme, pending), ["Self", "├─ Busy · tool", "└─ Idle · idle"]);
-});
-
 test("tree rows and detail info report pending inbound", () => {
   const { state, child } = fixture();
   child("a", "root_test", "Worker"); state.markStarted("a", { observedAt: "now" }); state.markActivity("a", "tool");
@@ -235,7 +173,7 @@ test("tree rows and detail info report pending inbound", () => {
   state.acceptMessage({ fromAgentId: "root_test", toAgentId: "a", text: "queued task 2" });
   const keys = new KeybindingsManager(TUI_KEYBINDINGS);
   const view = new AgentViewer(state, "root_test", false, theme, keys, () => {}, () => 30, () => {}, () => {});
-  assert.match(view.render(80).join("\n"), /Worker · tool · ↓2/);
+  assert.match(view.render(80).join("\n"), /Worker · tool · \d+s · ↓2/);
   view.dispose();
   const detail = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 30, () => {});
   assert.match(detail.render(80).join("\n"), /Inbound: 2 queued/);
@@ -244,90 +182,6 @@ test("tree rows and detail info report pending inbound", () => {
   const waiting = new AgentDetail(state, "root_test", "a", theme, keys, () => {}, () => 30, () => {});
   assert.match(waiting.render(80).join("\n"), /Inbound: 2 unconfirmed/);
   waiting.dispose();
-});
-
-test("widget stays bounded for CJK, large trees, hidden closed versus shown stopped and unpersisted states", () => {
-  const { state, child } = fixture();
-  child("a"); child("b", "a", "Retired grandchild"); child("c", "root_test", "Retired worker");
-  state.markStopped("a", "parent_exit"); state.markClosed("c");
-  for (const width of [1, 20, 40, 80, 120]) {
-    const lines = agentWidgetLines(state.getAgents(), "root_test", false, width);
-    assertWidth(lines, width); assert.ok(lines.length <= 4);
-  }
-  const text = agentWidgetLines(state.getAgents(), "root_test", false, 120).join("\n");
-  assert.match(text, /^Self\n/); assert.doesNotMatch(text, /Root|total|children|\/agents/); assert.match(text, /stopped/);
-  assert.doesNotMatch(text, /closed|success|completed/);
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 120), ["Self", "└─ 检查中文 · stopped"]);
-  child("d"); child("e"); child("f"); child("g"); child("h"); assert.match(agentWidgetLines(state.getAgents(), "root_test", true, 120).join("\n"), /historical[\s\S]*\+ 1 more/);
-  assert.deepEqual(agentWidgetLines([], "root_test", false, 80), []);
-  assert.equal(agentDisplayText("\x1b[31m恶意\x1b[0m\r标题\x07"), "恶意标题");
-});
-
-test("widget prioritizes active direct children, newest first, with five rows and bounded overflow", () => {
-  const { state, child } = fixture();
-  child("self"); child("sibling");
-  for (let n = 0; n < 9; n++) child(`child${n}`, "self", `Worker ${n}`);
-  child("grandchild", "child0", "Hidden grandchild");
-  const agents = state.getAgents().map((agent) => {
-    if (agent.parentAgentId !== "self") return agent;
-    const n = Number(agent.agentId.slice(5));
-    return { ...agent, createdAt: `2026-01-01T00:00:0${n}.000Z`, state: "open" as const, activity: n < 3 ? "tool" as const : "idle" as const };
-  });
-  const before = structuredClone(agents);
-  const lines = agentWidgetLines(agents, "self", false, 100);
-  assert.equal(lines.length, 8);
-  assert.deepEqual(lines.slice(2), ["   ├─ Worker 2 · tool", "   ├─ Worker 1 · tool", "   ├─ Worker 0 · tool", "   ├─ Worker 8 · idle", "   ├─ Worker 7 · idle", "   └─ + 4 more"]);
-  assert.deepEqual(agents, before);
-  for (const width of [20, 40, 120]) { const rows = agentWidgetLines(agents, "self", false, width); assert.equal(rows.length, 8); assertWidth(rows, width); }
-  for (const [lifecycle, activity, expectedFirst] of [
-    ["starting", "idle", true], ["closing", "idle", true],
-    ["open", "generating", true], ["open", "compacting", true], ["open", "retrying", true],
-    ["open", "idle", false], ["open", "unknown", false], ["stopped", "idle", false], ["closed", "idle", false], ["unknown", "unknown", false],
-  ] as const) {
-    const changed = agents.map((agent) => agent.agentId === "child8" ? { ...agent, state: lifecycle, activity } : agent);
-    assert.equal(agentWidgetLines(changed, "self", false, 100)[2]!.includes("Worker 8"), expectedFirst);
-  }
-  const five = agents.filter((agent) => !["child5", "child6", "child7", "child8"].includes(agent.agentId));
-  assert.equal(agentWidgetLines(five, "self", false, 100).length, 7);
-  assert.doesNotMatch(agentWidgetLines(five, "self", false, 100).join("\n"), /…/);
-});
-
-test("live widget card is framed, bounded and hidden without relationships", () => {
-  const { state, child } = fixture();
-  assert.deepEqual(agentWidgetCardLines(state.getAgents(), "root_test", false, 80, theme), []);
-  child("self");
-  for (let n = 0; n < 8; n++) child(`child${n}`, "self");
-  for (const width of [12, 20, 40, 120]) {
-    const lines = agentWidgetCardLines(state.getAgents(), "self", false, width, theme);
-    assert.equal(lines.length, 10); assertWidth(lines, width);
-    assert.match(lines[0]!, /^┌ Agents /); assert.match(lines.at(-1)!, /^└─/);
-    for (const line of lines) assert.equal(visibleWidth(line), width);
-    if (width >= 40) assert.match(lines.join("\n"), /\+ 3 more/);
-  }
-  assertWidth(agentWidgetCardLines(state.getAgents(), "self", false, 1, theme), 1);
-});
-
-test("widget hides unregistered and standalone agents, but shows either relationship", () => {
-  const { state, port, child } = fixture();
-  for (const historical of [false, true]) {
-    assert.deepEqual(agentWidgetLines([], "root_test", historical, 80), []);
-    assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", historical, 80), []);
-  }
-  port.setPersistenceReady(false);
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 80), []);
-  port.setPersistenceReady(true);
-  child("a", "root_test", "Worker");
-  assert.match(agentWidgetLines(state.getAgents(), "root_test", false, 100).join("\n"), /Self\n└─ Worker ·/);
-  const childWidget = agentWidgetLines(state.getAgents(), "a", false, 100).join("\n");
-  assert.match(childWidget, /Root \(parent\)/);
-  assert.doesNotMatch(childWidget, /\p{Script=Han}/u);
-  const view = new AgentViewer(state, "root_test", false, theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 30, () => {}, () => {});
-  assert.doesNotMatch(view.render(120).join("\n"), /\p{Script=Han}/u);
-  view.dispose();
-  // A closed-only relation no longer keeps the overview alive, but the parent still anchors Self.
-  state.markClosed("a");
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "root_test", false, 80), []);
-  assert.deepEqual(agentWidgetLines(state.getAgents(), "a", false, 80), ["Root (parent) · idle", "└─ Self"]);
 });
 
 test("all tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
@@ -389,7 +243,25 @@ test("native incoming host keeps a padded card around collapsed and expanded mes
 test("coordination message renderers register identically for root and child sessions", () => {
   const types: string[] = [];
   registerCoordinationMessageRenderers({ registerMessageRenderer(type: string) { types.push(type); } } as unknown as ExtensionAPI);
-  assert.deepEqual([...types].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-runtime-fault", "pi-subagent-turn-error", "pi-subagent-watchdog"]);
+  assert.deepEqual([...types].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-message-batch", "pi-subagent-runtime-fault", "pi-subagent-turn-error", "pi-subagent-watchdog"]);
+});
+
+test("batch renderer keeps each arrival and notification in its own existing card", () => {
+  const renderers = new Map<string, Parameters<ExtensionAPI["registerMessageRenderer"]>[1]>();
+  registerCoordinationMessageRenderers({ registerMessageRenderer(type: string, renderer: Parameters<ExtensionAPI["registerMessageRenderer"]>[1]) { renderers.set(type, renderer); } } as ExtensionAPI);
+  const payload = agentBatchPayload([
+    { customType: "pi-subagent-message", content: "[From Agent a]\nFIRST_BODY", display: true, details: { messageId: "one", fromAgentId: "a", fromAgentName: "Alice", toAgentId: "r", delivery: "followUp" } },
+    { customType: "pi-subagent-message", content: "[From Agent b]\nSECOND_BODY", display: true, details: { messageId: "two", fromAgentId: "b", fromAgentName: "Bob", toAgentId: "r", delivery: "followUp" } },
+    { customType: "pi-subagent-watchdog", content: "alert", display: true, details: { childName: "Carol", toAgentId: "r", message: "TIMEOUT_EVIDENCE" } },
+  ]);
+  const component = renderers.get(AGENT_MESSAGE_BATCH_TYPE)!({ ...payload, role: "custom", timestamp: 0 }, { expanded: true, outputPad: 1 }, theme)!;
+  const lines = component.render(80);
+  assertWidth(lines, 80);
+  const text = lines.join("\n");
+  assert.match(text, /Alice → Self/); assert.match(text, /Bob → Self/);
+  assert.equal(text.split("FIRST_BODY").length, 2); assert.equal(text.split("SECOND_BODY").length, 2);
+  assert.match(text, /Carol/); assert.match(text, /TIMEOUT_EVIDENCE/);
+  assert.doesNotMatch(text, /Batch message/);
 });
 
 test("tool cards render with a self-only identity when no registry is available", () => {
@@ -434,7 +306,7 @@ test("viewer navigates the tree and delegates details without mutations", () => 
   const view = new AgentViewer(state, "root_test", true, theme, keys, () => redraws++, () => 30, (agentId) => opened.push(agentId), () => closed++);
   const before = port.readEntries().length;
   assert.match(view.render(120).join("\n"), /historical/);
-  assert.match(view.render(120).join("\n"), /Self ·/);
+  assert.match(view.render(120).join("\n"), /Self\s*│/);
   view.handleInput("j"); view.handleInput("\r");
   assert.deepEqual(opened, ["a"]);
   assertWidth(view.render(30), 30); assertWidth(view.render(60), 60);

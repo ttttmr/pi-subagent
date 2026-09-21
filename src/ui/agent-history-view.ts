@@ -2,6 +2,7 @@ import { getMarkdownTheme, AssistantMessageComponent, UserMessageComponent, type
 import { Box, Container, Spacer, Text, type Component } from "@earendil-works/pi-tui";
 import { agentDisplayText, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines } from "./agent-messages.ts";
+import { agentNativeToolComponent, type AgentNativeToolContext } from "./agent-native-tool.ts";
 
 /** One projected history entry; the shape is defined by the native reader's projection. */
 export type AgentHistoryViewItem = { type: string; entryId: string; timestamp?: string; [key: string]: unknown };
@@ -15,7 +16,7 @@ const OSC133 = /\x1b\]133;[ABC]\x07/g;
  * that the `agent_read` tool card also uses. Each entry carries the same leading spacing Pi's chat
  * container gives it, so the panel reads like the main transcript. Nothing here sends or edits.
  */
-export function agentHistoryItemComponent(item: AgentHistoryViewItem, expanded: boolean, labels: ReadonlyMap<string, string>, theme: Theme, first = false, result?: AgentHistoryViewItem): Component {
+export function agentHistoryItemComponent(item: AgentHistoryViewItem, expanded: boolean, labels: ReadonlyMap<string, string>, theme: Theme, first = false, result?: AgentHistoryViewItem, nativeTools?: AgentNativeToolContext): Component {
   if (item.type === "agent_message") {
     return spaced(new DeferredComponent((width) => agentMessageLines({
       fromAgentId: String(item.fromAgentId), toAgentId: String(item.toAgentId), text: String(item.text), status: String(item.status),
@@ -32,6 +33,10 @@ export function agentHistoryItemComponent(item: AgentHistoryViewItem, expanded: 
     // The component adds its own leading spacer, so none is added here.
     const message = { role: "assistant", content: [{ type: "text", text: String(item.text ?? "") }] } as never;
     return new DeferredComponent((width) => stripZones(new AssistantMessageComponent(message, true, getMarkdownTheme(), "Thinking...", 1).render(width)));
+  }
+  if (nativeTools && (item.type === "tool_call" || item.type === "tool_result")) {
+    const card = agentNativeToolComponent(item.type === "tool_call" ? item : undefined, item.type === "tool_result" ? item : result, expanded, nativeTools);
+    return spaced(new DeferredComponent((width) => stripZones(card.render(width))), first);
   }
   if (item.type === "tool_call") return toolComponent(item, result, expanded, theme, first);
   if (item.type === "tool_result") return toolComponent(undefined, item, expanded, theme, first);

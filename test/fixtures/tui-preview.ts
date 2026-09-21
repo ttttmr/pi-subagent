@@ -4,7 +4,8 @@ import { ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-co
 import { StateCore } from "../../src/core/state.ts";
 import { FakeNativeStatePort } from "../../src/native/fake-state.ts";
 import { AgentTuiController } from "../../src/ui/agent-tui.ts";
-import { registerAgentMessageRenderer, agentToolRenderers } from "../../src/ui/agent-renderers.ts";
+import { agentBatchPayload } from "../../src/core/message-batch.ts";
+import { registerCoordinationMessageRenderers, agentToolRenderers } from "../../src/ui/agent-renderers.ts";
 import { AgentSendParameters, textResult } from "../../src/tool-contract.ts";
 
 /** Synthetic visual fixture only: real TUI, no model calls, runtimes or production state writes. */
@@ -15,7 +16,7 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
     if (property !== "registerCommand") return Reflect.get(target, property);
     return (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => { if (name === "agents") openViewer = command.handler; target.registerCommand(name, command); };
   } }));
-  registerAgentMessageRenderer(pi);
+  registerCoordinationMessageRenderers(pi);
   let timer: ReturnType<typeof setInterval> | undefined;
   let outputTimer: ReturnType<typeof setInterval> | undefined;
   let dir = join(process.cwd(), ".local", "tui-preview");
@@ -38,13 +39,25 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
       state.createAgent({ agentId, parentAgentId, name, cwd: "/project", childSessionFile: path, model: { provider: "preview", id: "no-model-called" }, thinkingLevel: "high" });
       state.markStarted(agentId!, { observedAt: "2026-01-01T00:00:00Z" });
     }
-    state.markActivity("agent_abcd11", "tool"); state.markStopped("agent_repro", "parent_exit"); state.markClosed("agent_archived");
+    state.markActivity("agent_abcd11", "tool", undefined, "bash");
+    state.markActivity("agent_abcd12", "generating");
+    state.appendPublicText("agent_abcd12", "正在核对恢复边界");
+    state.markStopped("agent_repro", "parent_exit"); state.markClosed("agent_archived");
     const message = state.acceptMessage({ fromAgentId: "agent_abcd12", toAgentId: "root_preview", text: "发现两处边界问题。\n1. 恢复不得唤醒历史子树。\n2. 空闲不代表任务成功。" });
     state.markMessageDelivery(message.messageId, "delivered");
     tui.attach(ctx, state, "root_preview", process.env.PI_SUBAGENT_PREVIEW_FORK === "1");
     ctx.ui.notify("合成 TUI 验收数据，无模型调用。/agents 查看；/preview_message 来信；/preview_tick 后台更新。", "info");
   });
   pi.registerTool({ ...agentToolRenderers("agent_send"), name: "preview_agent_send", label: "Preview agent_send", description: "Synthetic visual renderer only", parameters: AgentSendParameters, execute: async (_id, params) => textResult({ fromAgentId: "root_preview", toAgentId: params.agentId, text: params.text, delivery: "followUp", status: "accepted" }) });
+  pi.registerCommand("preview_interactive", { description: "Populate a scrollable tree and pending inbound messages", handler: async () => {
+    for (let index = 0; index < 9; index++) {
+      const agentId = `preview_worker_${index}`;
+      if (!state.getAgent(agentId)) state.createAgent({ agentId, parentAgentId: "root_preview", name: `Worker ${index}`, cwd: "/project", childSessionFile: join(dir, `${agentId}.jsonl`) });
+    }
+    state.acceptMessage({ fromAgentId: "root_preview", toAgentId: "agent_abcd12", text: "## QUEUED_PREVIEW\n\n请核对 **消息正文**，不要修改文件。\n\n" + "消息正文可以滚动查看。\n".repeat(30) + "QUEUE_END", delivery: "steer", expectsReply: true, replyWithinMs: 120_000 });
+    state.acceptMessage({ fromAgentId: "root_preview", toAgentId: "agent_abcd12", text: "前一条完成后，核对下面的命令：\n\n```sh\nnpm run typecheck\n```", delivery: "followUp" });
+    state.acceptMessage({ fromAgentId: "root_preview", toAgentId: "preview_worker_8", text: "LAST_WORKER_QUEUE", delivery: "followUp" });
+  } });
   pi.registerCommand("preview_parent", { description: "Show synthetic parent plus Self plus child", handler: async (_args, ctx) => {
     tui.attach(ctx, state, "agent_abcd12", false);
   } });
@@ -79,6 +92,12 @@ export default function agentTuiPreview(pi: ExtensionAPI): void {
         }
       } };
     }, { overlay: true, overlayOptions: { width: "96%", maxHeight: "95%" } });
+  } });
+  pi.registerCommand("preview_batch", { description: "Display a synthetic batch without a model call", handler: async () => {
+    pi.sendMessage(agentBatchPayload([
+      { customType: "pi-subagent-message", content: "[From Agent agent_abcd11]\nFIRST_BATCH_BODY：实现报告。", display: true, details: { messageId: "preview-one", fromAgentId: "agent_abcd11", fromAgentName: "实现", toAgentId: "root_preview", delivery: "followUp" } },
+      { customType: "pi-subagent-message", content: "[From Agent agent_abcd12]\nSECOND_BATCH_BODY：检查报告。", display: true, details: { messageId: "preview-two", fromAgentId: "agent_abcd12", fromAgentName: "检查", toAgentId: "root_preview", delivery: "followUp" } },
+    ]), { triggerTurn: false }); // Display-only fixture; production envelopes always trigger native consumption.
   } });
   pi.registerCommand("preview_message", { description: "Render a synthetic visible agent arrival", handler: async () => {
     pi.sendMessage({ customType: "pi-subagent-message", content: "[From Agent agent_abcd12]\n" + "发现两处边界问题，需要确认恢复时的行为。\n".repeat(12), display: true, details: { fromAgentId: "agent_abcd12", fromAgentName: "检查", toAgentId: "root_preview", toAgentName: "Root", delivery: "followUp" } }, { triggerTurn: false });

@@ -105,6 +105,8 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
     thinkingLevel: item.thinkingLevel as string | undefined,
     ...(profile ? { profile } : {}),
     state: state as AgentRecord["state"], activity: activity as AgentActivity,
+    activitySince: validText(item.activitySince) && Number.isFinite(Date.parse(item.activitySince)) ? item.activitySince : undefined,
+    currentTool: validText(item.currentTool, 128) ? item.currentTool : undefined,
     stopReason: item.stopReason as StopReason | undefined,
     createdAt: item.createdAt, updatedAt: item.updatedAt,
     lastObservation: observation ? clone(observation) as unknown as RuntimeObservation : undefined,
@@ -172,6 +174,13 @@ export class StateCore {
   /** Notify read-only observers after committed map updates; observer errors never affect coordination. */
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private notifyObservers(): void { for (const listener of this.listeners) try { listener(); } catch { /* UI observers do not own state transitions. */ } }
+  private readonly publicText = new Map<string, string>();
+  /** Bounded, ephemeral public output only; never append streaming tokens to the registry. */
+  appendPublicText(agentId: string, delta: string): void {
+    if (this.agents.get(agentId)?.state !== "open") return;
+    this.publicText.set(agentId, ((this.publicText.get(agentId) ?? "") + delta.slice(-256)).slice(-256));
+  }
+  getPublicText(agentId: string): string | undefined { return this.publicText.get(agentId); }
   private readonly agents = new Map<string, AgentRecord>();
   private readonly messages = new Map<string, MessageRecord>();
   private diagnostics: RestoreDiagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
@@ -181,7 +190,7 @@ export class StateCore {
   nativeEntries() { return this.port.readEntries(); }
 
   restore(): RestoreDiagnostics {
-    this.agents.clear(); this.messages.clear(); this.sequence = 0;
+    this.agents.clear(); this.messages.clear(); this.publicText.clear(); this.sequence = 0;
     this.diagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
     const seenSequences = new Set<number>();
     for (const entry of this.port.readEntries()) {
@@ -220,6 +229,8 @@ export class StateCore {
     for (const agent of this.agents.values()) {
       if (["starting", "open", "closing"].includes(agent.state)) { agent.state = "stopped"; agent.stopReason = "unknown"; }
       agent.activity = agent.state === "unknown" ? "unknown" : "idle";
+      agent.activitySince = undefined;
+      agent.currentTool = undefined;
     }
     for (const message of this.messages.values()) if (message.status === "accepted") message.status = "unknown";
     this.notifyObservers();
@@ -304,7 +315,7 @@ export class StateCore {
   }
   private createRecord(input: AgentCreateInput, state: AgentRecord["state"]): AgentRecord {
     const now = this.clock.now();
-    const agent = decodeAgentRecord({ ...input, name: input.name?.trim(), agentId: input.agentId ?? this.ids.next("agent"), rootSessionId: this.port.rootSessionId, state, activity: "idle", createdAt: now, updatedAt: now }, 2);
+    const agent = decodeAgentRecord({ ...input, name: input.name?.trim(), agentId: input.agentId ?? this.ids.next("agent"), rootSessionId: this.port.rootSessionId, state, activity: "idle", activitySince: now, createdAt: now, updatedAt: now }, 2);
     if (!agent) throw new StateError("AGENT_INPUT_INVALID", "name, cwd, session path, model and thinking must be valid");
     if (this.agents.has(agent.agentId)) throw new StateError("DUPLICATE_AGENT", agent.agentId);
     this.write("agent", agent); this.agents.set(agent.agentId, clone(agent)); this.notifyObservers(); return clone(agent);
@@ -408,10 +419,11 @@ export class StateCore {
       ...(observation === undefined ? {} : { lastObservation: observation }),
     });
   }
-  markActivity(agentId: string, activity: AgentActivity, observation?: RuntimeObservation): AgentRecord {
+  markActivity(agentId: string, activity: AgentActivity, observation?: RuntimeObservation, toolName?: string): AgentRecord {
     const agent = this.requireAgent(agentId);
     if (agent.state !== "open") return agent;
-    return this.updateAgent(agentId, { activity, lastObservation: observation ?? agent.lastObservation });
+    const currentTool = activity === "tool" && typeof toolName === "string" ? toolName.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 128) : undefined;
+    return this.updateAgent(agentId, { activity, currentTool, lastObservation: observation ?? agent.lastObservation });
   }
   markStopped(agentId: string, reason: StopReason, observation?: RuntimeObservation): AgentRecord {
     return this.updateAgent(agentId, { state: "stopped", activity: "idle", stopReason: reason, lastObservation: observation });
@@ -481,7 +493,11 @@ export class StateCore {
     return clone(agent);
   }
   private updateAgent(agentId: string, patch: Partial<AgentRecord>): AgentRecord {
-    const updated = { ...this.requireAgent(agentId), ...patch, updatedAt: this.clock.now() };
+    const previous = this.requireAgent(agentId);
+    const updated = { ...previous, ...patch, updatedAt: this.clock.now() };
+    if (updated.state !== previous.state || updated.activity !== previous.activity || updated.currentTool !== previous.currentTool) updated.activitySince = updated.updatedAt;
+    if (updated.state !== "open" || updated.activity !== "tool") updated.currentTool = undefined;
+    if (updated.state !== "open" || updated.activity !== previous.activity) this.publicText.delete(agentId);
     this.write("agent", updated); this.agents.set(agentId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 }

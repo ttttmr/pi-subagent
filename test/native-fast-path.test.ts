@@ -71,6 +71,23 @@ async function setup(readConfirmTimeoutMs: number, controlTimeoutMs = 1_000) {
   return { agent, runtime, rpc, message, cleanup, peer: () => client!, setResponder: (fn: typeof responder) => { responder = fn; } };
 }
 
+test("native telemetry forwards tool names and public text but never thinking or tool arguments", async () => {
+  const { agent, runtime, rpc, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const events: RuntimeLifecycleEvent[] = [];
+    runtime.onLifecycleEvent((event) => events.push(event));
+    rpc.emit({ type: "tool_execution_start", toolName: "bash", args: { command: "PRIVATE_ARGUMENT" } });
+    rpc.emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "PRIVATE_THINKING" } });
+    rpc.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "public progress" } });
+    assert.equal(events.length, 2);
+    assert.equal(events[0]!.type, "activity");
+    if (events[0]!.type === "activity") assert.equal(events[0]!.toolName, "bash");
+    assert.deepEqual(events[1], { type: "public_text", delta: "public progress" });
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
+  } finally { await cleanup(); }
+});
+
 test("native configure applies model and thinking then reads back actual state", async () => {
   const { agent, runtime, cleanup } = await setup(1_000);
   try {

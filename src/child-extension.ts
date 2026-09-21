@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
+import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox } from "./core/message-box.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
@@ -160,11 +161,8 @@ export default function childExtension(pi: ExtensionAPI): void {
 
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
-    if (message.role !== "custom" || message.customType !== "pi-subagent-message") return;
-    const details = message.details as { messageId?: string } | undefined;
-    const messageId = details?.messageId;
-    if (!messageId || !bridge) return;
-    bridge.send({
+    if (message.role !== "custom" || !bridge) return;
+    for (const messageId of agentDeliveryMessageIds(message)) bridge.send({
       type: "delivered",
       messageId,
       agentId,

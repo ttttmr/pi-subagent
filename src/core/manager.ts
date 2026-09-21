@@ -244,7 +244,9 @@ export class AgentManager {
   }
   private handleRuntimeEvent(agentId: string, event: RuntimeLifecycleEvent): void {
     const agent = this.requireAgent(agentId);
-    if (event.type === "delivered") {
+    if (event.type === "public_text") {
+      this.state.appendPublicText(agentId, event.delta);
+    } else if (event.type === "delivered") {
       const message = this.state.getMessage(event.messageId);
       if (message?.toAgentId !== agentId) return;
       const wasDelivered = message.status === "delivered";
@@ -277,7 +279,7 @@ export class AgentManager {
       this.state.markRuntimeFault(agentId, event.fault, event.observation);
       this.notifyRuntimeFault(agentId, event.fault);
     } else if (event.type === "activity") {
-      this.state.markActivity(agentId, event.activity, event.observation);
+      this.state.markActivity(agentId, event.activity, event.observation, event.toolName);
     } else {
       if (agent.state === "closing" || agent.state === "closed") return;
       if (event.reason === "unknown") {

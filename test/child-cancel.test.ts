@@ -109,7 +109,7 @@ test("a child interrupt request waits longer than an ordinary bridge request", a
   assert.ok(observed.some((entry) => entry.timeoutMs === 30_000), `an ordinary request keeps the short budget, saw ${JSON.stringify(observed)}`);
 });
 
-test("inbound_message is acknowledged only after the session accepts the injection", async () => {
+test("child accepts a batch then confirms every ID only after native consumption", { timeout: 5000 }, async () => {
   const dir = await mkdtemp("/tmp/pi-subagent-child-inbound-");
   const server = new BridgeServer({ path: join(dir, "bridge.sock") });
   const env = {
@@ -132,11 +132,15 @@ test("inbound_message is acknowledged only after the session accepts the injecti
     sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) { injected.push({ message, options }); },
   } as unknown as ExtensionAPI);
   const results: { messageId: string; accepted: boolean }[] = [];
+  const delivered: string[] = [];
+  let consumed!: () => void;
+  const confirmations = new Promise<void>((resolve) => { consumed = resolve; });
   try {
     await server.listen();
     await handlers.get("session_start")!({}, {} as ExtensionContext);
     const unsubscribe = server.onMessage((message) => {
       if (message.type === "inbound_result") results.push({ messageId: message.messageId, accepted: message.accepted });
+      if (message.type === "delivered") { delivered.push(message.messageId); if (delivered.length === 2) consumed(); }
     });
     // A message addressed to a different agent is refused without touching the session.
     server.sendToAgent("a", { type: "inbound_message", messageId: "bad", fromAgentId: "r", toAgentId: "someone-else", text: "hi", delivery: "followUp", createdAt: "t", expectsReply: false });
@@ -146,7 +150,12 @@ test("inbound_message is acknowledged only after the session accepts the injecti
     server.sendToAgent("a", { type: "inbound_message", messageId: "good-2", fromAgentId: "r", toAgentId: "a", text: "again", delivery: "followUp", createdAt: "t", expectsReply: false });
     // Poll past the 200ms box window instead of racing a fixed sleep on loaded machines.
     const deadline = Date.now() + 2_000;
-    while (injected.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    while (injected.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(injected.length, 1);
+    assert.deepEqual(delivered, [], "acceptance and injection are not read acknowledgements");
+    await handlers.get("message_end")!({ message: { ...injected[0]!.message, role: "custom" } }, { sessionManager: { getSessionFile: () => "child.jsonl" } } as ExtensionContext);
+    await confirmations;
+    assert.deepEqual(delivered, ["good", "good-2"]);
     unsubscribe();
   } finally {
     await handlers.get("session_shutdown")!({}, {} as ExtensionContext);
@@ -154,12 +163,11 @@ test("inbound_message is acknowledged only after the session accepts the injecti
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
   assert.deepEqual(results, [{ messageId: "bad", accepted: false }, { messageId: "good", accepted: true }, { messageId: "good-2", accepted: true }]);
-  // Both inbound messages coalesced into one batch: order preserved, only the last wakes a turn.
-  assert.equal(injected.length, 2);
-  assert.equal(injected[0]!.message.customType, "pi-subagent-message");
+  // Both members enter one native queue item; identity/correlation remains in its body.
+  assert.equal(injected.length, 1);
+  assert.equal(injected[0]!.message.customType, "pi-subagent-message-batch");
   assert.match(String(injected[0]!.message.content), /messageId: good/);
   assert.match(String(injected[0]!.message.content), /expectsReply: true/);
   assert.equal(injected[0]!.options.deliverAs, "followUp");
-  assert.equal(injected[0]!.options.triggerTurn, false);
-  assert.equal(injected[1]!.options.triggerTurn, true);
+  assert.equal(injected[0]!.options.triggerTurn, true);
 });

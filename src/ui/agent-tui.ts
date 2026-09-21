@@ -1,8 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { StateCore } from "../core/state.ts";
-import { agentWidgetCardLines } from "./agent-format.ts";
 import { AgentViewer } from "./agent-viewer.ts";
 import { AgentDetail } from "./agent-detail.ts";
+import { AgentMessageBox } from "./agent-message-box.ts";
 
 /** Own session-scoped subscriptions and redraws; RPC/print never construct TUI components. */
 export class AgentTuiController {
@@ -13,10 +13,12 @@ export class AgentTuiController {
   private unsubscribe?: () => void;
   private timer?: ReturnType<typeof setTimeout>;
   private viewer?: AgentViewer;
-  private detail?: AgentDetail;
+  private widget?: AgentViewer;
+  private details: { agentId: string; view: AgentDetail }[] = [];
+  private messageBox?: AgentMessageBox;
 
   constructor(pi: ExtensionAPI) {
-    pi.registerCommand("agents", { description: "Browse the agent tree and read-only conversations", handler: async (_args, ctx) => {
+    pi.registerCommand("agents", { description: "Browse agents, conversations and queued messages", handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") return;
       if (!this.state) { ctx.ui.notify("Agent registry is not available yet.", "warning"); return; }
       if (this.viewer) return;
@@ -24,23 +26,36 @@ export class AgentTuiController {
         const viewer = new AgentViewer(this.state!, this.selfId, this.historical, theme, keys,
           () => tui.requestRender(), () => tui.terminal.rows,
           (agentId) => void this.openDetail(ctx, agentId),
-          () => { if (this.viewer === viewer) this.viewer = undefined; done(); });
+          () => { if (this.viewer === viewer) this.viewer = undefined; done(); },
+          { getTuiMode: () => tui.mode, openMessages: (agentId) => void this.openMessages(ctx, agentId) });
         this.viewer = viewer;
         return viewer;
       }, { overlay: true, overlayOptions: { width: "64%", maxHeight: "90%", anchor: "center", margin: 1 } });
     } });
   }
 
-  /** The detail panel stacks above the tree as a second overlay; Esc restores tree focus. */
+  /** Nested relation clicks stack read-only details; Esc restores the previous view and scroll. */
   private async openDetail(ctx: ExtensionContext, agentId: string): Promise<void> {
-    if (this.detail || !this.state) return;
+    if (!this.state || this.details.at(-1)?.agentId === agentId) return;
     await ctx.ui.custom<void>((tui, theme, keys, done) => {
       const detail = new AgentDetail(this.state!, this.selfId, agentId, theme, keys,
         () => tui.requestRender(), () => tui.terminal.rows,
-        () => { if (this.detail === detail) this.detail = undefined; done(); });
-      this.detail = detail;
+        () => { this.details = this.details.filter((entry) => entry.view !== detail); done(); },
+        { tui, historical: this.historical, openDetail: (id) => void this.openDetail(ctx, id), openMessages: (id) => void this.openMessages(ctx, id) });
+      this.details.push({ agentId, view: detail });
       return detail;
     }, { overlay: true, overlayOptions: { width: "92%", maxHeight: "92%", anchor: "center", margin: 1 } });
+  }
+
+  private async openMessages(ctx: ExtensionContext, agentId: string): Promise<void> {
+    if (!this.state || this.messageBox) return;
+    await ctx.ui.custom<void>((tui, theme, keys, done) => {
+      const box = new AgentMessageBox(this.state!, this.selfId, agentId, theme, keys,
+        () => tui.requestRender(), () => tui.terminal.rows,
+        () => { if (this.messageBox === box) this.messageBox = undefined; done(); });
+      this.messageBox = box;
+      return box;
+    }, { overlay: true, overlayOptions: { width: "86%", maxHeight: "90%", anchor: "center", margin: 1 } });
   }
 
   attach(ctx: ExtensionContext, state: StateCore | undefined, selfId: string, historical: boolean): void {
@@ -49,19 +64,17 @@ export class AgentTuiController {
     this.context = ctx; this.state = state; this.selfId = selfId; this.historical = historical;
     let redraw: (() => void) | undefined;
     ctx.ui.setWidget("pi-subagent", (tui, theme) => {
-      let lines: string[] | undefined;
-      let linesWidth = -1;
-      // Registry writes clear the cache through the same path that asks for a frame.
-      redraw = () => { lines = undefined; linesWidth = -1; tui.requestRender(); };
-      return {
-        invalidate() { lines = undefined; linesWidth = -1; },
-        render: (width: number) => {
-          if (lines !== undefined && linesWidth === width) return lines;
-          lines = agentWidgetCardLines(state?.getAgents() ?? [], selfId, historical, width, theme, (agentId) => state?.countInbound(agentId, "accepted") ?? 0);
-          linesWidth = width;
-          return lines;
-        },
-      };
+      this.widget?.dispose();
+      if (!state) return { render: () => [], invalidate() {} };
+      const widget = new AgentViewer(state, selfId, historical, theme,
+        // Widgets are pointer-only and leave all keyboard bindings to the editor.
+        { matches: () => false, getKeys: () => [] },
+        () => tui.requestRender(), () => tui.terminal?.rows ?? 24,
+        (agentId) => void this.openDetail(ctx, agentId), () => {},
+        { compact: true, getTuiMode: () => tui.mode, subscribe: false, openMessages: (agentId) => void this.openMessages(ctx, agentId) });
+      this.widget = widget;
+      redraw = () => { widget.invalidate(); tui.requestRender(); };
+      return widget;
     });
     this.unsubscribe = state?.subscribe(() => {
       if (this.timer) return;
@@ -71,8 +84,11 @@ export class AgentTuiController {
   dispose(): void {
     this.unsubscribe?.(); this.unsubscribe = undefined;
     clearTimeout(this.timer); this.timer = undefined;
-    this.detail?.close(); this.detail = undefined;
+    this.messageBox?.close(); this.messageBox = undefined;
+    for (const { view } of [...this.details].reverse()) view.close();
+    this.details = [];
     this.viewer?.close(); this.viewer = undefined;
+    this.widget?.dispose(); this.widget = undefined;
     this.context?.ui.setWidget("pi-subagent", undefined);
     this.context = undefined; this.state = undefined;
   }

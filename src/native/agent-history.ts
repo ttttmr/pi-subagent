@@ -1,3 +1,4 @@
+import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { readFileSync } from "node:fs";
 import { StateError, agentQueryLimit, decodeAgentRecord, decodeMessageRecord, type StateCore } from "../core/state.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "./state-store.ts";
@@ -44,7 +45,9 @@ function nativeEntries(path: string): NativeEntry[] {
     try { return JSON.parse(line) as NativeEntry; } catch { throw new StateError("HISTORY_INVALID", path); }
   }).filter((entry) => entry.type !== "session");
 }
-function project(entry: NativeEntry, index: number, agentId: string, registry: boolean): HistoryItem[] {
+function project(entry: NativeEntry, index: number, agentId: string, registry: boolean, includeToolDetails = false): HistoryItem[] {
+  // Native custom entries and message-shaped fixtures share the same projection.
+  if (entry.type === "custom_message") return project({ ...entry, type: "message", message: { ...entry, role: "custom" } }, index, agentId, registry, includeToolDetails);
   const base = { entryId: entry.id ?? String(index), timestamp: entry.timestamp };
   if (entry.type === "custom" && entry.customType === STATE_CUSTOM_TYPE) {
     if (!registry || !isStateEnvelope(entry.data, (entry.data as { rootSessionId?: string } | undefined)?.rootSessionId ?? "")) return [];
@@ -66,6 +69,7 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
       // customs (delivery receipts, turn errors, runtime faults, watchdog alerts)
       // only exist in the session, so they surface here as events.
       if (message.customType === "pi-subagent-message") return [];
+      if (message.customType === AGENT_MESSAGE_BATCH_TYPE) return agentBatchMembers(message).flatMap((member, memberIndex) => project({ ...entry, id: `${base.entryId}:batch:${memberIndex}`, message: { ...member, role: "custom" } }, index, agentId, registry, includeToolDetails));
       // details go through the same bounding/redaction as every other item downstream.
       return [{ ...base, type: "event", event: String(message.customType ?? "custom"), text: visibleText(message.content), ...(message.details === undefined ? {} : { details: message.details }) }];
     }
@@ -78,7 +82,7 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
       if (message.stopReason === "error" || message.stopReason === "aborted") items.push({ ...base, type: "event", event: message.stopReason, error: message.errorMessage });
       return items;
     }
-    if (message.role === "toolResult") return [{ ...base, type: "tool_result", toolCallId: message.toolCallId, name: message.toolName, isError: message.isError, text: visibleText(message.content) }];
+    if (message.role === "toolResult") return [{ ...base, type: "tool_result", toolCallId: message.toolCallId, name: message.toolName, isError: message.isError, text: visibleText(message.content), ...(includeToolDetails && message.details !== undefined ? { details: message.details } : {}) }];
     return [];
   }
   if (["compaction", "branch_summary", "session_info", "model_change", "thinking_level_change"].includes(entry.type)) return [{ ...base, type: "event", event: entry.type }];
@@ -95,7 +99,7 @@ function project(entry: NativeEntry, index: number, agentId: string, registry: b
  * and delivery-status updates are appended envelopes, so they show up on
  * the next page-1 read.
  */
-export function readAgentHistory(state: StateCore, callerId: string, agentId: string, options: { types?: AgentReadType[]; limit?: number; page?: number; order?: "newest" | "oldest" } = {}) {
+export function readAgentHistory(state: StateCore, callerId: string, agentId: string, options: { types?: AgentReadType[]; limit?: number; page?: number; order?: "newest" | "oldest"; includeToolDetails?: boolean } = {}) {
   const agent = state.getAgent(agentId);
   if (!agent) throw new StateError("AGENT_NOT_FOUND", agentId);
   if (callerId !== agentId && !state.isAncestor(callerId, agentId)) throw new StateError("HISTORY_FORBIDDEN", "cannot read ancestor or unrelated private dialog");
@@ -110,7 +114,7 @@ export function readAgentHistory(state: StateCore, callerId: string, agentId: st
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]!;
       const isRegistry = entry.type === "custom" && entry.customType === STATE_CUSTOM_TYPE;
-      const items = source === "root" && !isRoot && !isRegistry ? [] : project(entry, index, agentId, source === "root");
+      const items = source === "root" && !isRoot && !isRegistry ? [] : project(entry, index, agentId, source === "root", options.includeToolDetails);
       for (const item of items) if (!wanted.size || wanted.has(item.type)) matched.push(bounded(item) as HistoryItem);
     }
     return matched;

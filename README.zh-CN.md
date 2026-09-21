@@ -61,13 +61,20 @@ frontmatter 用 `name`（必填）、`description`、`model`、`thinking`，body
 
 ## TUI 查看
 
-TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。当前 Agent 没有父级、也没有子级时，输入框上方不展示概览，尚未注册时也不显示占位提示。有关系时只显示直接父级、`Self` 和直属子级，不显示孙级或入口提示。其他 Agent 仅显示名称，同名才附短 ID；每项只显示一个当前状态，后台自动刷新。活跃子级（starting、generating、tool、compacting、retrying、closing）排在前面，其余排在后面；组内按创建时间从新到旧排列。概览使用带 `Agents` 标题的边框，与历史对话分隔。最多展示五个子级，超出显示 `+ N more`，含父级、Self 和边框最多十行。closed 子级不显示，避免已结束的节点挤占活跃子级的名额；stopped 仍显示，因为新消息可以唤醒它。行尾的 `↓N` 徽标计数已 accepted、尚未进入该 Agent 上下文的入向消息（与 `agent_status` 的 `pendingInbound` 同一口径，含 Message Box 窗口与原生队列两级）：接收方忙时显示 dim，表示正常排在当前回合后；接收方 idle 却未读时显示 warning，表示读取已超时。`/agents` 树行使用同一徽标，详情面板头部写明 `Inbound: N queued` 或 `Inbound: N unconfirmed`。不拦截编辑器按键或终端滚动，完整列表通过 `/agents` 浏览。来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景，与工具卡片保持相同内边距；其他工具使用 `Create Review · idle`、`Status Review · tool` 等专用模板。长消息和工具结果使用 Pi 的展开键查看，默认 `Ctrl+O`。
+TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。常驻 `Agents` 卡片与 `/agents` 共用同一个关系树组件，按注册表顺序展示，包含后代。常驻卡片使用五行可滚动视口，不再显示 `+ N more`；`/agents` 是更大的版本，并提供键盘导航和筛选。当前 Agent 尚未注册或筛选后没有关系可展示时，常驻卡片隐藏。名称仅在重名时附短 ID；`Self` 始终指当前会话。live 默认隐藏 closed，历史 fork 默认不筛选。
 
-输入 `/agents` 打开只读关系树。每行显示一个当前状态；`↑↓` 选择，`←→` 折叠或在父子间移动，`f` 打开状态筛选，`Esc` 关闭。按 `Enter` 会在树之上叠加详情面板：
+`Self` 仅作为关系位置标记，只显示名称，不显示附加信息，也不能点击或通过 Enter/`m` 打开自身面板。其他 Agent 始终只占一行：名称、模型/thinking、当前工具名或公开文本短预览、生命周期/活动、状态持续时间、接收方回复 Watchdog 最近期限（`WD`，多个为 `WD×N`）和入向队列数。窄屏优先裁剪细节。不展示工具参数或隐藏推理；公开文本预览只暂存内存，每秒刷新，不逐 token 持久化。历史视图不显示实时计时，缺少状态起始时间的旧记录不猜测耗时。紧凑卡片隐藏 filter 标签与操作，`/agents` 保留筛选。
+
+Pi fullscreen 模式（`pi --tui-mode fullscreen`）下，鼠标放在卡片上滚动浏览，点击 Agent 直接进入详情。点击 `↓N` 打开 **Message Box**，以 Pi 风格卡片展示来源、投递方式和完整 Markdown 正文；消息 ID、时间与端点 ID 默认隐藏，按 `e` 展开。队列同时覆盖 Message Box 缓冲窗口与原生队列中的 accepted 入向消息，读取或丢弃后自动更新。徽标在忙碌时为 dim，idle 时为 warning。常驻卡片不抢编辑器键盘焦点。regular 模式的鼠标与滚动仍归终端管理，常驻卡片不可交互，只提示 `/agents to view all`，不显示点击/滚动操作；先打开 `/agents`，再用方向键、Enter 和 `m` 查看，嵌套关系区通过 Tab 进入键盘导航。
+
+来信与发送共用方向、收据和正文布局，不重复调用/结果；来信使用 Pi 原生消息卡片背景；其他工具使用专用模板。主对话中的长消息和工具结果使用 Pi 展开键查看，默认 `Ctrl+O`。
+
+输入 `/agents` 打开只读关系树。每行显示一个当前状态；`↑↓` 选择，`←→` 折叠或在父子间移动，`f` 打开状态筛选，`Esc` 关闭。按 `Enter` 或点击行会叠加详情面板；`m` 打开选中 Agent 的 Message Box：
 
 - 上半部分是基础信息：名称与状态、ID、模型、思考等级、Profile、父子关系、Cwd，以及存在的退出原因与最近回合错误。
-- 下半部分按时间顺序展示该 Agent 的对话：user/assistant 回合、工具调用与结果、事件和协调消息，打开时锚定最新一条。user/assistant 回合直接用 Pi 自己的消息组件渲染，所以 Markdown、代码高亮、用户消息背景卡片和 thinking 可见性与主对话一致；每次工具调用与其结果合并为 Pi 风格的同一张卡片，各块之间保持 Pi 的前导空行间距。
-- `↑↓` 逐行滚动，`PageUp/PageDown` 翻页，`Home/End` 跳到最早/最新，`e` 展开技术字段与工具 payload，`r` 立即重读；滚动到顶部会自动回填上一页。`Esc` 返回树，再次按下关闭。Pi 的 regular TUI 模式下 `PageUp/PageDown` 可能被终端自身滚动缓冲或 tmux copy-mode 截走，此时用 `↑↓` 滚动。
+- 下半部分按时间顺序展示对话，打开时锚定最新。user/assistant 文本复用 Pi 原生消息组件；工具调用与结果复用 `ToolExecutionComponent`，bash/read/write/edit/find/grep/ls 使用原生 renderer，协调工具使用本扩展模板，未知工具使用通用卡片。edit diff 只来自已记录结果，不读取当前文件重新计算。原有历史截断和 hidden reasoning 排除规则不变。
+- 终端至少 28 行且剩余空间足够时，详情下方嵌入同款 Agents 视口，展示被查看 Agent 及其后代。点击可继续进入详情，Tab 可切换到该区域进行键盘浏览，Esc 返回上一层。这是组件复用，不是子 Agent TUI 镜像；不重放第三方插件的 widget、footer、overlay 或自定义 renderer。
+- `↑↓` 逐行滚动，`PageUp/PageDown` 翻页，`Home/End` 跳到最早/最新，`e` 展开技术字段与工具 payload，`m` 查看排队消息，`r` 立即重读；也可点击 `Inbound` 行查看队列，滚轮滚动对话；滚动到顶部会自动回填上一页。`Esc` 返回树，再次按下关闭。Pi 的 regular TUI 模式下 `PageUp/PageDown` 可能被终端自身滚动缓冲或 tmux copy-mode 截走，此时用 `↑↓` 滚动。
 - 列表严格只读：不能编辑、发送或操作生命周期。投递状态更新折叠为同一行消息，活动心跳不进入对话，生命周期里程碑保留。
 - Agent 工作时面板自动刷新。贴底时新消息自动跟随；向上滚动后位置不变，状态行显示 `↓ N new`。
 
@@ -86,6 +93,7 @@ TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。�
 用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
 
 - 消息状态：`accepted` = 已发送入队、未读（唯一非终态）；`delivered` = 接收方会话已 flush（读取确认）；`dropped` = 接收方在读之前结束（close/exit）；`failed` = 硬失败（传输/拒绝）；`unknown` = 重启恢复或无法判定。send 最多等待 ~5s：窗口内读到返回 `delivered`，否则返回 `accepted`；硬失败 `failed` 同样内联返回。之后只有 `delivered` / `dropped` 会通过一条会唤醒发送方的投递回执系统消息送达（message id + 发送方 → 接收方 + outcome，不含正文）。只有 `unknown` 不自动重放，必须 inspect。
+- 接收方将相同 delivery 的消息合并为一条原生批次消息，统一 `triggerTurn:true`。每条保留发送者、message ID 与回复关联；原生消费后逐条确认，UI 仍展示独立卡片。steer 立即单独注入，不提升已缓存的 followUp。仅写入历史不算投递；旧遗留未确认消息不自动重发或伪造已读。
 - 每个 child 就是 Pi 原生 session：id 与 `<timestamp>_<sessionId>.jsonl` 文件名都由 Pi 分配，位于 root session 目录；child `agentId` 就是这个 session id。header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下，原生 session 名为 `subagent: <name>`。这意味着子会话会出现在 session picker 与 `pi -c` 中；直接打开子会话是只读的——root 入口检测到 `parentSession` 就不会接管该 session。若子会话文件被删除后又被裸 append 重建（无 header），启动会以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。改动前创建的子会话保留它当时的 Pi session id 与旧路径；记录的 session 路径才是权威，因此 session id 不同不会阻止恢复，旧 child 仍可启动。启动时生成的 `<child>.system.md` 在旁边；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。

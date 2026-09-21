@@ -15,6 +15,23 @@ export const systemDeadlineScheduler: DeadlineScheduler = {
   cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+/** Shared read-only deadline projection for scheduling and UI countdowns. */
+export function messageReplyDeadline(message: MessageRecord): number | undefined {
+  if (!message.expectsReply || message.replyWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined || message.status === "dropped" || message.status === "failed") return;
+  const due = message.replyDueAt ? Date.parse(message.replyDueAt) : Date.parse(message.replyAlertedAt ?? message.createdAt) + message.replyWithinMs;
+  return Number.isFinite(due) ? due : undefined;
+}
+
+export function watchdogRequests(messages: Iterable<MessageRecord>): MessageRecord[] {
+  const latestLegacy = new Map<string, MessageRecord>();
+  const current: MessageRecord[] = [];
+  for (const message of messages) {
+    if (message.legacyWatchdog) latestLegacy.set(JSON.stringify([message.fromAgentId, message.toAgentId]), message);
+    else current.push(message);
+  }
+  return [...current, ...latestLegacy.values()];
+}
+
 interface ActiveWatchdog {
   handle: unknown;
 }
@@ -30,13 +47,8 @@ export class MessageDeadlineWatchdog {
   /** Arm the request's watchdog when it explicitly expects a reply. */
   arm(message: MessageRecord): void {
     this.disarm(message.messageId);
-    if (!message.expectsReply || message.replyWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined) return;
-    if (message.status === "dropped" || message.status === "failed") return;
-    // Records from the previous one-shot implementation may have an alert
-    // timestamp but no next deadline; resume them one full period after it.
-    const dueBase = message.replyDueAt ?? message.replyAlertedAt ?? message.createdAt;
-    const derivedDue = Date.parse(dueBase) + message.replyWithinMs;
-    const dueAt = Date.parse(message.replyDueAt ?? new Date(derivedDue).toISOString());
+    const dueAt = messageReplyDeadline(message);
+    if (dueAt === undefined) return;
     const delay = Math.max(0, dueAt - this.scheduler.now());
     let handle: unknown;
     handle = this.scheduler.schedule(() => {
@@ -62,14 +74,7 @@ export class MessageDeadlineWatchdog {
    * keep new message-ID requests independent. */
   restore(messages: Iterable<MessageRecord>): void {
     this.dispose();
-    const latestLegacy = new Map<string, MessageRecord>();
-    const current = [] as MessageRecord[];
-    for (const message of messages) {
-      if (message.legacyWatchdog) latestLegacy.set(JSON.stringify([message.fromAgentId, message.toAgentId]), message);
-      else current.push(message);
-    }
-    current.push(...latestLegacy.values());
-    for (const message of current) this.arm(message);
+    for (const message of watchdogRequests(messages)) this.arm(message);
   }
 
   dispose(): void {

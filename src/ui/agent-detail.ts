@@ -1,11 +1,20 @@
 import { existsSync, statSync } from "node:fs";
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { visibleWidth, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { StateCore } from "../core/state.ts";
 import type { AgentReadType, AgentRecord } from "../core/types.ts";
 import { readAgentHistory } from "../native/agent-history.ts";
 import { agentActive, agentClipLine, agentContentLines, agentDisplayText, agentInboundQueue, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
 import { agentHistoryItemComponent } from "./agent-history-view.ts";
+import { AgentViewer } from "./agent-viewer.ts";
+
+/** Navigation and native tool rendering are presentation-only; no runtime controls are exposed. */
+export interface AgentDetailOptions {
+  tui?: TUI;
+  historical?: boolean;
+  openDetail?: (agentId: string) => void;
+  openMessages?: (agentId: string) => void;
+}
 
 type HistoryPage = ReturnType<typeof readAgentHistory>;
 type HistoryItem = HistoryPage["items"][number];
@@ -63,8 +72,15 @@ export class AgentDetail implements Component {
   private readonly timer: ReturnType<typeof setInterval>;
   private refreshDelay?: ReturnType<typeof setTimeout>;
   private disposed = false;
+  private relations?: AgentViewer;
+  private relationOrigin?: { x: number; y: number; width: number; height: number };
+  private relationsFocused = false;
+  private inboundRow = -1;
 
-  constructor(private state: StateCore, private selfId: string, private agentId: string, private theme: Theme, private keys: Pick<KeybindingsManager, "matches" | "getKeys">, private requestRender: () => void, private rows: () => number, private done: () => void) {
+  constructor(private state: StateCore, private selfId: string, private agentId: string, private theme: Theme, private keys: Pick<KeybindingsManager, "matches" | "getKeys">, private requestRender: () => void, private rows: () => number, private done: () => void, private options: AgentDetailOptions = {}) {
+    if (options.openDetail) this.relations = new AgentViewer(state, selfId, options.historical ?? false, theme, keys, requestRender, () => 9,
+      options.openDetail, () => { this.relationsFocused = false; },
+      { compact: true, getTuiMode: () => options.tui?.mode, subscribe: false, scopeId: agentId, openMessages: options.openMessages });
     this.refresh();
     this.unsubscribe = state.subscribe(() => {
       if (this.refreshDelay || this.disposed) return;
@@ -75,18 +91,19 @@ export class AgentDetail implements Component {
     this.timer.unref?.();
   }
 
-  invalidate(): void { this.lineCache.clear(); this.cacheWidth = -1; }
+  invalidate(): void { this.lineCache.clear(); this.cacheWidth = -1; this.relations?.invalidate(); }
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubscribe();
+    this.relations?.dispose();
     clearInterval(this.timer);
     clearTimeout(this.refreshDelay); this.refreshDelay = undefined;
   }
-  close(): void { this.dispose(); this.done(); }
+  close(): void { if (this.disposed) return; this.dispose(); this.done(); }
 
   private read(page: number): HistoryPage {
-    return readAgentHistory(this.state, this.selfId, this.agentId, { types: [...DIALOG_TYPES], limit: PAGE_SIZE, page });
+    return readAgentHistory(this.state, this.selfId, this.agentId, { types: [...DIALOG_TYPES], limit: PAGE_SIZE, page, includeToolDetails: true });
   }
 
   private fileSignature(): string {
@@ -254,7 +271,7 @@ export class AgentDetail implements Component {
     const key = `${this.labelSignature}|${first ? "first|" : ""}${itemKey(item)}${result ? `|${itemKey(result)}` : ""}`;
     let lines = this.lineCache.get(key);
     if (!lines) {
-      lines = agentHistoryItemComponent(item, this.expanded, this.currentLabels, this.theme, first, result).render(this.cacheWidth);
+      lines = agentHistoryItemComponent(item, this.expanded, this.currentLabels, this.theme, first, result, this.options.tui ? { tui: this.options.tui, cwd: this.state.getAgent(this.agentId)?.cwd ?? ".", selfId: this.agentId, agents: this.state.getAgents() } : undefined).render(this.cacheWidth);
       this.lineCache.set(key, lines);
     }
     return lines;
@@ -326,8 +343,29 @@ export class AgentDetail implements Component {
     return out;
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.disposed) return;
+    const origin = this.relationOrigin;
+    if (origin && event.y >= origin.y && event.y < origin.y + origin.height) {
+      return this.relations?.handleMouse({ ...event, x: event.x - origin.x, y: event.y - origin.y, width: origin.width, height: origin.height });
+    }
+    if (event.type === "click" && event.button === "left" && event.y === this.inboundRow) {
+      this.options.openMessages?.(this.agentId);
+      return { handled: true };
+    }
+    if (event.type !== "wheel") return;
+    const delta = event.wheelDelta ?? 0;
+    this.scroll = Math.max(0, this.scroll + delta);
+    if (delta < 0) { this.pinned = false; this.wantOlder = true; }
+    this.requestRender();
+    return { handled: true };
+  }
+
   handleInput(data: string): void {
     if (this.disposed) return;
+    if (data === "\t" && this.relationOrigin) { this.relationsFocused = !this.relationsFocused; this.requestRender(); return; }
+    if (this.relationsFocused && this.relationOrigin) { this.relations?.handleInput(data); this.requestRender(); return; }
+    if (data === "m") { this.options.openMessages?.(this.agentId); return; }
     const match = (key: Parameters<KeybindingsManager["matches"]>[1]) => this.keys.matches(data, key);
     if (match("tui.select.cancel")) { this.close(); return; }
     if (match("tui.select.up")) { this.scroll = Math.max(0, this.scroll - 1); this.pinned = false; this.wantOlder = true; }
@@ -356,7 +394,13 @@ export class AgentDetail implements Component {
     const info = this.infoLines(agent, labels, width);
     // Keep the framed panel (info + separator + body + two footers) inside the overlay height.
     const maxHeight = Math.max(8, Math.min(40, this.rows() - 8));
-    const bodyH = Math.max(3, maxHeight - info.length - 3);
+    const relations = this.rows() >= 28 ? this.relations?.render(width) ?? [] : [];
+    const relationLines = maxHeight - info.length - 6 >= relations.length ? relations : [];
+    const bodyH = Math.max(3, maxHeight - info.length - 3 - relationLines.length);
+    this.inboundRow = info.findIndex((line) => agentDisplayText(line).startsWith("Inbound:"));
+    if (this.inboundRow >= 0 && framed) this.inboundRow++;
+    this.relationOrigin = relationLines.length ? { x: framed ? 2 : 0, y: (framed ? 1 : 0) + info.length + 1 + bodyH, width, height: relationLines.length } : undefined;
+    if (!this.relationOrigin) this.relationsFocused = false;
     this.bodyHeight = bodyH;
     // Fill an unfilled viewport, or extend history after an explicit upward key at the top.
     if (this.hasMoreOlder && this.scroll < 4 && (this.wantOlder || this.lastBodyLength < bodyH)) { this.wantOlder = false; this.loadOlder(); }
@@ -381,8 +425,9 @@ export class AgentDetail implements Component {
       ...info,
       this.theme.fg("dim", "─".repeat(Math.min(width, 60))),
       ...Array.from({ length: bodyH }, (_, index) => visible[index] ?? ""),
-      this.theme.fg("dim", status),
-      this.theme.fg("dim", `${hint("tui.select.up")}/${hint("tui.select.down")} scroll · ${hint("tui.select.pageUp")}/${hint("tui.select.pageDown")} page · ${hint("tui.altScreen.bottom")} latest · e details · r refresh · ${hint("tui.select.cancel")} back`),
+      ...relationLines,
+      this.theme.fg("dim", `${status}${this.relationOrigin ? this.relationsFocused ? " · [Agents] Tab conversation" : " · Tab agents" : ""}`),
+      this.theme.fg("dim", `${hint("tui.select.up")}/${hint("tui.select.down")} scroll · ${hint("tui.select.pageUp")}/${hint("tui.select.pageDown")} page · ${hint("tui.altScreen.bottom")} latest · e details · m messages · r refresh · ${hint("tui.select.cancel")} back`),
     ].map((line) => agentClipLine(line, width));
     if (!framed) return lines;
     const edge = (text: string) => this.theme.fg("border", text);

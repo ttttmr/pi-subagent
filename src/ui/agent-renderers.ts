@@ -1,7 +1,8 @@
 import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
-import { Box, type Component } from "@earendil-works/pi-tui";
+import { Box, Container, Text, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
+import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
@@ -161,15 +162,28 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
 
 /** Every session that carries coordination messages renders them the same way. */
 export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
-  registerAgentMessageRenderer(pi);
-  registerDeliveryReceiptRenderer(pi);
-  registerTurnErrorRenderer(pi);
-  registerRuntimeFaultRenderer(pi);
-  registerWatchdogAlertRenderer(pi);
+  type Renderer = Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+  const renderers = new Map<string, Renderer>();
+  const registration: Pick<ExtensionAPI, "registerMessageRenderer"> = { registerMessageRenderer(type, renderer) { renderers.set(type, renderer as Renderer); pi.registerMessageRenderer(type, renderer); } };
+  registerAgentMessageRenderer(registration);
+  registerDeliveryReceiptRenderer(registration);
+  registerTurnErrorRenderer(registration);
+  registerRuntimeFaultRenderer(registration);
+  registerWatchdogAlertRenderer(registration);
+  pi.registerMessageRenderer(AGENT_MESSAGE_BATCH_TYPE, (message, options, theme) => {
+    const container = new Container();
+    for (const member of agentBatchMembers(message)) {
+      if (!member.display) continue;
+      const renderer = renderers.get(member.customType);
+      container.addChild(renderer?.({ ...member, role: "custom", timestamp: message.timestamp }, options, theme)
+        ?? new Text(agentDisplayText(member.content), 1, 1));
+    }
+    return container;
+  });
 }
 
 /** Turn-end error notifications share the arrival card frame; identifiers and the reason only. */
-export function registerTurnErrorRenderer(pi: ExtensionAPI): void {
+export function registerTurnErrorRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
   pi.registerMessageRenderer(TURN_ERROR_TYPE, (message, options, theme) => {
     const details = record(message.details);
     const childAgentId = String(details.childAgentId ?? "unknown agent");
@@ -185,7 +199,7 @@ export function registerTurnErrorRenderer(pi: ExtensionAPI): void {
 }
 
 /** Runtime faults share the incoming-arrival card frame while preserving the deterministic code and phase. */
-export function registerRuntimeFaultRenderer(pi: ExtensionAPI): void {
+export function registerRuntimeFaultRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
   pi.registerMessageRenderer(RUNTIME_FAULT_TYPE, (message, options, theme) => {
     const details = record(message.details);
     const childAgentId = String(details.childAgentId ?? "unknown agent");
@@ -202,7 +216,7 @@ export function registerRuntimeFaultRenderer(pi: ExtensionAPI): void {
 }
 
 /** Watchdog alerts share the arrival card frame; they describe a sender-set bound, not a failure. */
-export function registerWatchdogAlertRenderer(pi: ExtensionAPI): void {
+export function registerWatchdogAlertRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
   pi.registerMessageRenderer(WATCHDOG_ALERT_TYPE, (message, options, theme) => {
     const details = record(message.details);
     const childAgentId = String(details.childAgentId ?? "unknown agent");
@@ -218,7 +232,7 @@ export function registerWatchdogAlertRenderer(pi: ExtensionAPI): void {
 }
 
 /** Terminal outcome receipts share the incoming-arrival card frame; identifiers only, never the body. */
-export function registerDeliveryReceiptRenderer(pi: ExtensionAPI): void {
+export function registerDeliveryReceiptRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
   pi.registerMessageRenderer(DELIVERY_RECEIPT_TYPE, (message, options, theme) => {
     const details = record(message.details);
     const outcome = String(details.outcome ?? "delivered");
@@ -241,7 +255,7 @@ export function registerDeliveryReceiptRenderer(pi: ExtensionAPI): void {
 }
 
 /** Actual arrivals only; display changes never inject an additional model message. */
-export function registerAgentMessageRenderer(pi: ExtensionAPI): void {
+export function registerAgentMessageRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
   pi.registerMessageRenderer("pi-subagent-message", (message, options, theme) => {
     const details = record(message.details), content = textParts(message.content);
     const prefix = `[From Agent ${String(details.fromAgentId)}]\n`;

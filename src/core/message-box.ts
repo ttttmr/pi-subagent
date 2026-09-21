@@ -1,8 +1,9 @@
+import { agentBatchPayload, type AgentMessagePayload } from "./message-batch.ts";
 import { MESSAGE_BOX_CAPACITY, MESSAGE_BOX_WINDOW_MS } from "./types.ts";
 
 /** One inbound injection: the pi.sendMessage message plus its delivery mode. */
 export interface BoxedMessage {
-  message: { customType: string; content: string; display: boolean; details?: Record<string, unknown> };
+  message: AgentMessagePayload;
   deliverAs: "steer" | "followUp";
 }
 
@@ -22,14 +23,13 @@ type InjectFn = (
  * Receiver-side last-mile cache. Every inbound message that would be injected into this
  * session is buffered briefly and flushed as one batch, so a burst lands inside a single
  * turn instead of waking the agent once per notification. Senders never see the box:
- * enqueue is the acceptance point, flush is the delivery point.
+ * enqueue is acceptance; only native consumption of the envelope confirms delivery.
  *
  * Flush fires on the first enqueue's window expiry (bounded latency), at capacity, or
  * immediately for a steer — its semantics are "reach the current turn now", so holding
- * it would miss the boundary it was aimed at and the pending batch rides along anyway.
- * Only the last message of a batch carries triggerTurn: idle recipients get exactly one
- * turn for the whole batch; busy recipients queue everything behind the current turn
- * either way.
+ * it would miss the boundary it was aimed at. Different delivery modes never share an
+ * envelope. Every envelope uses triggerTurn:true: false appends to history without
+ * entering the active model context or emitting extension consumption events.
  */
 export class MessageBox {
   private pending: BoxedMessage[] = [];
@@ -44,6 +44,7 @@ export class MessageBox {
     // A disposed box stays sealed: shutdown paths may still see a trailing notification
     // race in, and it must drop instead of re-arming a session that is going away.
     if (this.disposed) return;
+    if (this.pending.length && this.pending[0]!.deliverAs !== item.deliverAs) this.flush();
     this.pending.push(item);
     if (item.deliverAs === "steer" || this.pending.length >= (this.options.capacity ?? MESSAGE_BOX_CAPACITY)) {
       this.flush();
@@ -57,13 +58,9 @@ export class MessageBox {
   flush(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     const batch = this.pending.splice(0);
-    for (let index = 0; index < batch.length; index++) {
-      const item = batch[index]!;
-      // Per-message deliverAs is preserved; only the last item wakes a turn so an idle
-      // recipient sees the whole batch in that one turn.
-      try { this.inject(item.message, { triggerTurn: index === batch.length - 1, deliverAs: item.deliverAs }); }
-      catch { /* injections are best-effort; a failed item does not sink the batch */ }
-    }
+    if (!batch.length) return;
+    try { this.inject(agentBatchPayload(batch.map((item) => item.message)), { triggerTurn: true, deliverAs: batch[0]!.deliverAs }); }
+    catch { /* No acknowledgement on failure; never retry a possibly consumed envelope. */ }
   }
 
   /** Drop pending items without injecting and refuse new ones; for shutdown paths. */

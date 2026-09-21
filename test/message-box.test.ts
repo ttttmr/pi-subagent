@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers, agentDeliveryMessageIds } from "../src/core/message-batch.ts";
 import { MessageBox, type BoxedMessage } from "../src/core/message-box.ts";
 
 const boxed = (deliverAs: "steer" | "followUp", customType = "kind"): BoxedMessage => ({
@@ -8,7 +9,7 @@ const boxed = (deliverAs: "steer" | "followUp", customType = "kind"): BoxedMessa
 });
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("a burst inside the window flushes as one batch and only the last item triggers a turn", async () => {
+test("a burst inside the window becomes one model-visible envelope with one wake",  async () => {
   const calls: { customType: string; triggerTurn: boolean; deliverAs: string }[] = [];
   const box = new MessageBox((message, options) => calls.push({ customType: message.customType, ...options }), { windowMs: 30 });
   box.enqueue(boxed("followUp", "a"));
@@ -17,9 +18,7 @@ test("a burst inside the window flushes as one batch and only the last item trig
   assert.equal(calls.length, 0);
   await sleep(60);
   assert.deepEqual(calls, [
-    { customType: "a", triggerTurn: false, deliverAs: "followUp" },
-    { customType: "b", triggerTurn: false, deliverAs: "followUp" },
-    { customType: "c", triggerTurn: true, deliverAs: "followUp" },
+    { customType: AGENT_MESSAGE_BATCH_TYPE, triggerTurn: true, deliverAs: "followUp" },
   ]);
 });
 
@@ -29,16 +28,16 @@ test("reaching capacity flushes immediately instead of waiting out the window", 
   box.enqueue(boxed("followUp"));
   box.enqueue(boxed("followUp"));
   box.enqueue(boxed("followUp"));
-  assert.deepEqual(calls, ["kind", "kind", "kind"]);
+  assert.deepEqual(calls, [AGENT_MESSAGE_BATCH_TYPE]);
 });
 
-test("a steer flushes immediately and takes the pending batch along, preserving order and modes", () => {
+test("a steer flushes separately without promoting pending followUp messages",  () => {
   const calls: { customType: string; triggerTurn: boolean; deliverAs: string }[] = [];
   const box = new MessageBox((message, options) => calls.push({ customType: message.customType, ...options }), { windowMs: 10_000 });
   box.enqueue(boxed("followUp", "queued"));
   box.enqueue(boxed("steer", "urgent"));
   assert.deepEqual(calls, [
-    { customType: "queued", triggerTurn: false, deliverAs: "followUp" },
+    { customType: "queued", triggerTurn: true, deliverAs: "followUp" },
     { customType: "urgent", triggerTurn: true, deliverAs: "steer" },
   ]);
 });
@@ -53,17 +52,26 @@ test("dispose drops pending items so shutdown paths never inject them", async ()
   assert.equal(calls.length, 0);
 });
 
-test("a throwing injection does not sink the rest of the batch", async () => {
-  const calls: string[] = [];
-  const box = new MessageBox((message) => {
-    if (message.customType === "bad") throw new Error("nope");
-    calls.push(message.customType);
-  }, { windowMs: 20 });
-  box.enqueue(boxed("followUp", "good-1"));
-  box.enqueue(boxed("followUp", "bad"));
-  box.enqueue(boxed("followUp", "good-2"));
-  await sleep(50);
-  assert.deepEqual(calls, ["good-1", "good-2"]);
+test("a failed envelope is not silently retried and does not block later batches", () => {
+  let calls = 0;
+  const box = new MessageBox(() => { if (++calls === 1) throw new Error("injection failed"); }, { capacity: 2 });
+  box.enqueue(boxed("followUp")); box.enqueue(boxed("followUp"));
+  assert.equal(box.size, 0);
+  box.enqueue(boxed("steer"));
+  assert.equal(calls, 2);
+  box.dispose();
+});
+
+test("batch retains member identity, bodies and correlation while receipts cannot create read acknowledgements", () => {
+  const calls: BoxedMessage["message"][] = [];
+  const box = new MessageBox((message) => { calls.push(message); }, { capacity: 3 });
+  for (const messageId of ["one", "two"]) box.enqueue({ deliverAs: "followUp", message: { customType: "pi-subagent-message", content: messageId, display: true, details: { messageId, replyToMessageId: `request-${messageId}`, expectsReply: false } } });
+  box.enqueue({ deliverAs: "followUp", message: { customType: "receipt", content: "receipt", display: true, details: { messageId: "not-an-arrival" } } });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(agentBatchMembers(calls[0]!).map((member) => member.content), ["one", "two", "receipt"]);
+  assert.equal(agentBatchMembers(calls[0]!)[1]!.details!.replyToMessageId, "request-two");
+  assert.deepEqual(agentDeliveryMessageIds(calls[0]!), ["one", "two"]);
+  assert.deepEqual(agentDeliveryMessageIds({ customType: AGENT_MESSAGE_BATCH_TYPE, details: { version: 1, messages: [{ customType: AGENT_MESSAGE_BATCH_TYPE }] } }), []);
 });
 
 test("the window starts at the first item so a mid-window arrival joins the batch, not a new window", async () => {
@@ -74,7 +82,7 @@ test("the window starts at the first item so a mid-window arrival joins the batc
   box.enqueue(boxed("followUp", "second"));
   await sleep(25);
   // At t=50 both are out: a debounced window would have held "first" until t=65.
-  assert.deepEqual(calls, ["first", "second"]);
+  assert.deepEqual(calls, [AGENT_MESSAGE_BATCH_TYPE]);
 });
 
 test("a disposed box stays sealed so a shutdown-racing item drops instead of injecting", async () => {

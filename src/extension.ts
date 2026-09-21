@@ -20,6 +20,7 @@ import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
+import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, parseModel, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
@@ -80,7 +81,8 @@ export class RootRuntime implements AgentRuntime {
     if (waiter) { waiter(true); return; }
     this.emit({ type: "delivered", messageId, observation });
   }
-  recordActivity(activity: import("./core/types.ts").AgentActivity): void { this.emit({ type: "activity", activity, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
+  recordPublicText(delta: string): void { this.emit({ type: "public_text", delta }); }
+  recordActivity(activity: import("./core/types.ts").AgentActivity, toolName?: string): void { this.emit({ type: "activity", activity, toolName, observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
   /** Root turns settle like child turns; the settled event marks the agent idle. */
   recordSettled(): void { this.emit({ type: "settled", observation: { ...this.observation, observedAt: new Date().toISOString() } }); }
   deliverOutcomeReceipt(receipt: OutcomeReceipt): void {
@@ -204,16 +206,18 @@ export default function rootExtension(pi: ExtensionAPI): void {
     } catch (error) { startupError = error; await shutdown().catch(() => {}); throw error; }
   });
   pi.on("before_agent_start", (event) => rootAgentId ? ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }) : undefined);
+  pi.on("message_update", (event) => {
+    if (event.assistantMessageEvent.type === "text_delta") rootRuntime?.recordPublicText(event.assistantMessageEvent.delta);
+  });
   pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
-  pi.on("tool_execution_start", () => rootRuntime?.recordActivity("tool"));
+  pi.on("tool_execution_start", (event) => rootRuntime?.recordActivity("tool", event.toolName));
   pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
   // The settled lifecycle event marks the agent idle.
   pi.on("agent_settled", () => rootRuntime?.recordSettled());
   pi.on("message_end", (event, ctx) => {
     const message = event.message;
-    if (message.role !== "custom" || message.customType !== "pi-subagent-message") return;
-    const details = message.details as { messageId?: string } | undefined;
-    if (details?.messageId) rootRuntime?.recordDelivery(details.messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
+    if (message.role !== "custom") return;
+    for (const messageId of agentDeliveryMessageIds(message)) rootRuntime?.recordDelivery(messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
   pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (default 30min). Ordinary messages and progress reports do not arm a watchdog.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);

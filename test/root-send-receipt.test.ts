@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { agentDeliveryMessageIds, type AgentMessagePayload } from "../src/core/message-batch.ts";
 import { RootRuntime } from "../src/extension.ts";
 import type { AgentRecord, RuntimeLifecycleEvent } from "../src/core/types.ts";
 
@@ -38,6 +39,22 @@ test("root send past the fast-path window returns queued-unread and confirms lat
   // A second late read never re-emits; the manager owns dedup from here.
   runtime.recordDelivery("m1", { observedAt: "later" });
   assert.equal(events.length, 1);
+});
+
+test("root batch confirms each pending send once after the envelope is consumed", async () => {
+  const injected: AgentMessagePayload[] = [];
+  const runtime = new RootRuntime({ sendMessage: (message: AgentMessagePayload) => { injected.push(message); } } as never,
+    { observedAt: "t" }, () => "name", 5, { capacity: 2 });
+  const events: RuntimeLifecycleEvent[] = [];
+  runtime.onLifecycleEvent((event) => events.push(event));
+  try {
+    const results = await Promise.all([runtime.send(fakeAgent(), message("one")), runtime.send(fakeAgent(), message("two"))]);
+    assert.ok(results.every((result) => result.readConfirmed === false));
+    assert.equal(injected.length, 1);
+    assert.equal(events.length, 0);
+    for (let repeat = 0; repeat < 2; repeat++) for (const id of agentDeliveryMessageIds(injected[0]!)) runtime.recordDelivery(id, { observedAt: "read" });
+    assert.deepEqual(events.map((event) => event.type === "delivered" ? event.messageId : event.type), ["one", "two"]);
+  } finally { await runtime.close(); }
 });
 
 test("root outcome receipt wakes the sender with identifiers only", () => {

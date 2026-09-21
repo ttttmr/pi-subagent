@@ -1,5 +1,38 @@
 # Agent TUI 验证
 
+## regular / fullscreen 模式提示
+
+- 本轮 `npm run typecheck` 与全量 276 项测试通过，同时包含取消历史累计数量限制的恢复回归。
+- 模式与滚轮修复新增两项回归，修复前实际 2 项失败，修复后交互测试 15/15 通过。所有列表通过 getter 读取当前模式；滚轮仅命中可见树内容区（包含 Self），标题、底栏与边框不滚动树。
+- Pi 0.86.1 隔离配置、无模型真实终端验证：regular→fullscreen→regular 不重建 widget 即更新提示，fullscreen 标题/底栏滚轮保持 1-5/13，Self 行滚轮变为 2-6/13，点击 Agent 打开详情。证据：`.local/validation/review-current/fixed-ui-*.txt`；红绿与全量日志同目录。
+
+- 共享列表读取实际 `tui.mode`。fullscreen 保留鼠标提示与处理；regular 常驻卡片只提示 `/agents to view all`，不暗示卡片自身可以键盘导航，详情内关系区提示 Tab 与键盘操作，不再展示不可用的点击/滚动提示。
+- 回归覆盖 controller 模式传递、regular 忽略鼠标事件、完整/嵌套列表的键盘 Enter 与 `m`，fullscreen 仍可点击。
+- Pi 0.86.1 regular、110×40、合成数据实机确认 `/agents` 正常打开，方向键与 Enter 可进入详情，常驻卡片与展开列表无鼠标提示。捕获：`.local/validation/interactive-ui/regular-agents.txt`、`regular-keyboard-detail.txt`。
+
+## 单行 Agent 遥测
+
+- 树行显示模型/thinking、当前工具名或公开文本短预览、状态耗时、接收方 Watchdog 最近期限及请求数。紧凑卡片隐藏 filter，展开视图保留；每个 Agent 只占一行。
+- `npm run typecheck` 与全量 264 项测试通过，包含 RPC 公共文本/隐藏推理边界、状态计时、非持久化预览、Watchdog 与窄屏回归测试。末尾分隔符裁剪修正后，单行遥测 4 项测试再次通过。
+- Pi 0.86.1 fullscreen、110×40、合成数据实机确认：紧凑卡片五行、模型/工具/中文预览、计时和 WD、展开 13 行，以及新增遥测后中文队列徽标命中。Message Box 的 Markdown 卡片与 End 到队尾也已实机确认，无模型调用。
+- 捕获位于 `.local/validation/interactive-ui/telemetry-{widget,expanded,message-box,message-box-bottom}.txt`。展开视图捕获中发现预览裁剪留下孤立分隔符，随后已移除裁剪末尾分隔符。
+- 历史视图不展示实时倒计时；旧记录无起始时间时不猜测耗时。工具参数不展示，公开预览仅内存保留最后 256 字符；不是子 TUI 镜像。
+
+## Message Box 展示优化
+
+- 消息改用 Pi 的 Markdown 与消息背景卡片；头部只显示来源和投递方式，移除重复 Delivery 与 accepted 标签。消息 ID、时间和端点 ID 默认隐藏，按 `e` 展开。
+- 队列刷新时按消息 ID 保留当前阅读位置，前面的消息被读走不会让正文跳动。
+- `npm run typecheck` 通过，`npm test` 259/259 通过。新增卡片/Markdown/技术字段切换与阅读位置保留测试；先前真实终端捕获是交互版证据，不作为新卡片布局的实机验收。
+
+## 当前交互版验证
+
+- `npm run typecheck` 通过；`npm test` 257/257 通过。新文件 `test/agent-interactive-ui.test.ts` 有 8 项交互测试；旧的五子级加 more 静态概览测试已由共享组件测试替换。
+- 覆盖常驻/展开共用树、滚动后不被后台刷新拉回、行与队列徽标分开命中、中文列宽、closed/stopped/历史与未注册状态、队列全文/投递方式/自动移除、嵌套详情、Tab/Esc 焦点往返、订阅释放、原生工具与记录 diff、UI-only details 脱敏且不改变 `agent_read` 默认输出。
+- 全量测试第一次在 tmux 中继承了宿主 tmux server 的 `PI_SUBAGENT_*` 环境，使 root 入口按 child 跳过注册。仅在测试进程中清除这些变量后重跑通过，未修改运行时保护或全局环境。
+- 依赖基线 Pi 0.85.1；实际终端验收使用本机 Pi 0.86.1 的 fullscreen 模式、`test/fixtures/tui-preview.ts` 合成数据，无模型调用。`/preview_interactive` 创建 13 行可见树及长队列消息。真实 SGR 鼠标事件验证了常驻树滚动、点击 Worker 直接进入详情、点击中文 Agent 的 `↓1` 直接打开 Message Box；End 可看到队尾 `QUEUE_END` 与消息元数据。`/agents` 展开显示全部 13 行；点击检查 Agent 的详情可见嵌套 Agents 区域，Home/PageDown 可回填并浏览原生 Markdown 与工具卡片。
+- 实机捕获位于忽略目录 `.local/validation/interactive-ui/`：`widget-scrolled.txt`、`widget-click-detail.txt`、`message-box.txt`、`message-box-bottom.txt`、`agents-expanded.txt`、`detail-relations.txt`、`native-tool-card.txt`。全量测试日志为 `tests.log`。
+- 本轮只复用组件，不验证或声称支持第三方 child 插件 UI 镜像。regular 模式不支持鼠标捕获，保留键盘路径；Linux 未验证。
+
 ## 结果
 
 [只读 TUI 计划](../tui-plan.md)已实现。`npm run typecheck` 通过，`npm test` 的 100 项测试全部通过，其中新增 24 项 TUI 测试，原有 76 项协调与原生无模型测试保留。

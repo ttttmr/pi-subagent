@@ -53,7 +53,7 @@ agent_send ─► manager.send
   │       │                                    │ MessageBox.enqueue ◄─ 接受点
   │       │◄── inbound_result(accepted) ──────┤（ack 只证明进了入站管道）
   │       │                                    │ flush：200ms 窗口 / 满 8 条 /
-  │       │                                    │   steer 立即；仅批末 triggerTurn
+  │       │                                    │   steer 独立立即；每批一次 triggerTurn
   │       │                                    │ message_end 钩子（注入进会话=已读）
   │       │◄── delivered ─────────────────────┤
   │       ▼ 等读确认 ≤5s（READ_CONFIRM_TIMEOUT）
@@ -77,10 +77,10 @@ replyWithinMs 到期未收到关联回复 → notifyWatchdogAlert→ watchdog_al
                                    │
                                    ▼
    RootRuntime.box.enqueue ／ bridge 帧 → child box.enqueue
-   → pi.sendMessage（display:true，followUp，批末 triggerTurn）
+   → pi.sendMessage（display:true，同模式批次 envelope，triggerTurn:true）
 ```
 
-通知与来信共用同一个 MessageBox 合批窗口，一阵突发只唤醒接收方一个回合；回执是尽力送达的簿记，不改变投递状态机。
+通知与来信共用 MessageBox 合批窗口，相同 delivery 的突发包装为一条原生消息；回执是尽力送达的簿记，不改变投递状态机。
 
 ### replyWithinMs 计时器生命周期
 
@@ -131,7 +131,9 @@ Message `status`：accepted/delivered/dropped/failed/unknown。
 
 创建记录先写入，再启动并验证实际 model/name；Pi clamp 后的实际 thinking 会回写记录。无初始 message 不触发模型；有初始消息按普通 send 投递。`agent_config` 只允许严格祖先修改后代：open 通过 RPC 回读，stopped 只更新注册表，均不启动模型回合。
 
-接收方最后一公里按会话合批（`core/message-box.ts`）：所有要注入本会话上下文的消息先进缓存窗，窗口从批内第一条起算（非 debounce，延迟有界），一批在一次 flush 中按序注入、只有最后一条带 triggerTurn，因此空闲接收方用同一个回合读到整批突发；满容量或 steer 立即 flush（steer 语义就是立刻到达当前回合，顺带带出已缓存消息）；单条注入失败不拖垮批内其它条目。关闭路径 dispose 后残余与后续到达一并丢弃。发送方不可见合批：ack/delivered 语义不变。
+接收方最后一公里按会话合批（`core/message-box.ts`）：缓存窗口从第一条起算（非 debounce，延迟有界），满容量立即 flush。同一 delivery 的多条消息包装成一个 `pi-subagent-message-batch`，单条保留原格式，每次原生注入都设置 `triggerTurn:true`。批次正文保留每条消息的发送者、ID、回复关联与原文，details 保存独立 payload。不同 delivery 在入队时分批；steer 立即注入自己的批次，不把已有 followUp 提升成 steer。原生 `message_end` 消费批次后才逐条确认，注册表、Watchdog 与回复关联仍以原 message ID 为单位；UI 分别渲染原卡片，历史读取不重复注册表来信。注入失败不确认、不自动重试可能已消费的批次。关闭路径 dispose 后残余与后续到达一并丢弃。
+
+禁止用前几条 `triggerTurn:false`、仅最后一条 true 模拟批次：Pi 会把 false 消息追加到历史而非当前执行上下文，且不经过扩展消费事件。历史存在不代表当前模型已收到。旧遗留记录不自动重发或伪造 delivered，避免其在后续回合进入上下文后重复消费。
 
 send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退，关闭/退出造成的 dropped 不会被晚到 delivered 事件复活。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted/unknown 且无 readAt 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 

@@ -91,6 +91,9 @@ export interface AgentRecord {
   profile?: AgentProfileSnapshot;
   state: AgentState;
   activity: AgentActivity;
+  /** Start of the current lifecycle/activity observation, not the last metadata write. */
+  activitySince?: string;
+  currentTool?: string;
   stopReason?: StopReason;
   /** Reason of the most recent settled turn that ended with a model/provider error. */
   lastTurnError?: { error: string; observedAt: string };
@@ -189,9 +192,10 @@ export interface WatchdogAlertReceipt {
 }
 
 export type RuntimeLifecycleEvent =
+  | { type: "public_text"; delta: string }
   | { type: "exit"; reason: StopReason; observation: RuntimeObservation; diagnostics?: RuntimeExitDiagnostics }
   | { type: "delivered"; messageId: string; observation: RuntimeObservation }
-  | { type: "activity"; activity: AgentActivity; observation: RuntimeObservation }
+  | { type: "activity"; activity: AgentActivity; toolName?: string; observation: RuntimeObservation }
   | { type: "settled"; observation: RuntimeObservation }
   | { type: "turn_error"; error: string; observation: RuntimeObservation }
   | { type: "runtime_fault"; fault: RuntimeFault; observation: RuntimeObservation };
