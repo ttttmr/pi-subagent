@@ -1,6 +1,6 @@
 # 跨会话 Agent fork
 
-状态：已实现；类型检查、300 个确定性/native 无模型测试通过；独立复核发现的 compaction 保留工具调用边界问题已修复并通过回归。尚未提交。
+状态：已实现并提交；核心提交为 `3066f70`，GPT-6-Luna 实际验收通过。确定性/native 无模型测试 300/300 通过，独立复核发现的 compaction 保留工具调用边界问题已修复并通过回归。
 
 ## 已确认约定
 
@@ -30,6 +30,7 @@
 - 本轮进一步收紧 fork 查找：legacy registry 只流式读取 root session 的状态 entries，单行上限 1 MiB；磁盘 registry 路径必须是搜索目录中已枚举的 `.jsonl`，当前内存 Agent 记录仍保留自定义路径语义；畸形 `parentSession` 不再被当作 root。补充并通过过长行恢复、child/malformed-root 隔离、陈旧路径与歧义优先级、时间戳名与自定义名重复 ID、未完整 header 等测试。复核确认未发现其他具体安全问题。当前验证：`test/fork-session.test.ts` 18/18、`npm run typecheck`、`npm test` 300/300、`git diff --check` 均通过。
 - `PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:fork`：真实模型验收通过，四个参与者均核验为 `openai-codex/gpt-5.6-luna / high`，无模型回退。旧 root/source 退出后，新 root 通过完整旧 ID 创建 fork；新任务未提供随机 finding，fork 从继承历史准确回忆，并向新 parent 报告正确的新 self/parent。历史 body 字节前缀、源文件不变、新树 registry 隔离、全部进程退出均通过。证据：`.local/implementation/actual-fork-2026-09-22T10-12-20.265Z/{result,events}.json`。不声明 provider 缓存命中。
 - 追加 harness 只读复核后，补强源报告精确匹配/不泄露 finding、fork 恰好一次汇报、新连接及新进程 generation 断言；再次真实 Luna/high 验收通过。最新证据：`.local/implementation/actual-fork-2026-09-22T10-21-28.277Z/{result,events}.json`。
+- 2026-09-23 使用 `openai-codex/gpt-6-luna` / high 重跑 `PI_SUBAGENT_RUN_ACTUAL=1 npm run validate:fork`：PASS。真实 source root/child 退出后，fork root 通过完整旧 ID 创建新 child；child 准确报告历史随机 finding 与当前 self/parent ID，源文件保持不变、继承历史字节前缀相同、新树不注册旧 Agent，所有进程均退出。证据：`.local/implementation/actual-fork-2026-09-23T04-54-50.575Z/{result,events}.json`。
 - 首轮真实测试因测试 root 继承当前 Agent 环境导致工具未加载而失败；测试脚本已隔离 root 的 `PI_SUBAGENT_*` 身份环境后重跑通过，未改动产品逻辑。
 - 共享 history skill 已更新，维护测试 14/14 通过；`maintenance/manage.py sync` 因既有 checkout 落后远端及无关工作区差异阻塞，未修改这些无关内容。
 

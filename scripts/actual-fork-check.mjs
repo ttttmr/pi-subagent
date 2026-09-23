@@ -11,7 +11,7 @@ if (process.env.PI_SUBAGENT_RUN_ACTUAL !== "1") {
   console.log("SKIP: set PI_SUBAGENT_RUN_ACTUAL=1 for real Luna/high fork validation");
   process.exit(0);
 }
-const model = { provider: "openai-codex", id: "gpt-5.6-luna" };
+const model = { provider: "openai-codex", id: "gpt-6-luna" };
 const repoDir = process.cwd();
 const dir = join(repoDir, ".local/implementation", `actual-fork-${new Date().toISOString().replaceAll(":", "-")}`);
 await mkdir(dir, { recursive: true });
