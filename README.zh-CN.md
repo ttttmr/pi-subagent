@@ -33,7 +33,7 @@ pi --extension . \
 
 | 工具 | 行为 |
 | --- | --- |
-| `agent_create({name,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})` | name 必填，不要求唯一；省略 `cwd` 继承调用者的工作目录；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照；之后只能由祖先通过 `agent_config` 修改。对初始消息设置 `expectsReply` 才会要求关联结果；`replyWithinMs` 缺省为 30 分钟。 |
+| `agent_create({name,forkId?,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})` | name 必填，不要求唯一；省略 `cwd` 继承调用者的工作目录；原生 session 名设为 `subagent: <name>`，注册表仍保存纯名。同一个 profile 可创建多个不同 name 的 Agent。省略 message 创建空闲 Agent、不调用模型。可选 profile 提供模型、思考强度与系统提示；显式 model/thinking 覆盖 profile，message 是初始任务消息、不覆盖 profile 提示。模型/思考强度在创建时继承调用者快照；之后只能由祖先通过 `agent_config` 修改。对初始消息设置 `expectsReply` 才会要求关联结果；`replyWithinMs` 缺省为 30 分钟。 |
 | `agent_profiles({name?})` | 只读列出 Pi 的 `.pi/agents` 与 `.agents/agents` 目录中发现 profile 的元信息：name、description、model、thinking。把列出的 name 作为 `agent_create` 的 `profile`，或作为 `name` 读取该 profile 当前的磁盘定义（含 prompt 与 path） |
 | `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})` | 工作、问题、回复、报告都用普通消息。`steer` 在接收方下一个安全边界送达；默认 `followUp` 等接收方整个回合结束，长回合会无限期推迟它。设置 `expectsReply` 后按消息创建独立 Watchdog；`replyWithinMs` 为 1 分钟–24 小时，缺省 30 分钟。进度报告不带 `replyToMessageId`；最终回复带上请求的 `messageId`，只解除对应请求。上下行方向都适用；Watchdog 只告警和自动续期，不中断或杀死接收方。 |
 | `agent_read({agentId,types?,limit?,page?,order?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。排序与翻页独立：`order` 排序合并时间线（默认 newest，页 1 从最新活动开始；oldest 按时间正序），`page` 在该序列上翻页；重新读页 1 即可看到新增条目（含投递状态更新）。注入的 delivery receipt、turn error、runtime fault、watchdog 告警以 `event` 条目出现 |
@@ -46,7 +46,7 @@ pi --extension . \
 
 生命周期 `starting/open/closing/stopped/closed/unknown` 与活动 `idle/generating/tool/compacting/retrying/unknown` 分开。**idle 不代表工作成功**，普通 assistant 答案可用 read 读取。设置 `expectsReply` 的消息会在任意方向创建独立回复 Watchdog；不带 `replyToMessageId` 的进度消息不会解除它，最终报告带上请求 ID 才会完成对应请求。超时只向发送方推送告警并自动更新 `replyDueAt`，不改变生命周期、不操作进程。设了 profile 的 Agent，`agent_list` 与默认 `agent_status` 只显示 profile 名；`agent_status` 加 `detail` 返回创建时冻结的快照，它可能与 `agent_profiles` 读到的当前 profile 文件不同。
 
-身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`；设置 profile 时追加第三行 `Agent Profile: <name>`。只包含这些标识，消息正文保持原样。root 每回合在 `before_agent_start` 追加身份；child 启动时通过 `--append-system-prompt <file>` 先注入身份信息和引导读取 bundled `agent-coordination` Skill 的简短提示，再注入可选的 profile 名称与 prompt，因为消息触发的回合不会触发 `before_agent_start`。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。
+身份提示统一为英文两行 `Your Agent ID: <id>`、`Parent Agent ID: <id or null>`；设置 profile 时追加第三行 `Agent Profile: <name>`。只包含这些标识，消息正文保持原样。root 每回合在 `before_agent_start` 追加身份；全新 child 启动时通过 `--append-system-prompt <file>` 先注入身份信息和引导读取 bundled `agent-coordination` Skill 的简短提示，再注入可选的 profile 名称与 prompt，因为消息触发的回合不会触发 `before_agent_start`。可见来信是 `[From Agent <sender-id>]` 加正文；sender 由认证运行时确定，不由模型填写。Message ID、投递状态等保留在结构化收据/查询中。通过 `forkId` 创建的 child 仅在追加的 fork 消息中获取新身份，不在启动时的 system 附加内容中重复注入；Pi 正常的 prompt/tool 更新仍以追加方式进行。
 
 ## Agent profile
 
@@ -88,16 +88,30 @@ Pi fullscreen 模式（`pi --tui-mode fullscreen`）下，鼠标放在卡片上�
 
 对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](docs/validation/tui.md)。
 
+## 跨会话 fork
+
+通过 `agent-history` skill 读取历史 session 时，可从 root registry 发现其子 Agent ID 和 session 路径。已有成果够用就直接阅读；需要继续推理时创建自己的 child：
+
+```ts
+agent_create({ name: "继续调查", forkId: "历史-agent-完整-id", message: "基于已有发现验证剩余问题。" })
+```
+
+`forkId` 接受完整 Agent ID 或原生 Pi session ID，来源不限当前项目或树。在当前 session 目录及 Pi session 存储中查找（遵循 `PI_CODING_AGENT_DIR`）：Pi 时间戳文件名用于按 ID 定位，并校验匹配文件的 header；非标准文件名回退到 header 扫描。旧 Agent ID 通过 registry 路径解析，但目标 `.jsonl` 必须位于上述搜索目录内。发现冲突时会报错；这些位置之外的文件无法仅凭 ID 发现。文件名快路径依赖 Pi 的时间戳/ID 命名约定，因此复制或改名后仍呈时间戳格式、但 header ID 与文件名后缀不一致的文件可能不会参与歧义检查。
+
+新 child 使用新 Agent/session ID，父节点是当前调用者；header 关联新父节点，`agent_status` 的 `fork` 字段保留来源 ID、session 路径和 leaf。继承的消息、system message、分支和压缩 checkpoint 均不改写；仅在历史之后、新任务之前追加一条 `pi-subagent-fork` 身份变更说明，包含新的 `Your Agent ID` 和 `Parent Agent ID`。旧消息不是待执行任务或待回复请求；旧队列、watchdog、进程和后代控制权不继承。其他创建参数沿用原有语义，省略 `message` 不启动模型回合。
+
+fork 快照已持久化的历史，不唤醒或修改来源。遇到未写完整的 JSONL 或未配对工具调用时报错，可在来源到达安全边界后重试。要求原生 v3 session，不自动迁移源文件。不回滚共享文件，也不保证 provider 缓存命中。这与原生 `/fork` 打开旧树只读视图不同。
+
 ## 恢复与边界
 
-用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。fork 是历史只读视图，不接管原树。
+用 Pi 原生会话选择器重新打开原 root session。恢复/list 不启动 child；向 stopped 目标发新消息才逐层懒唤醒必要祖先及目标，沿用原 ID/session/config，祖先没有额外模型回合。closed 不可通过 send 自动复活，unknown 不允许重复 spawn。原生 Pi session fork 是历史只读视图，不接管原树；`agent_create({ forkId })` 则在调用者树中创建独立的新 child。
 
 - 消息状态：`accepted` = 已发送入队、未读（唯一非终态）；`delivered` = 接收方会话已 flush（读取确认）；`dropped` = 接收方在读之前结束（close/exit）；`failed` = 硬失败（传输/拒绝）；`unknown` = 重启恢复或无法判定。send 最多等待 ~5s：窗口内读到返回 `delivered`，否则返回 `accepted`；硬失败 `failed` 同样内联返回。之后只有 `delivered` / `dropped` 会通过一条会唤醒发送方的投递回执系统消息送达（message id + 发送方 → 接收方 + outcome，不含正文）。只有 `unknown` 不自动重放，必须 inspect。
 - 接收方将相同 delivery 的消息合并为一条原生批次消息，统一 `triggerTurn:true`。每条保留发送者、message ID 与回复关联；原生消费后逐条确认，UI 仍展示独立卡片。steer 立即单独注入，不提升已缓存的 followUp。仅写入历史不算投递；旧遗留未确认消息不自动重发或伪造已读。
 - 每个 child 就是 Pi 原生 session：id 与 `<timestamp>_<sessionId>.jsonl` 文件名都由 Pi 分配，位于 root session 目录；child `agentId` 就是这个 session id。header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下，原生 session 名为 `subagent: <name>`。这意味着子会话会出现在 session picker 与 `pi -c` 中；直接打开子会话是只读的——root 入口检测到 `parentSession` 就不会接管该 session。若子会话文件被删除后又被裸 append 重建（无 header），启动会以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。改动前创建的子会话保留它当时的 Pi session id 与旧路径；记录的 session 路径才是权威，因此 session id 不同不会阻止恢复，旧 child 仍可启动。启动时生成的 `<child>.system.md` 在旁边；注册表仍是 root 原生 custom entries，owner 标记在 root session 文件旁。
 - 唯一注册表是 root Pi 原生 custom entries；每个 child 用自己的 Pi 原生 session，不建第二数据库/关系日志。旧 v1 只读投影 Agent/Message；Task 历史不执行、不转成新消息，不迁移改写旧文件。
 - 任何父进程退出都要求全部后代退出。使用 core close、native RPC disconnect 与 child 自身 watchdog，无 reaper/guardian/daemon。严格生命周期测试失败就停止报告，不手动补杀冒充通过。
-- 子进程是与父同权的完整 Pi 会话：按同样的项目信任规则加载全部扩展、skills、prompt 模板、主题和项目上下文，并叠加受控 child 扩展与 bundled Skill；不复制父对话。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
+- 子进程是与父同权的完整 Pi 会话：按同样的项目信任规则加载全部扩展、skills、prompt 模板、主题和项目上下文，并叠加受控 child 扩展与 bundled Skill；除非通过 `forkId` 显式指定，否则不复制父对话。这不是文件系统或权限沙箱，子 Agent 仍具有宿主用户权限。
 - 读取排除 hidden reasoning、原始 RPC/认证数据与 token stream；可见工具输出仍可能包含使用者自己打印的敏感文本，不能当作通用脱敏器。单页最多 100 条并截断内容；目前仍整文件读取原生历史。
 - Agent 和 Message 不设历史累计数量上限，已关闭 Agent 与旧消息不会阻止新增或恢复，也不自动删除历史。输入大小校验和查询分页保留；历史量很大时，内存占用及恢复/读取耗时仍会增长。
 - child 工具的 AbortSignal 只取消本地桥接等待，不撤销 root 已接受的操作。先查询收据/历史，不盲目重试。

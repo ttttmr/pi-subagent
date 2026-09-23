@@ -13,7 +13,11 @@ Use the runtime-provided own and parent Agent IDs; never infer them from names. 
 
 Messages can travel between ancestors and descendants, not siblings. A sender is not necessarily your direct parent, and receiving a message never changes your parent. **Reply to the sender of the request you are answering.** Use your parent as the default recipient only for unsolicited reports. If your parent is `null`, deliver those reports to the user.
 
-A child does not inherit the parent's conversation. Include the context needed to understand a message. Model and thinking resolve at creation from explicit values, then compatible profile values, then the caller's configuration. This is a snapshot, not ongoing synchronization; a strict ancestor can later change it with `agent_config`.
+A normal child starts fresh, without the parent's conversation. With `forkId`, it inherits a snapshot of the specified accessible historical Agent/Pi session, even from another session tree, but receives a new identity under the current caller. Use the `agent-history` skill to discover complete historical IDs and source paths; `agent_read` and `agent_list` do not gain cross-session access.
+
+On a fork, the runtime appends an identity transition after the inherited history and before any initial task. Its `Your Agent ID` and `Parent Agent ID` override historical identity instructions. Old messages are context, not pending requests or reply obligations; old descendants are not the new Agent's descendants. No old queues, watchdogs, connections, or subtree control are restored. If uncertain, use `agent_list` for current relationships.
+
+Include the context needed to understand a new message. Model and thinking still resolve at creation from explicit values, then compatible profile values, then the caller's configuration—not the fork source. This is a snapshot, not ongoing synchronization; a strict ancestor can later change it with `agent_config`.
 
 ## Communication
 
@@ -57,7 +61,7 @@ After creating a child or sending a message, continue independent work or end yo
 
 ## Lifecycle and configuration
 
-- `agent_create` creates a named child; omit `message` to start idle without a model call. An omitted `cwd` inherits the caller's working directory.
+- `agent_create` creates a named child; optional `forkId` selects persisted source history, not an old process to resume. Omit `message` to start idle without a model call, including on forks. An omitted `cwd` inherits the caller's working directory. Forking neither interrupts the source nor rolls back shared files.
 - `open` + `idle` means not currently generating, not business completion. Activity may be `generating`, `tool`, `compacting` or `retrying`.
 - Sending to a confirmed `stopped` Agent lazily wakes it and any necessary stopped ancestors, retaining IDs, sessions and configuration. It can take longer than the send's read-confirmation window.
 - `agent_interrupt` pauses a descendant's current turn but retains its session, descendants and queued input. Queued messages may still run; it is not queue cancellation. A drain can outlast the control timeout and return `PI_SUBAGENT_ABORT_PENDING`; inspect status rather than assuming refusal.
@@ -69,7 +73,7 @@ Parent loss stops descendants. Interrupting or closing does not roll back side e
 
 ## Observation and exceptions
 
-Use `agent_status` for execution state and `pendingInbound`, `agent_list` for relationships, and `agent_read` for visible history. These are snapshots, not completion oracles. Ancestor private conversations cannot be read; parent status exposes only compact metadata.
+Use `agent_status` for execution state and `pendingInbound`, `agent_list` for relationships, and `agent_read` for visible history. These are snapshots, not completion oracles. `agent_read` cannot read ancestor private conversations; parent status exposes only compact metadata.
 
 - **Watchdog alert:** no correlated reply arrived before the timeout, whether unread or read but unanswered. Alerts renew the same per-message Watchdog. They never change delivery status, interrupt or kill the recipient.
 - **Turn-error message:** a descendant's settled turn ended with a model/provider error. Its session and history remain; inspect the error before deciding whether to ask it to continue.
@@ -81,7 +85,7 @@ Session files are runtime-owned. Refer to Agents by ID through these tools; do n
 
 ## Tool reference
 
-- `agent_create({name,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt.
+- `agent_create({name,forkId?,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. `forkId` is a complete historical Agent/Pi session ID, not a name or file path. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt.
 - `agent_profiles({name?})`: list optional profiles from Pi's `.pi/agents` and `.agents/agents` directories, or read a named definition. Use when a reusable configuration is relevant. It reads the current file; `agent_status({detail:true})` exposes an Agent's frozen creation-time profile snapshot instead.
 - `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send to an ancestor or descendant, using the communication rules above.
 - `agent_read({agentId,types?,limit?,page?,order?})`: read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Newest first by default; page 1 is the latest activity, `oldest` reverses the order. Every read is fresh, so new entries can shift page boundaries. Receipts and fault/watchdog notices are `event` items; hidden reasoning is excluded.

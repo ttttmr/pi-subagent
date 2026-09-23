@@ -8,11 +8,12 @@ import { BridgeServer } from "./bridge/server.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError, agentActionView } from "./core/state.ts";
-import type { AgentRuntime, AgentRecord, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
+import type { AgentRuntime, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
 import { createChildSessionFile } from "./native/child-session.ts";
+import { createForkedChildSession, resolveAgentForkSession } from "./native/fork-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
@@ -220,10 +221,10 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (message.role !== "custom") return;
     for (const messageId of agentDeliveryMessageIds(message)) rootRuntime?.recordDelivery(messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (default 30min). Ordinary messages and progress reports do not arm a watchdog.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (default 30min). Ordinary messages and progress reports do not arm a watchdog.", parameters: AgentCreateParameters, execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     return textResult(await createChild(current, ctx, rootAgentId, {
-      name: params.name, cwd: params.cwd, profile: params.profile,
+      name: params.name, forkId: params.forkId, cwd: params.cwd, profile: params.profile,
       ...(params.thinking ? { thinkingLevel: params.thinking } : {}),
       ...(params.model ? { model: parseModel(params.model) } : {}),
     }, params.message, profileCatalog, modelConfig(ctx.model), ctx.thinkingLevel, params.expectsReply, params.replyWithinMs));
@@ -267,12 +268,19 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
   // Omitted cwd inherits the creating agent's own working directory.
   const cwd = config.cwd ?? parent?.cwd ?? ctx.cwd;
   // Pi owns the child session id and file name; the agent id is that same session id.
-  const session = createChildSessionFile({ cwd, sessionDir: ctx.sessionManager.getSessionDir(), ...(parent?.childSessionFile ? { parentSession: parent.childSessionFile } : {}) });
+  if (!parent) throw new StateError("PARENT_REQUIRED", "creating Agent must exist");
+  const sessionDir = ctx.sessionManager.getSessionDir();
+  const session: { sessionId: string; sessionFile: string; fork?: AgentForkSource } = config.forkId === undefined
+    ? createChildSessionFile({ cwd, sessionDir, parentSession: parent.childSessionFile })
+    : await createForkedChildSession({ forkId: config.forkId,
+      sourceFile: await resolveAgentForkSession(config.forkId, { sessionDir, agents: current.state.getAgents() }),
+      cwd, sessionDir, parentSession: parent.childSessionFile, parentAgentId });
   let created: { agent: AgentRecord; observation: RuntimeObservation };
   try {
     created = await current.create({
       agentId: session.sessionId, name, cwd, parentAgentId,
       childSessionFile: session.sessionFile,
+      ...(session.fork ? { fork: session.fork } : {}),
       ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(profile ? { profile: { name: profile.name, ...(profile.prompt ? { prompt: profile.prompt } : {}) } } : {}),
     });

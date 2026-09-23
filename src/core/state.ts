@@ -92,6 +92,9 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
   const runtimeFault = objectRecord(item.lastRuntimeFault);
   if (item.lastRuntimeFault !== undefined && (!runtimeFault || !validText(runtimeFault.code, 256) || !["process", "protocol", "transport", "control", "persistence"].includes(String(runtimeFault.phase)) || !validText(runtimeFault.message) || !validText(runtimeFault.observedAt))) return;
   if (item.closedAt !== undefined && !validText(item.closedAt)) return;
+  const fork = objectRecord(item.fork);
+  if (item.fork !== undefined && (!fork || !validText(fork.agentId, 256) || !validText(fork.sessionFile) ||
+    (fork.entryId !== undefined && !validText(fork.entryId, 256)))) return;
   const profileItem = objectRecord(item.profile);
   if (item.profile !== undefined && (!profileItem || !validText(profileItem.name, AGENT_PROFILE_NAME_MAX) ||
     (profileItem.prompt !== undefined && !validText(profileItem.prompt, AGENT_PROFILE_PROMPT_MAX)))) return;
@@ -104,6 +107,7 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
     model: model ? { provider: model.provider as string, id: model.id as string } : undefined,
     thinkingLevel: item.thinkingLevel as string | undefined,
     ...(profile ? { profile } : {}),
+    ...(fork ? { fork: { agentId: fork.agentId as string, sessionFile: fork.sessionFile as string, ...(fork.entryId === undefined ? {} : { entryId: fork.entryId as string }) } } : {}),
     state: state as AgentRecord["state"], activity: activity as AgentActivity,
     activitySince: validText(item.activitySince) && Number.isFinite(Date.parse(item.activitySince)) ? item.activitySince : undefined,
     currentTool: validText(item.currentTool, 128) ? item.currentTool : undefined,

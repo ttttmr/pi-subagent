@@ -26,6 +26,20 @@ test("child without a profile still receives fixed runtime guidance", () => {
   ]);
 });
 
+test("fork identity stays in its transition message while profile configuration is retained", () => {
+  const additions = childSystemPromptAdditions({
+    ...agent,
+    fork: { agentId: "historical", sessionFile: "/tmp/historical.jsonl", entryId: "leaf" },
+    profile: { name: "reviewer", prompt: "Review without editing." },
+  });
+  assert.deepEqual(additions, [
+    "Before proceeding, read the bundled `agent-coordination` Skill and follow its guidance.",
+    "Agent Profile: reviewer",
+    "Review without editing.",
+  ]);
+  assert.doesNotMatch(additions.join("\n"), /Your Agent ID|Parent Agent ID|Root Session ID/);
+});
+
 test("child args append the system prompt file and keep model and thinking", () => {
   const systemPromptFile = childSystemPromptFile(agent.childSessionFile);
   assert.equal(systemPromptFile, "/tmp/a.jsonl.system.md");

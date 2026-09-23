@@ -79,6 +79,13 @@ export interface AgentProfileSnapshot {
   prompt?: string;
 }
 
+/** Immutable fork source; these identifiers grant no authority over the historical tree. */
+export interface AgentForkSource {
+  agentId: string;
+  sessionFile: string;
+  entryId?: string;
+}
+
 /** Persistent identity/configuration; activity is observation, never business success. */
 export interface AgentRecord {
   agentId: string;
@@ -90,6 +97,7 @@ export interface AgentRecord {
   model?: { provider: string; id: string };
   thinkingLevel?: string;
   profile?: AgentProfileSnapshot;
+  fork?: AgentForkSource;
   state: AgentState;
   activity: AgentActivity;
   /** Start of the current lifecycle/activity observation, not the last metadata write. */
@@ -251,6 +259,7 @@ export interface AgentCreateInput {
   model?: { provider: string; id: string };
   thinkingLevel?: string;
   profile?: AgentProfileSnapshot;
+  fork?: AgentForkSource;
 }
 
 /** Strict-descendant configuration request; omitted fields remain unchanged. */

@@ -5,7 +5,7 @@ import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeF
 /** Maximum bridge frame size; business fields are validated separately before routing. */
 export const MAX_BRIDGE_LINE_BYTES = 1024 * 1024;
 
-export type BridgeAgentConfig = { name: string; cwd?: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
+export type BridgeAgentConfig = { name: string; forkId?: string; cwd?: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
@@ -72,7 +72,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
       const validProfile = fields.profile === undefined || (typeof fields.profile === "string" && fields.profile.trim().length > 0 && fields.profile.length <= 256);
       return id("requestId") && id("parentAgentId") && text("message", true) && bool("expectsReply", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true) &&
         typeof fields.name === "string" && fields.name.trim().length > 0 && fields.name.length <= 256 &&
-        validProfile &&
+        validProfile && (fields.forkId === undefined || textValue(fields.forkId, 256)) &&
         (fields.cwd === undefined || (typeof fields.cwd === "string" && fields.cwd.length > 0 && fields.cwd.length <= 4096)) &&
         (fields.thinkingLevel === undefined || ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(fields.thinkingLevel))) &&
         (model === undefined || (model !== null && typeof model === "object" && typeof model.provider === "string" && model.provider.length > 0 && typeof model.id === "string" && model.id.length > 0)) &&

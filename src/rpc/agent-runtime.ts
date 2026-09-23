@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,9 +47,11 @@ export interface AgentRpc {
  * so fixed runtime guidance is appended first, followed by the optional profile
  * prompt, at spawn instead of per turn.
  */
-export function childSystemPromptAdditions(agent: Pick<AgentRecord, "agentId" | "parentAgentId" | "profile">): string[] {
+export function childSystemPromptAdditions(agent: Pick<AgentRecord, "agentId" | "parentAgentId" | "profile" | "fork">): string[] {
   return [
-    agentIdentityText(agent.agentId, agent.parentAgentId),
+    // Fork identity is an appended custom message, never a replacement for the
+    // source's historical system identity (including compaction checkpoints).
+    agent.fork ? undefined : agentIdentityText(agent.agentId, agent.parentAgentId),
     "Before proceeding, read the bundled `agent-coordination` Skill and follow its guidance.",
     agent.profile?.name ? `Agent Profile: ${agent.profile.name}` : undefined,
     agent.profile?.prompt,
@@ -90,6 +92,9 @@ export class NativeProcessRuntime implements AgentRuntime {
   }
   async start(agent: AgentRecord): Promise<RuntimeObservation> {
     if (!this.rpc || this.rpc.exited) {
+      // A fork is a fixed snapshot, not a recipe to reconstruct from a source
+      // that may have changed. Never silently resume it as an empty session.
+      if (agent.fork && !existsSync(agent.childSessionFile)) throw new Error(`PI_SUBAGENT_FORK_SESSION_MISSING: ${agent.childSessionFile}`);
       mkdirSync(dirname(agent.childSessionFile), { recursive: true });
       ensureChildSessionFile({ sessionFile: agent.childSessionFile, sessionId: agent.agentId, cwd: agent.cwd, ...(this.options.parentSessionFile ? { parentSession: this.options.parentSessionFile } : {}) });
       this.connectionId = randomUUID();
@@ -123,8 +128,9 @@ export class NativeProcessRuntime implements AgentRuntime {
       // providers), skills, prompt templates, themes, and context files all
       // load with normal discovery and project-trust rules. The bridge-facing
       // child extension and the bundled coordination skill are forced on top.
-      // Identity and profile are appended at spawn because message-triggered
-      // turns never fire `before_agent_start`.
+      // Fresh-child identity and profile are appended at spawn because message-triggered
+      // turns never fire `before_agent_start`. Forks already have their identity
+      // transition in native history; bridge authentication still uses the new ID.
       const additions = childSystemPromptAdditions(agent);
       let systemPromptFile: string | undefined;
       if (additions.length) {
