@@ -320,7 +320,14 @@ export class NativeProcessRuntime implements AgentRuntime {
     }
   }
   async close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
-    if (!this.rpc) return { exited: true, observedAt: new Date().toISOString() };
+    // A runtime that failed before authenticating still holds a bridge launch reservation
+    // and listener subscriptions; release them even when no RPC process was ever assigned.
+    this.cancelPendingConnection(agent);
+    if (!this.rpc) {
+      this.unsubscribeBridge?.();
+      this.unsubscribeBridge = undefined;
+      return { exited: true, observedAt: new Date().toISOString() };
+    }
     this.expectedClose = true;
     // The graceful shutdown request travels over the data plane; a wedged child
     // still falls through to the stdin EOF fallback inside rpc.close.
@@ -337,6 +344,10 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.reportControlFault(agent, error);
       return { exited: false, observedAt: new Date().toISOString() };
     }
+  }
+  /** Drop an unused launch reservation so a failed spawn does not leak bridge state. */
+  private cancelPendingConnection(agent: AgentRecord): void {
+    if (this.connectionId) this.options.bridge.cancelAgentConnection(agent.agentId, this.connectionId);
   }
   private observation(agent: AgentRecord, observedAt = new Date().toISOString(), sessionFile = agent.childSessionFile): RuntimeObservation {
     return { pid: this.rpc?.pid, connectionId: this.connectionId, sessionFile, model: this.configuration?.model ?? agent.model, thinkingLevel: this.configuration?.thinkingLevel ?? agent.thinkingLevel, observedAt };

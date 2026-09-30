@@ -5,10 +5,18 @@ import { createServer, connect, type Server, type Socket } from "node:net";
 import { createBridgeDecoder, encodeBridgeMessage } from "./protocol.ts";
 import type { BridgeMessage } from "./protocol.ts";
 
+/** Default concurrent-socket ceiling for one BridgeServer; high enough not to gate a normal tree. */
+export const BRIDGE_DEFAULT_MAX_CONNECTIONS = 500;
+/** An unauthenticated socket is destroyed after this long so a stalled peer cannot hold a slot. */
+export const BRIDGE_HELLO_TIMEOUT_MS = 10_000;
+
 export interface BridgeServerOptions {
   path: string;
   token?: string;
+  /** Concurrent-socket ceiling, authenticated and unauthenticated; defaults to 500. */
   maxConnections?: number;
+  /** Time in ms before an unauthenticated socket is destroyed; defaults to 10s. */
+  helloTimeoutMs?: number;
 }
 
 /** Authenticates one expected Agent connection generation per socket. */
@@ -26,6 +34,12 @@ export class BridgeServer {
   private listening = false;
 
   constructor(private readonly options: BridgeServerOptions) {
+    if (options.maxConnections !== undefined && (!Number.isInteger(options.maxConnections) || options.maxConnections < 1)) {
+      throw new Error(`BRIDGE_MAX_CONNECTIONS_INVALID: maxConnections must be a positive integer, got ${options.maxConnections}`);
+    }
+    if (options.helloTimeoutMs !== undefined && (!Number.isInteger(options.helloTimeoutMs) || options.helloTimeoutMs < 1)) {
+      throw new Error(`BRIDGE_HELLO_TIMEOUT_INVALID: helloTimeoutMs must be a positive integer, got ${options.helloTimeoutMs}`);
+    }
     this.token = options.token ?? randomBytes(24).toString("hex");
     this.server = createServer((socket) => this.handleConnection(socket));
   }
@@ -39,6 +53,12 @@ export class BridgeServer {
     const secret = randomBytes(32).toString("hex");
     this.expectedConnections.set(agentId, { connectionId, secret });
     return secret;
+  }
+
+  /** Release a launch reservation for a child that never authenticated (spawn failure or close before connect). */
+  cancelAgentConnection(agentId: string, connectionId: string): void {
+    const expected = this.expectedConnections.get(agentId);
+    if (expected?.connectionId === connectionId) this.expectedConnections.delete(agentId);
   }
 
   getAgentId(socket: Socket): string | undefined { return this.socketAgents.get(socket); }
@@ -113,12 +133,19 @@ export class BridgeServer {
   }
 
   private handleConnection(socket: Socket): void {
-    if (this.sockets.size >= (this.options.maxConnections ?? 16)) {
+    if (this.sockets.size >= (this.options.maxConnections ?? BRIDGE_DEFAULT_MAX_CONNECTIONS)) {
       socket.end(encodeBridgeMessage({ type: "error", code: "BRIDGE_CONNECTION_LIMIT", message: "bridge connection limit reached" }));
+      // A rejected socket is still an accepted connection to Node's server, so it must
+      // fully close or `server.close()` waits on it forever.
+      socket.once("finish", () => socket.destroy());
+      socket.once("error", () => socket.destroy());
       return;
     }
     this.sockets.add(socket);
     let authenticated = false;
+    // A peer that connects but never authenticates must not hold its slot indefinitely.
+    const helloTimeout = setTimeout(() => { if (!authenticated) socket.destroy(); }, this.options.helloTimeoutMs ?? BRIDGE_HELLO_TIMEOUT_MS);
+    const clearHelloTimeout = () => clearTimeout(helloTimeout);
     const decoder = createBridgeDecoder((message) => {
       if (socket.destroyed || socket.writableEnded) return;
       if (!authenticated) {
@@ -128,6 +155,7 @@ export class BridgeServer {
           return;
         }
         authenticated = true;
+        clearHelloTimeout();
         this.expectedConnections.delete(message.agentId);
         this.activeConnections.set(message.agentId, socket);
         this.socketAgents.set(socket, message.agentId);
@@ -139,8 +167,8 @@ export class BridgeServer {
     }, () => socket.destroy());
     socket.on("data", (chunk) => decoder.push(chunk));
     socket.on("end", () => decoder.end());
-    socket.on("close", () => this.removeSocket(socket));
-    socket.on("error", () => this.removeSocket(socket));
+    socket.on("close", () => { clearHelloTimeout(); this.removeSocket(socket); });
+    socket.on("error", () => { clearHelloTimeout(); this.removeSocket(socket); });
   }
 
   private removeSocket(socket: Socket): void {

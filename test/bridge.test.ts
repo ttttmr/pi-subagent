@@ -107,3 +107,79 @@ test("duplicate credentials fail promptly without displacing the authenticated c
     child.close(); duplicate.close(); await server.close(); await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("bridge accepts more than 16 authenticated Agents by default", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bridge-unlimited-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const clients = Array.from({ length: 17 }, (_, index) => {
+    const agentId = `agent-${index}`;
+    const connectionId = `generation-${index}`;
+    return { agentId, client: new BridgeClient(server.path, agentId, server.authorizeAgentConnection(agentId, connectionId), connectionId) };
+  });
+  try {
+    await server.listen();
+    for (const { client } of clients) await client.connect();
+    assert.ok(clients.every(({ agentId }, index) => server.isAgentConnected(agentId, `generation-${index}`)));
+  } finally {
+    for (const { client } of clients) client.close();
+    await server.close(); await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridge enforces an explicitly configured socket limit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bridge-limited-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock"), maxConnections: 1 });
+  const first = new BridgeClient(server.path, "first", server.authorizeAgentConnection("first", "first-1"), "first-1");
+  const second = new BridgeClient(server.path, "second", server.authorizeAgentConnection("second", "second-1"), "second-1");
+  try {
+    await server.listen();
+    await first.connect();
+    await assert.rejects(second.connect(1_000), /BRIDGE_CONNECTION_LIMIT: bridge connection limit reached/);
+    assert.equal(server.isAgentConnected("first", "first-1"), true);
+  } finally {
+    first.close(); second.close(); await server.close(); await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalid bridge limits are rejected instead of silently disabling the cap", () => {
+  for (const invalid of [0, -1, 1.5, Number.NaN]) {
+    assert.throws(() => new BridgeServer({ path: "unused", maxConnections: invalid }), /BRIDGE_MAX_CONNECTIONS_INVALID/);
+    assert.throws(() => new BridgeServer({ path: "unused", helloTimeoutMs: invalid }), /BRIDGE_HELLO_TIMEOUT_INVALID/);
+  }
+});
+
+test("an unauthenticated socket is destroyed after the hello timeout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bridge-hello-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock"), helloTimeoutMs: 50 });
+  const idle = new Socket();
+  try {
+    await server.listen();
+    idle.on("error", () => {});
+    const closed = new Promise<void>((resolve) => idle.once("close", resolve));
+    idle.connect(server.path);
+    await closed;
+    // A lingering half-open socket would make this hang.
+    await server.close();
+  } finally {
+    idle.destroy(); await server.close(); await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancelAgentConnection releases only the matching launch reservation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bridge-cancel-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const releasedSecret = server.authorizeAgentConnection("released", "released-1");
+  server.cancelAgentConnection("released", "released-1");
+  const keptSecret = server.authorizeAgentConnection("kept", "kept-1");
+  server.cancelAgentConnection("kept", "stale-generation");
+  const rejected = new BridgeClient(server.path, "released", releasedSecret, "released-1");
+  const accepted = new BridgeClient(server.path, "kept", keptSecret, "kept-1");
+  try {
+    await server.listen();
+    await assert.rejects(rejected.connect(1_000), /BRIDGE_AUTH_FAILED/);
+    await accepted.connect();
+    assert.equal(server.isAgentConnected("kept", "kept-1"), true);
+  } finally {
+    rejected.close(); accepted.close(); await server.close(); await rm(dir, { recursive: true, force: true });
+  }
+});
