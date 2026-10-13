@@ -152,6 +152,70 @@ test("agent_create gives the child Pi's session id and links its header to the p
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+/** An inherited thinking level only travels with the model it was chosen for. */
+test("agent_create inherits thinking only when the child runs the caller's model", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-subagent-create-thinking-"));
+  const rootSessionFile = join(dir, "root.jsonl");
+  try {
+    const port = new FakeNativeStatePort({ rootSessionId: "root-session" });
+    const manager = new AgentManager(port, { create: () => new IdleRuntime() });
+    manager.registerRoot({ agentId: "root-session", name: "Root", cwd: dir, childSessionFile: rootSessionFile, model: { provider: "anthropic", id: "claude-a" }, thinkingLevel: "xhigh" });
+    const ctx = { cwd: dir, sessionManager: {
+      getSessionDir: () => dir,
+      getSessionId: () => "root-session",
+      getSessionFile: () => rootSessionFile,
+      getEntries: () => port.readEntries(),
+      getHeader: () => null,
+    } } as unknown as ExtensionContext;
+
+    // Same model as the caller: thinking inherits.
+    const same = await createChild(manager, ctx, "root-session", { name: "Same" });
+    assert.equal(manager.state.getAgent(same.agent.agentId)?.thinkingLevel, "xhigh");
+    assert.equal(manager.state.getAgent(same.agent.agentId)?.model?.id, "claude-a");
+
+    // A different explicit model: the caller's thinking level is a preference for
+    // the caller's model, so the child falls back to Pi's default (no --thinking).
+    const other = await createChild(manager, ctx, "root-session", { name: "Other", model: { provider: "openai", id: "gpt-x" } });
+    assert.equal(manager.state.getAgent(other.agent.agentId)?.thinkingLevel, undefined);
+    assert.equal(manager.state.getAgent(other.agent.agentId)?.model?.id, "gpt-x");
+
+    // An explicit thinking level always applies, whatever the model.
+    const explicit = await createChild(manager, ctx, "root-session", { name: "Explicit", model: { provider: "openai", id: "gpt-y" }, thinkingLevel: "low" });
+    assert.equal(manager.state.getAgent(explicit.agent.agentId)?.thinkingLevel, "low");
+
+    // modelFallback wins over the parent record and carries its own thinking.
+    const viaFallback = await createChild(manager, ctx, "root-session", { name: "Fallback" }, undefined, undefined, { provider: "openai", id: "gpt-z" }, "medium");
+    const fallbackRecord = manager.state.getAgent(viaFallback.agent.agentId)!;
+    assert.equal(fallbackRecord.model?.id, "gpt-z");
+    assert.equal(fallbackRecord.thinkingLevel, "medium");
+
+    // A live ctx thinking pairs with the live ctx model: with thinkingFallback set
+    // and no modelFallback, the caller's live model is unknown, so a stale parent
+    // record must not validate the level.
+    const noModel = await createChild(manager, ctx, "root-session", { name: "No model" }, undefined, undefined, undefined, "high");
+    const noModelRecord = manager.state.getAgent(noModel.agent.agentId)!;
+    assert.equal(noModelRecord.model?.id, "claude-a"); // model still falls back to the parent record
+    assert.equal(noModelRecord.thinkingLevel, undefined); // ...but the level cannot be verified against it
+
+    // Bridge-style child path (no fallbacks): a parent record on a different model
+    // still contributes its persisted pair when the child inherits that model.
+    const childPath = await createChild(manager, ctx, other.agent.agentId, { name: "Child path" });
+    const childPathRecord = manager.state.getAgent(childPath.agent.agentId)!;
+    assert.equal(childPathRecord.model?.id, "gpt-x");
+    assert.equal(childPathRecord.thinkingLevel, undefined);
+
+    // model fully unresolved (no source anywhere): no --model/--thinking flags,
+    // the spawned process runs Pi's own default model and thinking.
+    const portBare = new FakeNativeStatePort({ rootSessionId: "bare" });
+    const bareManager = new AgentManager(portBare, { create: () => new IdleRuntime() });
+    bareManager.registerRoot({ agentId: "bare", name: "Bare", cwd: dir, childSessionFile: rootSessionFile });
+    const bare = await createChild(bareManager, ctx, "bare", { name: "Bare child" }, undefined, undefined, undefined, "high");
+    const bareRecord = bareManager.state.getAgent(bare.agent.agentId)!;
+    assert.equal(bareRecord.model, undefined);
+    assert.equal(bareRecord.thinkingLevel, undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 /** When a second process loses the owner race, the tool error names the underlying cause. */
 test("a session that loses the owner race reports the conflict inside SESSION_NOT_STARTED", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-subagent-conflict-"));

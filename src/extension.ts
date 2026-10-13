@@ -221,7 +221,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (message.role !== "custom") return;
     for (const messageId of agentDeliveryMessageIds(message)) rootRuntime?.recordDelivery(messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
   });
-  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (1min–24h, default 30min). Ordinary messages and progress reports do not arm a watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.", parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"), execute: async (_id, params, _signal, _update, ctx) => {
+  pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (1min–24h, default 30min). Ordinary messages and progress reports do not arm a watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.", parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"), execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_create", params as Record<string, unknown>));
     return textResult(await createChild(current, ctx, rootAgentId, {
@@ -269,7 +269,22 @@ export async function createChild(current: AgentManager, ctx: ExtensionContext, 
   if (!name) throw new StateError("AGENT_NAME_REQUIRED", "name is required; a profile never supplies the Agent name");
   if (profile?.prompt && Buffer.byteLength(profile.prompt) > AGENT_PROFILE_PROMPT_MAX) throw new StateError("PROFILE_PROMPT_TOO_LARGE", profile.name);
   const model = config.model ?? profileModel(profile?.model) ?? modelFallback ?? parent?.model;
-  const thinkingLevel = config.thinkingLevel ?? profileThinking(profile?.thinking) ?? thinkingFallback ?? parent?.thinkingLevel;
+  // An explicit thinking level always applies. An inherited one only makes sense
+  // while the child runs the model it was chosen for: thinking levels are
+  // per-model (Pi clamps unsupported values), so when the resolved model differs
+  // from the caller's/parent's, the child gets Pi's default for that model
+  // instead of a thinking level picked for a different model.
+  let thinkingLevel = config.thinkingLevel ?? profileThinking(profile?.thinking);
+  if (thinkingLevel === undefined) {
+    // Inherit only as a pair: a live ctx thinking belongs to the live ctx model,
+    // and a persisted parent pair was written from one observation. Picking a
+    // model from one source and a level from another can re-create the
+    // cross-model mismatch this guard exists to prevent.
+    const source = thinkingFallback !== undefined
+      ? { model: modelFallback, thinking: thinkingFallback }
+      : { model: parent?.model, thinking: parent?.thinkingLevel };
+    if (source.thinking !== undefined && model !== undefined && source.model?.provider === model.provider && source.model.id === model.id) thinkingLevel = source.thinking;
+  }
   // Omitted cwd inherits the creating agent's own working directory.
   const cwd = config.cwd ?? parent?.cwd ?? ctx.cwd;
   // Pi owns the child session id and file name; the agent id is that same session id.

@@ -17,7 +17,7 @@ A normal child starts fresh, without the parent's conversation. With `forkId`, i
 
 On a fork, the runtime appends an identity transition after the inherited history and before any initial task. Its `Your Agent ID` and `Parent Agent ID` override historical identity instructions. Old messages are context, not pending requests or reply obligations; old descendants are not the new Agent's descendants. No old queues, watchdogs, connections, or subtree control are restored. If uncertain, use `agent_list` for current relationships.
 
-Include the context needed to understand a new message. Model and thinking still resolve at creation from explicit values, then compatible profile values, then the caller's configuration—not the fork source. This is a snapshot, not ongoing synchronization; a strict ancestor can later change it with `agent_config`.
+Include the context needed to understand a new message. Model and thinking still resolve at creation from explicit values, then compatible profile values, then the caller's configuration—not the fork source. An inherited thinking level applies only while the child runs the same model it was chosen for; a different model gets Pi's default for that model. This is a snapshot, not ongoing synchronization; a strict ancestor can later change it with `agent_config`.
 
 ## Communication
 
@@ -85,7 +85,7 @@ Session files are runtime-owned. Refer to Agents by ID through these tools; do n
 
 ## Tool reference
 
-- `agent_create({name,forkId?,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. `forkId` is a complete historical Agent/Pi session ID, not a name or file path. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt.
+- `agent_create({name,forkId?,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. `forkId` is a complete historical Agent/Pi session ID, not a name or file path. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt. Without an explicit `thinking`, the caller's level is inherited only when the resolved model matches the caller's; otherwise the child starts at Pi's default for its model.
 - `agent_profiles({name?})`: list optional profiles from Pi's `.pi/agents` and `.agents/agents` directories, or read a named definition. Use when a reusable configuration is relevant. It reads the current file; `agent_status({detail:true})` exposes an Agent's frozen creation-time profile snapshot instead.
 - `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send to an ancestor or descendant, using the communication rules above. If your tool schema requires values for optional fields, pass `null`, `""`, or a blank string to mean omitted — never fabricate an ID. `replyToMessageId` is copied verbatim from the inbound envelope's `Final reply must set replyToMessageId:` line; do not construct one.
 - `agent_read({agentId,types?,limit?,page?,order?})`: read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Newest first by default; page 1 is the latest activity, `oldest` reverses the order. Every read is fresh, so new entries can shift page boundaries. Receipts and fault/watchdog notices are `event` items; hidden reasoning is excluded.
