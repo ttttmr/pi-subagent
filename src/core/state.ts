@@ -337,8 +337,14 @@ export class StateCore {
     let replyTarget: MessageRecord | undefined;
     if (input.replyToMessageId !== undefined) {
       replyTarget = this.messages.get(input.replyToMessageId);
-      if (!replyTarget || replyTarget.fromAgentId !== input.toAgentId || replyTarget.toAgentId !== input.fromAgentId || !replyTarget.expectsReply) {
-        throw new StateError("REPLY_TARGET_INVALID", "replyToMessageId must identify a request from the recipient that expects a reply");
+      if (!replyTarget) {
+        throw new StateError("REPLY_TARGET_NOT_FOUND", `replyToMessageId ${JSON.stringify(input.replyToMessageId)} does not identify any message. To send an ordinary message instead, omit replyToMessageId or pass a blank string (\"\", \" \").`);
+      }
+      if (replyTarget.fromAgentId !== input.toAgentId || replyTarget.toAgentId !== input.fromAgentId) {
+        throw new StateError("REPLY_TARGET_DIRECTION", `replyToMessageId ${JSON.stringify(input.replyToMessageId)} must identify a message sent by the recipient (${input.toAgentId}) to you (${input.fromAgentId}); got ${replyTarget.fromAgentId} → ${replyTarget.toAgentId}. To send an ordinary message instead, omit replyToMessageId or pass a blank string.`);
+      }
+      if (!replyTarget.expectsReply) {
+        throw new StateError("REPLY_TARGET_NOT_EXPECTED", `replyToMessageId ${JSON.stringify(input.replyToMessageId)} identifies a message that did not set expectsReply=true. To send an ordinary message instead, omit replyToMessageId or pass a blank string.`);
       }
     }
     const now = this.clock.now();

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, parseModel, agentMessageText, childSessionName } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
@@ -175,8 +175,9 @@ export default function childExtension(pi: ExtensionAPI): void {
     ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). Set expectsReply to request a correlated reply and create a watchdog; replyWithinMs is the reply timeout (1min–24h, default 30min). Progress reports omit replyToMessageId; a final reply names the request message ID to clear its watchdog.",
+    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). Set expectsReply to request a correlated reply and create a watchdog; replyWithinMs is the reply timeout (1min–24h, default 30min). Progress reports omit replyToMessageId; a final reply names the request message ID to clear its watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
     parameters: AgentSendParameters,
+    prepareArguments: prepareAgentArgs("agent_send"),
     execute: async (_toolCallId, params, signal) => {
       signal?.throwIfAborted();
       if (!bridge) throw new Error("PI_SUBAGENT_BRIDGE_UNAVAILABLE: child bridge is not connected");
@@ -184,7 +185,8 @@ export default function childExtension(pi: ExtensionAPI): void {
       const result = new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => messageResults.set(messageId, resolve));
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        bridge.send({ type: "message", messageId, fromAgentId: agentId, toAgentId: params.agentId, text: params.text, delivery: params.delivery ?? "followUp", ...(params.expectsReply === undefined ? {} : { expectsReply: params.expectsReply }), ...(params.replyToMessageId ? { replyToMessageId: params.replyToMessageId } : {}), ...(params.replyWithinMs === undefined ? {} : { replyWithinMs: params.replyWithinMs }) });
+        const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_send", params as Record<string, unknown>));
+        bridge.send({ type: "message", messageId, fromAgentId: agentId, toAgentId: cleaned.agentId as string, text: cleaned.text as string, delivery: (cleaned.delivery as "steer" | "followUp" | undefined) ?? "followUp", ...(cleaned.expectsReply === undefined ? {} : { expectsReply: cleaned.expectsReply as boolean }), ...(cleaned.replyToMessageId ? { replyToMessageId: cleaned.replyToMessageId as string } : {}), ...(cleaned.replyWithinMs === undefined ? {} : { replyWithinMs: cleaned.replyWithinMs as number }) });
         const outcome = await waitForBridgeResult(Promise.race([
           result,
           new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => { timer = setTimeout(() => resolve({ type: "message_result", messageId, status: "unknown", error: "PI_SUBAGENT_MESSAGE_RESULT_TIMEOUT: message result timed out" }), 30_000); }),
@@ -197,25 +199,35 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (default 30min). Ordinary messages and progress reports do not arm a watchdog.",
-    parameters: AgentCreateParameters,
-    execute: async (_id, params, signal) => request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: params.message, ...(params.expectsReply === undefined ? {} : { expectsReply: params.expectsReply }), ...(params.replyWithinMs === undefined ? {} : { replyWithinMs: params.replyWithinMs }), config: { name: params.name, cwd: params.cwd, profile: params.profile, ...(params.forkId === undefined ? {} : { forkId: params.forkId }), model: params.model ? parseModel(params.model) : undefined, thinkingLevel: params.thinking } }, signal) });
-  pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories; pass name to read one profile's current on-disk definition including its prompt; agent_status detail exposes an agent's frozen creation-time snapshot. Profiles are optional.", parameters: AgentProfilesParameters,
-    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles", ...params }, signal) });
-  pi.registerTool({ ...agentToolRenderers("agent_config", identity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters,
+  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (1min–24h, default 30min). Ordinary messages and progress reports do not arm a watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
+    parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"),
     execute: async (_id, params, signal) => {
-      if (!params.model && params.thinking === undefined) throw new Error("CONFIG_EMPTY: model or thinking is required");
-      return request({ type: "child_action", requestId: randomUUID(), action: "config", agentId: params.agentId, ...(params.model ? { model: parseModel(params.model) } : {}), ...(params.thinking === undefined ? {} : { thinkingLevel: params.thinking }) }, signal);
+      const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_create", params as Record<string, unknown>));
+      return request({ type: "child_create", requestId: randomUUID(), parentAgentId: agentId, message: cleaned.message as string | undefined, ...(cleaned.expectsReply === undefined ? {} : { expectsReply: cleaned.expectsReply as boolean }), ...(cleaned.replyWithinMs === undefined ? {} : { replyWithinMs: cleaned.replyWithinMs as number }), config: { name: cleaned.name as string, cwd: cleaned.cwd as string | undefined, profile: cleaned.profile as string | undefined, ...(cleaned.forkId === undefined ? {} : { forkId: cleaned.forkId as string }), model: cleaned.model ? parseModel(cleaned.model as string) : undefined, thinkingLevel: cleaned.thinking as string | undefined } }, signal);
+    } });
+  pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories; pass name to read one profile's current on-disk definition including its prompt; agent_status detail exposes an agent's frozen creation-time snapshot. Profiles are optional.", parameters: AgentProfilesParameters,
+    prepareArguments: prepareAgentArgs("agent_profiles"),
+    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles", ...normalizeAgentArgs("agent_profiles", params as Record<string, unknown>) }, signal) });
+  pi.registerTool({ ...agentToolRenderers("agent_config", identity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters,
+    prepareArguments: prepareAgentArgs("agent_config"),
+    execute: async (_id, params, signal) => {
+      const cleaned = normalizeAgentArgs("agent_config", params as Record<string, unknown>);
+      const model = cleaned.model as string | undefined, thinking = cleaned.thinking as string | undefined;
+      if (!model && thinking === undefined) throw new Error("CONFIG_EMPTY: model or thinking is required");
+      return request({ type: "child_action", requestId: randomUUID(), action: "config", agentId: params.agentId, ...(model ? { model: parseModel(model) } : {}), ...(thinking === undefined ? {} : { thinkingLevel: thinking }) }, signal);
     } });
   pi.registerTool({ ...agentToolRenderers("agent_read", identity), name: "agent_read", label: "Read Agent", description: "Immediately read native history and message delivery updates for self or a descendant, never an ancestor's private dialog. Ordering (newest first by default, oldest for chronological) and paging are independent; page 1 shows the latest activity. types filters by entry type.", parameters: AgentReadParameters,
-    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...params }, signal) });
+    prepareArguments: prepareAgentArgs("agent_read"),
+    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "read", ...normalizeAgentArgs("agent_read", params as Record<string, unknown>) }, signal) });
   for (const action of ["status", "interrupt", "close", "resume"] as const) {
     const descriptions = { status: "Observe execution, not work success. For self or a descendant, also reports pendingInbound, the messages addressed to it that it has not read yet. A parent target returns compact metadata only. The frozen profile prompt is omitted unless detail is true.", interrupt: "Pause a descendant's current turn; keep its session, children and queued input.", close: "Close a descendant subtree, retaining all history; cancel the caller's completion waits for already-read messages in it.", resume: "Explicitly reopen a closed descendant without a model turn. Reopen closed ancestors first." };
     pi.registerTool({ ...agentToolRenderers(`agent_${action}`, identity), name: `agent_${action}`, label: `Agent ${action}`, description: descriptions[action], parameters: action === "status" ? AgentStatusParameters : AgentIdParameters,
-      execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...params }, signal) });
+      prepareArguments: prepareAgentArgs(`agent_${action}`),
+      execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action, ...normalizeAgentArgs(`agent_${action}`, params as Record<string, unknown>) }, signal) });
   }
   pi.registerTool({ ...agentToolRenderers("agent_list", identity), name: "agent_list", label: "List Agents", description: "List self, immediate parent, and direct children; recursive includes descendants. Agents are ordered by creation time, newest first by default (order: oldest flips it); page pages that sequence. states selects lifecycle states, excludeStates drops them; both filter before paging.", parameters: AgentListParameters,
-    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...params }, signal) });
+    prepareArguments: prepareAgentArgs("agent_list"),
+    execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...normalizeAgentArgs("agent_list", params as Record<string, unknown>) }, signal) });
 
   pi.on("session_shutdown", () => {
     shuttingDown = true;

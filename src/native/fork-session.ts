@@ -90,7 +90,7 @@ function isPathWithin(root: string, path: string): boolean {
 
 /** Resolve a full historical ID across Pi sessions; registry paths support legacy Agent IDs. */
 export async function resolveAgentForkSession(forkId: string, input: { sessionDir: string; agents?: readonly AgentRecord[]; sessionRoots?: readonly string[] }): Promise<string> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(forkId)) throw new StateError("FORK_ID_INVALID", "forkId must be a full Agent or Pi session ID, not a path or prefix");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(forkId)) throw new StateError("FORK_ID_INVALID", `forkId must be a full Agent or Pi session ID, not a path or prefix; got ${JSON.stringify(forkId)}. To create a fresh child instead, omit forkId or pass a blank string.`);
   const candidates = new Set<string>();
   let missingPath: string | undefined;
   const addCandidate = async (path: string) => {

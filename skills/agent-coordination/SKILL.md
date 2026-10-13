@@ -32,8 +32,8 @@ Inbound messages with the same delivery mode may coalesce into one native batch.
 
 For a message that needs an explicit reply, **prefer setting `expectsReply: true`** on `agent_send`, or on `agent_create` with an initial message. This creates a per-message reply Watchdog in either direction. Whether a reply is needed is the sender's decision, not a consequence of the parent/child relationship.
 
-- Omit `replyWithinMs` for the 30-minute default, or choose a timeout from 1 minute to 24 hours. It starts at acceptance, so allow for queue time.
-- Omitting both fields creates no Watchdog. Supplying only `replyWithinMs` also enables one; prefer the explicit boolean for clarity.
+- Omit `replyWithinMs` for the 30-minute default, or choose a timeout from 1 minute to 24 hours. It starts at acceptance, so allow for queue time. `replyWithinMs` is ignored when `expectsReply` is not true.
+- Omitting both fields creates no Watchdog. Supplying `expectsReply: true` is required; `replyWithinMs` alone does not request a reply.
 - Notifications, progress updates, acknowledgements and replies normally omit both fields. Do not create a reciprocal reply wait unless another response is genuinely needed.
 - Creating an idle child without a message does not need a Watchdog.
 
@@ -41,7 +41,7 @@ For a message that needs an explicit reply, **prefer setting `expectsReply: true
 
 Use `agent_send` to send a reply; an ordinary assistant final answer is not an inter-Agent handoff.
 
-For a request carrying `expectsReply: true`, send the conclusive answer to its **original sender** and set `replyToMessageId` to that request's message ID. This clears only that request's Watchdog. Interim updates omit `replyToMessageId` so the reply wait stays active. Do not attach it to an unrelated message or a message that did not request a reply.
+For a request carrying `expectsReply: true`, send the conclusive answer to its **original sender** and set `replyToMessageId` to that request's message ID, copied verbatim from the inbound `[Coordination]` envelope's `Final reply must set replyToMessageId:` line (this line only appears on requests; ordinary inbound messages do not have one). If your tool schema forces a value for optional fields, pass `null`, `""`, or a blank string to mean omitted — never fabricate an ID. This clears only that request's Watchdog. Interim updates omit `replyToMessageId` so the reply wait stays active. Do not attach it to an unrelated message or a message that did not request a reply; if the original ID is no longer in context, call `agent_read` to recover it before sending.
 
 A conclusive answer can report a result, inability to proceed, or a decision needed. Ending a reply wait means a response was supplied, not that anything succeeded. If reporting a temporary condition while a later answer is still expected, send it as an interim update instead.
 
@@ -87,7 +87,7 @@ Session files are runtime-owned. Refer to Agents by ID through these tools; do n
 
 - `agent_create({name,forkId?,cwd?,profile?,model?,thinking?,message?,expectsReply?,replyWithinMs?})`: `name` is required even with a profile. `forkId` is a complete historical Agent/Pi session ID, not a name or file path. Model syntax is `provider/id`. A compatible optional profile supplies model, thinking and system prompt; `message` is not a replacement for that prompt.
 - `agent_profiles({name?})`: list optional profiles from Pi's `.pi/agents` and `.agents/agents` directories, or read a named definition. Use when a reusable configuration is relevant. It reads the current file; `agent_status({detail:true})` exposes an Agent's frozen creation-time profile snapshot instead.
-- `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send to an ancestor or descendant, using the communication rules above.
+- `agent_send({agentId,text,delivery?,expectsReply?,replyToMessageId?,replyWithinMs?})`: send to an ancestor or descendant, using the communication rules above. If your tool schema requires values for optional fields, pass `null`, `""`, or a blank string to mean omitted — never fabricate an ID. `replyToMessageId` is copied verbatim from the inbound envelope's `Final reply must set replyToMessageId:` line; do not construct one.
 - `agent_read({agentId,types?,limit?,page?,order?})`: read self or descendant history. Types: `user`, `assistant`, `agent_message`, `tool_call`, `tool_result`, `event`. Newest first by default; page 1 is the latest activity, `oldest` reverses the order. Every read is fresh, so new entries can shift page boundaries. Receipts and fault/watchdog notices are `event` items; hidden reasoning is excluded.
 - `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})`: self/parent headers plus direct children, or descendants with `recursive`. Newest first by default. State filters apply before pagination to child/descendant entries, not the fixed headers. This is caller-relative, not a global registry.
 - `agent_status({agentId,detail?})`: observe self or descendants; a parent target is allowed only in compact form. `detail:true` includes the frozen profile prompt.
