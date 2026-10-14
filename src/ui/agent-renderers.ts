@@ -1,6 +1,6 @@
 import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Text, type Component } from "@earendil-works/pi-tui";
-import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel } from "./agent-format.ts";
+import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel, withPeerLabels } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
 import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
@@ -87,6 +87,9 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
     if (action === "send") {
       const message = messageView({ fromAgentId: value.selfId || "Self", toAgentId: args.agentId, text: args.text, delivery: args.delivery, status: value.result ? "unknown" : "sending", ...data });
       if (value.selfId) labels.set(value.selfId, "Self");
+      // An explicit peer marker on the receipt, never "not in the tree": a tree Agent may simply not be hydrated yet.
+      const peer = record(data.peer);
+      if (typeof peer.agentId === "string") withPeerLabels(labels, [{ peer: { agentId: peer.agentId, ...(typeof peer.name === "string" ? { name: peer.name } : {}) } }]);
       if (value.error) { message.status = "failed"; message.error = textParts(value.result?.content); }
       const lines = agentMessageLines(message, labels, expanded, width, theme);
       // An accepted send is not necessarily readable soon: say which kind of wait this is.
@@ -97,7 +100,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
       return value.selfId && !unresolved ? done(lines) : lines;
     }
-    let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", config: "configuring", read: "reading", list: "loading", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
+    let status = value.result ? value.partial ? "loading" : "" : ({ create: "creating", config: "configuring", read: "reading", list: "loading", peers: "discovering", status: "checking", interrupt: "interrupting", close: "closing", resume: "resuming" }[action] ?? "loading");
     let body = "";
     if (value.error) { status = "failed"; body = textParts(value.result?.content) || agentDisplayText(data.error ?? data); }
     else if (value.result) {
@@ -124,6 +127,9 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
         const excluded = Array.isArray(args.excludeStates) ? args.excludeStates.map(String) : [];
         const filters = [states.join(", "), ...(excluded.length ? [`not ${excluded.join(", ")}`] : [])].filter(Boolean).join(" · ");
         body = [...(data.parent ? [`${listLabels.get(String(parent.agentId))} (parent) · ${agentStateLabel(parent.state, parent.activity)}`] : []), `${data.parent ? "└─ " : ""}Self`, ...children.map((item, index) => `${data.parent ? "   " : ""}${item.relation === "descendant" ? "  " : ""}${index === children.length - 1 ? "└─" : "├─"} ${listLabels.get(String(item.agentId))} · ${agentStateLabel(item.state, item.activity)}`), ...(filters ? [`filter · ${filters}`] : []), ...(data.hasMore ? ["… continue with page"] : [])].join("\n");
+      } else if (action === "peers") {
+        const peers = Array.isArray(data.peers) ? data.peers.map(record) : [];
+        body = peers.length ? peers.map((peer) => [`${agentDisplayText(peer.name ?? "peer")} · ${peer.ready ? "ready" : "not ready"}${peer.activity ? ` · ${agentDisplayText(peer.activity)}` : ""}`, ...(expanded ? [`ID: ${agentDisplayText(peer.agentId)}`, ...(peer.cwd ? [`cwd: ${agentDisplayText(peer.cwd)}`] : []), `pid: ${agentDisplayText(peer.pid)}`] : [])].join("\n")).join("\n") : "No other roots found";
       } else if (action === "read") body = agentHistoryText(Array.isArray(data.items) ? data.items.map(record) : [], expanded, labels, width) || "No entries on this page";
       else if (action === "profiles") {
         const detail = record(data.profile), profiles = Array.isArray(data.profiles) ? data.profiles.map(record) : [];
@@ -135,7 +141,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       else body = agentDisplayText(data);
     }
     const initial = action === "create" ? record(data.message) : {};
-    const heading = `${title}${action === "list" || action === "profiles" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
+    const heading = `${title}${action === "list" || action === "profiles" || action === "peers" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
     const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
     if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with page"), width));
     if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));
@@ -261,6 +267,8 @@ export function registerAgentMessageRenderer(pi: Pick<ExtensionAPI, "registerMes
     const prefix = `[From Agent ${String(details.fromAgentId)}]\n`;
     const view = messageView({ ...details, status: "delivered", text: content.startsWith(prefix) ? content.slice(prefix.length) : content });
     const labels = agentLabels([{ agentId: view.fromAgentId, name: String(details.fromAgentName ?? "Agent") }, { agentId: view.toAgentId, name: String(details.toAgentName ?? "Self") }], view.toAgentId);
+    const peer = record(details.peer);
+    if (typeof peer.agentId === "string") labels.set(peer.agentId, withPeerLabels(new Map(), [{ peer: { agentId: peer.agentId, ...(typeof peer.name === "string" ? { name: peer.name } : {}) } }]).get(peer.agentId)!);
     // Pi's custom renderer replaces its default box, unlike tool renderers.
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
     card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));

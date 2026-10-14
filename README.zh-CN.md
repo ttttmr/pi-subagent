@@ -29,7 +29,9 @@ pi --extension . \
 
 > 用 agent_create 创建名为“README 检查”的子 Agent，cwd 指向目标目录，message 请它只读检查 README，并用 agent_send 向父 Agent 报告结果。保存返回的 agentId。
 
-## 十个工具
+## 十个工具（root 另有一个）
+
+每个 Agent 都有下面这十个工具。**root** 另有 `agent_peers`，见 [Peer root](#peer-root同机互通)；child 永远不注册它。
 
 | 工具 | 行为 |
 | --- | --- |
@@ -59,11 +61,31 @@ profile 可选且只读。使用 Pi 自己的资源目录与标准 agent markdow
 
 frontmatter 用 `name`（必填）、`description`、`model`、`thinking`，body 作为 prompt。优先级：项目 > 用户，`.pi` > `.agents`，更近的祖先 > 更远的祖先。model 只在写法为 `provider/id` 时生效，`sonnet` 之类别名忽略并改用调用者快照；thinking 只在是 Pi 支持的级别时生效。child 在启动时通过 `--append-system-prompt <file>` 先获取固定的身份信息和 coordination Skill 引导，再获取可选的 profile 名称与 prompt；profile prompt 上限 32 KiB，因此消息触发的回合也能生效。profile 的 name 只是选择键：`agent_create` 始终需要自己的 name，一个 profile 可以创建多个 Agent。解析出的 model、thinking、prompt 冻结在 Agent 记录上，resume 不会重读已修改或删除的 profile 文件。profile 是配置，不是沙箱。不传 `profile` 时，child 仍会收到身份信息和 coordination Skill 引导提示。
 
+## Peer root（同机互通）
+
+同一台机器上的多个 root Pi 会话可以互相发现并发消息。**只有 root 具备此能力**：child 没有 `agent_peers`，child 的 `agent_send` 仍只能到祖先和后代，peer 的 ID 对它是 `AGENT_NOT_FOUND`。peer 不是 Agent：不会出现在 `agent_list`、Agents 树或生命周期控制里，对它调用 `agent_read`、`agent_status`、`agent_interrupt`、`agent_close`、`agent_resume`、`agent_config` 均返回 `AGENT_NOT_FOUND`。
+
+| 工具 | 行为 |
+| --- | --- |
+| `agent_peers({})` | 仅 root。列出本机其他 root：`agentId`、`name`、`cwd`、`pid`、`ready`、`activity`、`model`。逐个现连 socket 探测，已死或陈旧的不列出。 |
+| `agent_send` | 参数不变。`agentId` 不在本树但对应一个在线 peer root 时，发给该 root，语义相同：`followUp`/`steer`、读确认、delivery receipt、`expectsReply`、`replyToMessageId`、回复 Watchdog。未知 ID 仍返回 `AGENT_NOT_FOUND`；见过但已离线的 peer 记录一次 `PEER_OFFLINE` 的 `failed` 发送。 |
+
+实现不引入 daemon 和第二份数据库：
+
+- **发现与传输复用每个 root 已有的 socket**（`<tmpdir>/pi-subagent/<rootSessionId>.sock`）。连接的第一帧决定角色：`hello` 是 child 认证（不变），`peer_*` 是没有 Agent 身份的单请求 peer 连接。已认证 child 连接上出现 `peer_*` 会断开该连接。`agent_peers` 扫目录并用 `peer_info` 探测，socket 文件名必须与应答一致。
+- **每个 root 在自己的注册表里各存一份消息**，`messageId` 相同：发送方是 outbound，接收方是 inbound。对端记录在 `peer` 字段里，不是 Agent。投递状态、读时间、回复和 restore 全部复用普通消息路径。
+- **已读回执自动产生。** 接收方会话读到消息时，插件自动回发 `peer_delivered`，进程存活期内重试。若回执全部丢失，对方带 `replyToMessageId` 的回复本身就是已读证据，会清除发送方的 Watchdog。
+- **只有发送方计时。** 接收方保留 `expectsReply` 但不告警；接收方离线时发送方的 Watchdog 仍会触发。
+- **一个收件箱。** peer 来信与 child 来信一起排队、合批、展示，标为 `<name> · peer`。仅有 root 且有待读邮件时，`Self` 行显示 `↓N` 徽标，点击或按 `m` 打开 Message Box。
+- **安全约束：** 仅当 `<tmpdir>/pi-subagent/` 是属主为你、无 group/other 权限的真实目录时才启用 peer（否则 `PEER_DIRECTORY_UNSAFE`）。接收方按自称发送者限流（20 条/分钟）并设全局上限（60 条/分钟）。设置 `PI_SUBAGENT_PEERS=0` 关闭：root 不再应答，也不可被发现。
+
+**这不是安全边界。** peer 的名称和工作目录是自称的，同一用户的任何进程（包括 child 里跑的命令）都能说 socket 协议。child 隔离只针对官方工具和已认证的 child 通道。peer 的消息是另一个会话的请求，绝不是用户授权；它还是额外的提示注入面，信封标注 `origin: peer root (claimed)`。写入过 peer 消息的会话无法被旧版本插件恢复。
+
 ## TUI 查看
 
 TUI 固定文案使用简短英文，Agent 名称与消息正文保持原样。常驻 `Agents` 卡片与 `/agents` 共用同一个关系树组件，按注册表顺序展示，包含后代。常驻卡片使用五行可滚动视口，不再显示 `+ N more`；`/agents` 是更大的版本，并提供键盘导航和筛选。当前 Agent 尚未注册或筛选后没有关系可展示时，常驻卡片隐藏。名称仅在重名时附短 ID；`Self` 始终指当前会话。live 默认隐藏 closed，历史 fork 默认不筛选。
 
-`Self` 仅作为关系位置标记，只显示名称，不显示附加信息，也不能点击或通过 Enter/`m` 打开自身面板。其他 Agent 始终只占一行：名称、模型/thinking、生命周期/活动、当前工具名或不超过 10 个字的公开文本预览、状态持续时间、接收方回复 Watchdog 最近期限（`WD`，多个为 `WD×N`）和入向队列数。窄屏优先裁剪细节。工具信息使用紧凑形式展示，包括 Bash 命令；隐藏推理仍不展示。公开文本预览只暂存内存，每秒刷新，不逐 token 持久化。历史视图不显示实时计时，缺少状态起始时间的旧记录不猜测耗时。紧凑卡片隐藏 filter 标签与操作，`/agents` 保留筛选。
+`Self` 是关系位置标记：不显示模型、状态，也没有详情面板，点击或按 Enter 不会打开任何东西。唯一的例外是它自己的收件箱：有待读邮件（来自 child、父级或 peer root）时，该行带 `↓N` 徽标，点击徽标或按 `m` 打开 Message Box。只有 root 但有待读邮件时，常驻卡片也会显示，否则邮件没有入口。其他 Agent 始终只占一行：名称、模型/thinking、生命周期/活动、当前工具名或不超过 10 个字的公开文本预览、状态持续时间、接收方回复 Watchdog 最近期限（`WD`，多个为 `WD×N`）和入向队列数。窄屏优先裁剪细节。工具信息使用紧凑形式展示，包括 Bash 命令；隐藏推理仍不展示。公开文本预览只暂存内存，每秒刷新，不逐 token 持久化。历史视图不显示实时计时，缺少状态起始时间的旧记录不猜测耗时。紧凑卡片隐藏 filter 标签与操作，`/agents` 保留筛选。
 
 Pi fullscreen 模式（`pi --tui-mode fullscreen`）下，鼠标放在卡片上滚动浏览，点击 Agent 直接进入详情。点击 `↓N` 打开 **Message Box**，以 Pi 风格卡片展示来源、投递方式和完整 Markdown 正文；消息 ID、时间与端点 ID 默认隐藏，按 `e` 展开。队列同时覆盖 Message Box 缓冲窗口与原生队列中的 accepted 入向消息，读取或丢弃后自动更新。徽标在忙碌时为 dim，idle 时为 warning。常驻卡片不抢编辑器键盘焦点。regular 模式的鼠标与滚动仍归终端管理，常驻卡片不可交互，只提示 `/agents to view all`，不显示点击/滚动操作；先打开 `/agents`，再用方向键、Enter 和 `m` 查看，嵌套关系区通过 Tab 进入键盘导航。
 

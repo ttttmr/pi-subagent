@@ -39,6 +39,8 @@ export class MessageBox {
   constructor(private readonly inject: InjectFn, private readonly options: MessageBoxOptions = {}) {}
 
   get size(): number { return this.pending.length; }
+  /** True after dispose: enqueue would silently drop, so a caller that must not report false acceptance checks this first. */
+  get sealed(): boolean { return this.disposed; }
 
   enqueue(item: BoxedMessage): void {
     // A disposed box stays sealed: shutdown paths may still see a trailing notification

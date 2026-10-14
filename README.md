@@ -29,7 +29,9 @@ Example request:
 
 > Use agent_create to create a child named "README review", with cwd pointing to the target directory. In message, ask it to review the README without editing and report its findings to the parent with agent_send. Keep the returned agentId.
 
-## Ten tools
+## Ten tools (eleven on a root)
+
+Every Agent has the ten tools below. A **root** additionally has `agent_peers`, described under [Peer roots](#peer-roots-same-machine); a child never registers it.
 
 | Tool | Behavior |
 | --- | --- |
@@ -73,11 +75,31 @@ Profiles are optional and read-only. They use Pi's own resource layout with the 
 
 Frontmatter uses `name` (required), `description`, `model`, and `thinking`; the body is the prompt. Priority is project over user, `.pi` over `.agents`, and nearer ancestors over farther ones. A model value is used only when it is `provider/id`; aliases such as `sonnet` are ignored and the caller's snapshot applies instead. A `thinking` value is used only when it is one of Pi's levels. The prompt is appended to the child system prompt after the fixed identity and coordination reminder, and is bounded to 32 KiB. Children receive fixed runtime guidance first, then the optional profile label and prompt, at spawn through `--append-system-prompt <file>`, so message-triggered turns get them even though they do not fire `before_agent_start`. The profile name is only a selector: `agent_create` always needs its own `name`, so one profile can create several agents. The resolved model, thinking, and prompt are frozen on the Agent record, so resume never re-reads a changed or deleted profile file. Profiles are configuration, not a sandbox. Without `profile`, the child still receives its identity and coordination-Skill reminder.
 
+## Peer roots (same machine)
+
+Several root Pi sessions on one machine can find each other and exchange messages. Only a **root** has this: a child has no `agent_peers`, `agent_send` from a child still reaches only its ancestors and descendants, and a peer's ID is `AGENT_NOT_FOUND` to it. A peer is not an Agent: it never appears in `agent_list`, the Agents tree, or lifecycle controls, and `agent_read`, `agent_status`, `agent_interrupt`, `agent_close`, `agent_resume` and `agent_config` all return `AGENT_NOT_FOUND` for it.
+
+| Tool | Behavior |
+| --- | --- |
+| `agent_peers({})` | Root only. Lists other roots on this machine: `agentId`, `name`, `cwd`, `pid`, `ready`, `activity`, `model`. Probes each socket live; a dead or stale one is not listed. |
+| `agent_send` | Unchanged parameters. When `agentId` is not in your tree but names a live peer root, it goes to that root with the same `followUp`/`steer`, read confirmation, delivery receipts, `expectsReply`, `replyToMessageId` and reply Watchdog. An unknown ID still returns `AGENT_NOT_FOUND`; a peer seen earlier but now gone records a `failed` send with `PEER_OFFLINE`. |
+
+How it works, with no daemon and no second database:
+
+- **Discovery and transport use the socket every root already has** (`<tmpdir>/pi-subagent/<rootSessionId>.sock`). A connection's first frame decides its role: `hello` is a child's authentication as before, a `peer_*` frame is a one-request peer connection with no Agent identity. A `peer_*` frame on an authenticated child connection drops that connection. `agent_peers` scans the directory and probes each socket with `peer_info`; the socket file name must match the answer.
+- **Each root stores its own copy of a message** in its own registry, with the same `messageId`: outbound on the sender, inbound on the receiver. The peer is recorded in a `peer` field, not as an Agent. All delivery states, the read time, replies and restore reuse the normal message path.
+- **Read receipts are automatic.** When the receiver's session reads a message, the plugin sends `peer_delivered` back, retrying while the process lives. If every receipt is lost, the peer's reply carrying `replyToMessageId` is itself read evidence and clears the sender's Watchdog.
+- **Only the sender is timed.** The receiver mirrors `expectsReply` but never alerts. An offline receiver still makes the sender's Watchdog fire.
+- **One inbox.** Peer mail queues, batches and displays together with child mail, labelled `<name> · peer`. A lone root shows a `↓N` badge on `Self` while mail is queued; click it or press `m` to open the Message Box.
+- **Safety rails:** peer sockets are used only when `<tmpdir>/pi-subagent/` is a real directory owned by you with no group/other access (otherwise peers are off with `PEER_DIRECTORY_UNSAFE`). Receivers rate-limit by claimed sender (20/min) and globally (60/min). Set `PI_SUBAGENT_PEERS=0` to disable peers: the root stops answering and is not discoverable.
+
+**This is not a security boundary.** A peer's name and working directory are self-claimed, and any process of the same user can speak the socket protocol, including a command run by a child. Child isolation applies to the official tools and the authenticated child channel only. A peer's message is a request from another session, never user authorization. Messages from a peer are an extra prompt-injection surface; the envelope marks them `origin: peer root (claimed)`. A session that wrote peer messages cannot be restored by an older version of this plugin.
+
 ## TUI viewer
 
 Fixed UI labels use short English text; agent names and message bodies stay unchanged. The persistent `Agents` card and `/agents` share the same filtered tree component, including descendants, in registry order. The card has a five-row scrollable viewport rather than a `+ N more` row; `/agents` provides a larger viewport with keyboard navigation and filters. The card stays hidden until the current agent is registered and the filtered tree has a relationship to show. Names use short IDs only to disambiguate duplicates; `Self` remains the current session. Closed agents are hidden by default in live sessions, while historical forks start unfiltered.
 
-`Self` is a label-only relationship anchor: no extra information, click action, or Enter/`m` panel access. Other agents occupy one line: name, model/thinking, lifecycle/activity, current tool name or a public text preview capped at 10 characters, time in that state, nearest receiver-side reply deadline (`WD`, or `WD×N`), and queued inbound count. Width constraints trim details first. Tool details are shown in a compact form, including the Bash command; hidden reasoning is never shown. Streaming previews are ephemeral and refreshed once per second, not persisted per token. Historical views omit live clocks; old records without a transition timestamp omit duration. Compact cards hide the filter label and controls; `/agents` retains them.
+`Self` is a relationship anchor: it shows no model, state or details panel, and clicking it or pressing Enter opens nothing. The one exception is its own inbox: while mail (from a child, a parent or a peer root) is queued, the row carries a `↓N` badge, and clicking the badge or pressing `m` opens its Message Box. A lone root with queued mail also shows the card, since otherwise the mail would have no way in. Other agents occupy one line: name, model/thinking, lifecycle/activity, current tool name or a public text preview capped at 10 characters, time in that state, nearest receiver-side reply deadline (`WD`, or `WD×N`), and queued inbound count. Width constraints trim details first. Tool details are shown in a compact form, including the Bash command; hidden reasoning is never shown. Streaming previews are ephemeral and refreshed once per second, not persisted per token. Historical views omit live clocks; old records without a transition timestamp omit duration. Compact cards hide the filter label and controls; `/agents` retains them.
 
 In Pi fullscreen mode (`pi --tui-mode fullscreen`), scroll over the card to browse and click an agent to open its details directly. Click the `↓N` badge to open its **Message Box**: pending inbound messages in Pi-style cards, with sender, delivery mode and full Markdown bodies. Press `e` to show message IDs, timestamps and endpoint IDs; these technical fields are hidden by default. This includes accepted messages in both the message-box window and the native queue, and updates as messages are read or dropped. The badge is dim while busy and warning while idle. The widget never takes keyboard focus from the editor. Regular mode leaves mouse input and scrollback to the terminal; the non-interactive card shows `/agents to view all` instead of click/scroll hints. Open `/agents` first, then use arrow keys, Enter and `m`; embedded relations use Tab to enter keyboard navigation.
 

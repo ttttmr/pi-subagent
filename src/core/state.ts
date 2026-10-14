@@ -1,10 +1,10 @@
 import { randomIds, systemClock } from "./ids.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "../native/state-store.ts";
 import type {
-  AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessageRecord,
-  NativeStatePort, RuntimeFault, RuntimeObservation, SendInput, StateEnvelope, StopReason,
+  AgentActivity, AgentConfigureInput, AgentCreateInput, AgentRecord, AgentProfileSnapshot, Clock, IdFactory, MessagePeer, MessageRecord,
+  NativeStatePort, PeerInboundInput, PeerOutboundInput, RuntimeFault, RuntimeObservation, SendInput, StateEnvelope, StopReason,
 } from "./types.ts";
-import { AGENT_PROFILE_NAME_MAX, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_REPLY_WITHIN_MS, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS, boundedText } from "./types.ts";
+import { AGENT_PROFILE_NAME_MAX, ENVELOPE_UNSAFE_PATTERN, PEER_CWD_MAX, PEER_NAME_MAX, PEER_ROOT_SESSION_ID_PATTERN, AGENT_PROFILE_PROMPT_MAX, AGENT_STATES, AGENT_THINKING_LEVELS, DEFAULT_REPLY_WITHIN_MS, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS, boundedText } from "./types.ts";
 
 export class StateError extends Error {
   constructor(readonly code: string, message: string) {
@@ -121,6 +121,34 @@ export function decodeAgentRecord(value: unknown, version: 1 | 2): AgentRecord |
 }
 
 /** Legacy reply semantics remain history only; no task IDs or automatic replay. */
+/** Canonical `toISOString()` form only: peer time comparisons are never made on free-form strings. */
+export function isCanonicalIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
+/** Sanitize a self-claimed peer string; control characters and newlines never survive. */
+function cleanPeerText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = boundedText(value, max, "");
+  return text.length > 0 ? text : undefined;
+}
+
+/** Strict peer decode: unknown keys, bad lengths, or a bad socket key reject the whole record. */
+function decodeMessagePeer(value: unknown): MessagePeer | undefined {
+  const item = objectRecord(value);
+  if (!item || Object.keys(item).some((key) => !["agentId", "rootSessionId", "name", "cwd", "direction"].includes(key))) return;
+  if (!validText(item.agentId, 256) || ENVELOPE_UNSAFE_PATTERN.test(item.agentId) || typeof item.rootSessionId !== "string" || !PEER_ROOT_SESSION_ID_PATTERN.test(item.rootSessionId)) return;
+  if (item.direction !== "outbound" && item.direction !== "inbound") return;
+  if (item.name !== undefined && !validText(item.name, PEER_NAME_MAX)) return;
+  if (item.cwd !== undefined && !validText(item.cwd, PEER_CWD_MAX)) return;
+  return {
+    agentId: item.agentId, rootSessionId: item.rootSessionId, direction: item.direction,
+    ...(item.name === undefined ? {} : { name: item.name as string }), ...(item.cwd === undefined ? {} : { cwd: item.cwd as string }),
+  };
+}
+
 export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageRecord | undefined {
   const item = objectRecord(value);
   if (!item || !validText(item.messageId, 256) || !validText(item.fromAgentId, 256) || !validText(item.toAgentId, 256) ||
@@ -138,6 +166,10 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
   if (typeof expectsReply !== "boolean" || (!expectsReply && replyWithinMs !== undefined)) return;
   if (replyWithinMs !== undefined && (typeof replyWithinMs !== "number" || !Number.isInteger(replyWithinMs) || replyWithinMs < REPLY_WITHIN_MIN_MS || replyWithinMs > REPLY_WITHIN_MAX_MS)) return;
   if (item.replyToMessageId !== undefined && !validText(item.replyToMessageId, 256)) return;
+  // Legacy v1 records predate peers; a peer field there is malformed, not a peer message.
+  if (item.peer !== undefined && version === 1) return;
+  const peer = item.peer === undefined ? undefined : decodeMessagePeer(item.peer);
+  if (item.peer !== undefined && !peer) return;
   if (item.readAt !== undefined && !validText(item.readAt)) return;
   if (item.doneAt !== undefined && !validText(item.doneAt)) return;
   if (item.completionCancelledAt !== undefined && !validText(item.completionCancelledAt)) return;
@@ -159,6 +191,7 @@ export function decodeMessageRecord(value: unknown, version: 1 | 2): MessageReco
     delivery: delivery as MessageRecord["delivery"], status: status as MessageRecord["status"],
     createdAt: item.createdAt, updatedAt: item.updatedAt, error: item.error as string | undefined,
     ...(legacyWatchdog ? { legacyWatchdog: true } : {}),
+    ...(peer ? { peer } : {}),
     expectsReply,
     replyToMessageId: item.replyToMessageId as string | undefined,
     replyWithinMs: replyWithinMs as number | undefined,
@@ -227,8 +260,18 @@ export class StateCore {
         if (!current) throw new StateError("STATE_CORRUPT", "missing parent agent");
       }
     }
+    const rootId = this.getAgents().find((agent) => agent.parentAgentId === null)?.agentId;
     for (const message of this.messages.values()) {
-      if (!this.agents.has(message.fromAgentId) || !this.agents.has(message.toAgentId)) throw new StateError("STATE_CORRUPT", "missing message endpoint");
+      const peer = message.peer;
+      if (!peer) {
+        if (!this.agents.has(message.fromAgentId) || !this.agents.has(message.toAgentId)) throw new StateError("STATE_CORRUPT", "missing message endpoint");
+        continue;
+      }
+      // A cross-root message has exactly one local endpoint, and it is the tree root. The other
+      // endpoint is the peer: outside the tree and exactly the recorded peer identity.
+      const localId = peer.direction === "outbound" ? message.fromAgentId : message.toAgentId;
+      const remoteId = peer.direction === "outbound" ? message.toAgentId : message.fromAgentId;
+      if (rootId === undefined || localId !== rootId || remoteId !== peer.agentId || remoteId === rootId || this.agents.has(remoteId)) throw new StateError("STATE_CORRUPT", "invalid peer message endpoint");
     }
     for (const agent of this.agents.values()) {
       if (["starting", "open", "closing"].includes(agent.state)) { agent.state = "stopped"; agent.stopReason = "unknown"; }
@@ -325,11 +368,8 @@ export class StateCore {
     this.write("agent", agent); this.agents.set(agent.agentId, clone(agent)); this.notifyObservers(); return clone(agent);
   }
 
-  acceptMessage(input: SendInput): MessageRecord {
-    this.ensureWritable();
-    this.requireAgent(input.fromAgentId); this.requireAgent(input.toAgentId);
-    if (input.fromAgentId !== input.toAgentId && !this.isAncestor(input.fromAgentId, input.toAgentId) && !this.isAncestor(input.toAgentId, input.fromAgentId)) throw new StateError("MESSAGE_FORBIDDEN", "messages require an ancestor/descendant relationship");
-    this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);
+  /** Validation shared by tree and peer sends: expectation fields and the reply correlation. */
+  private checkSendExpectations(input: Pick<SendInput, "fromAgentId" | "toAgentId" | "expectsReply" | "replyWithinMs" | "replyToMessageId">): { expectsReply: boolean; replyTarget?: MessageRecord } {
     if (input.expectsReply !== undefined && typeof input.expectsReply !== "boolean") throw new StateError("MESSAGE_EXPECTATION_INVALID", "expectsReply must be a boolean");
     if (input.replyWithinMs !== undefined && (!Number.isInteger(input.replyWithinMs) || input.replyWithinMs < REPLY_WITHIN_MIN_MS || input.replyWithinMs > REPLY_WITHIN_MAX_MS)) throw new StateError("WATCHDOG_BUDGET_INVALID", `replyWithinMs must be an integer in ${REPLY_WITHIN_MIN_MS}..${REPLY_WITHIN_MAX_MS} ms`);
     const expectsReply = input.expectsReply ?? input.replyWithinMs !== undefined;
@@ -347,18 +387,123 @@ export class StateCore {
         throw new StateError("REPLY_TARGET_NOT_EXPECTED", `replyToMessageId ${JSON.stringify(input.replyToMessageId)} identifies a message that did not set expectsReply=true. To send an ordinary message instead, omit replyToMessageId or pass a blank string.`);
       }
     }
+    return { expectsReply, ...(replyTarget ? { replyTarget } : {}) };
+  }
+
+  /**
+   * Decode, de-duplicate and append one accepted message; the caller has already authorized it. The fields are
+   * listed explicitly and never spread from a caller-supplied object: a frame from an authenticated child may
+   * carry unknown fields, and none of them may reach the record (peer, createdAt, status, readAt, ...).
+   */
+  private appendAcceptedMessage(input: { messageId?: string; fromAgentId: string; toAgentId: string; text: string; delivery?: MessageRecord["delivery"]; createdAt?: string; expectsReply: boolean; replyToMessageId?: string; replyWithinMs?: number; peer?: MessagePeer }): MessageRecord {
     const now = this.clock.now();
-    const replyWithinMs = expectsReply ? (input.replyWithinMs ?? DEFAULT_REPLY_WITHIN_MS) : undefined;
+    const createdAt = input.createdAt ?? now;
+    const replyWithinMs = input.expectsReply ? (input.replyWithinMs ?? DEFAULT_REPLY_WITHIN_MS) : undefined;
     const message = decodeMessageRecord({
-      ...input,
-      messageId: input.messageId ?? this.ids.next("message"), delivery: input.delivery ?? "followUp", status: "accepted", createdAt: now, updatedAt: now,
-      expectsReply,
+      messageId: input.messageId ?? this.ids.next("message"), fromAgentId: input.fromAgentId, toAgentId: input.toAgentId, text: input.text,
+      delivery: input.delivery ?? "followUp", status: "accepted", createdAt, updatedAt: now,
+      expectsReply: input.expectsReply,
       ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
-      ...(expectsReply ? { replyWithinMs, replyDueAt: new Date(Date.parse(now) + replyWithinMs!).toISOString() } : { replyWithinMs: undefined, replyDueAt: undefined }),
+      ...(input.expectsReply ? { replyWithinMs, replyDueAt: new Date(Date.parse(createdAt) + replyWithinMs!).toISOString() } : {}),
+      ...(input.peer ? { peer: input.peer } : {}),
     }, 2);
     if (!message) throw new StateError("MESSAGE_INPUT_INVALID", "text must be 1..65536 bytes and delivery steer or followUp");
     if (this.messages.has(message.messageId)) throw new StateError("DUPLICATE_MESSAGE", message.messageId);
     this.write("message", message); this.messages.set(message.messageId, clone(message)); this.notifyObservers(); return clone(message);
+  }
+
+  acceptMessage(input: SendInput): MessageRecord {
+    this.ensureWritable();
+    this.requireAgent(input.fromAgentId); this.requireAgent(input.toAgentId);
+    if (input.fromAgentId !== input.toAgentId && !this.isAncestor(input.fromAgentId, input.toAgentId) && !this.isAncestor(input.toAgentId, input.fromAgentId)) throw new StateError("MESSAGE_FORBIDDEN", "messages require an ancestor/descendant relationship");
+    this.assertOpenChain(input.fromAgentId); this.assertOpenChain(input.toAgentId);
+    const { expectsReply } = this.checkSendExpectations(input);
+    return this.appendAcceptedMessage({
+      ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
+      fromAgentId: input.fromAgentId, toAgentId: input.toAgentId, text: input.text,
+      ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+      expectsReply,
+      ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+      ...(input.replyWithinMs === undefined ? {} : { replyWithinMs: input.replyWithinMs }),
+    });
+  }
+
+  /** The tree root: the only Agent that may exchange messages with a peer root. */
+  private requireLocalRoot(agentId: string): AgentRecord {
+    const agent = this.requireAgent(agentId);
+    if (agent.parentAgentId !== null) throw new StateError("PEER_FORBIDDEN", "only the tree root may exchange peer messages");
+    return agent;
+  }
+
+  /** The local root sends to a peer root. Authorizes only the root; tree relationships do not apply. */
+  acceptPeerOutbound(input: PeerOutboundInput): MessageRecord {
+    this.ensureWritable();
+    this.requireLocalRoot(input.fromAgentId);
+    this.assertOpenChain(input.fromAgentId);
+    const peerId = input.peer.agentId;
+    if (this.agents.has(peerId)) throw new StateError("PEER_FORBIDDEN", "peer identity must be outside the tree");
+    const peer = decodeMessagePeer({ ...input.peer, direction: "outbound" });
+    if (!peer) throw new StateError("PEER_INVALID", "peer identity, socket key, name and cwd must be valid");
+    const { expectsReply } = this.checkSendExpectations({ ...input, toAgentId: peerId });
+    return this.appendAcceptedMessage({
+      ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
+      fromAgentId: input.fromAgentId, toAgentId: peerId, text: input.text,
+      ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+      expectsReply,
+      ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+      ...(input.replyWithinMs === undefined ? {} : { replyWithinMs: input.replyWithinMs }),
+      peer,
+    });
+  }
+
+  /**
+   * A peer root's message arrives. The wire carries only immutable sender input; every local
+   * field (status, readAt, direction) is produced here. A repeat of the same message is
+   * idempotent and returns the existing record; any other reuse of an ID is a conflict and
+   * never reveals the other record. `inferredRead` is set when this message is a correlated
+   * reply to a peer request whose read acknowledgement was lost.
+   */
+  acceptPeerInbound(input: PeerInboundInput): { message: MessageRecord; duplicate: boolean; inferredRead?: MessageRecord } {
+    this.ensureWritable();
+    this.requireLocalRoot(input.toAgentId);
+    if (this.agents.has(input.fromAgentId)) throw new StateError("PEER_FORBIDDEN", "peer identity must be outside the tree");
+    if (!isCanonicalIsoTimestamp(input.createdAt)) throw new StateError("MESSAGE_INPUT_INVALID", "createdAt must be a canonical ISO timestamp");
+    // Identifiers are copied verbatim into the model-visible envelope, so one carrying a line break could forge its structure.
+    for (const value of [input.messageId, input.fromAgentId, input.toAgentId, input.replyToMessageId]) {
+      if (value !== undefined && ENVELOPE_UNSAFE_PATTERN.test(value)) throw new StateError("PEER_INVALID", "identifiers must not contain control characters or line breaks");
+    }
+    const peer = decodeMessagePeer({
+      agentId: input.fromAgentId, rootSessionId: input.fromRootSessionId, direction: "inbound",
+      ...(cleanPeerText(input.fromName, PEER_NAME_MAX) ? { name: cleanPeerText(input.fromName, PEER_NAME_MAX) } : {}),
+      ...(cleanPeerText(input.fromCwd, PEER_CWD_MAX) ? { cwd: cleanPeerText(input.fromCwd, PEER_CWD_MAX) } : {}),
+    });
+    if (!peer) throw new StateError("PEER_INVALID", "peer identity, socket key, name and cwd must be valid");
+    const existing = this.messages.get(input.messageId);
+    if (existing) {
+      // The stored record is normalized (an omitted budget becomes the default), so compare against the same
+      // normalization of the incoming frame, never the raw frame against the stored value.
+      const budget = input.expectsReply ? (input.replyWithinMs ?? DEFAULT_REPLY_WITHIN_MS) : undefined;
+      const same = existing.peer?.direction === "inbound" && existing.peer.agentId === peer.agentId && existing.peer.rootSessionId === peer.rootSessionId &&
+        existing.peer.name === peer.name && existing.peer.cwd === peer.cwd &&
+        existing.fromAgentId === input.fromAgentId && existing.toAgentId === input.toAgentId && existing.text === input.text && existing.delivery === input.delivery &&
+        existing.createdAt === input.createdAt && existing.expectsReply === input.expectsReply && existing.replyWithinMs === budget && existing.replyToMessageId === input.replyToMessageId;
+      if (!same) throw new StateError("PEER_MESSAGE_ID_CONFLICT", "messageId is already in use");
+      return { message: clone(existing), duplicate: true };
+    }
+    const { expectsReply, replyTarget } = this.checkSendExpectations(input);
+    const message = this.appendAcceptedMessage({
+      messageId: input.messageId, fromAgentId: input.fromAgentId, toAgentId: input.toAgentId, text: input.text, delivery: input.delivery,
+      createdAt: input.createdAt, expectsReply, peer,
+      ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+      ...(input.replyWithinMs === undefined ? {} : { replyWithinMs: input.replyWithinMs }),
+    });
+    // A reply can only name a request whose messageId its author read, so it is read evidence when the
+    // acknowledgement was lost. Only a peer request still unread, from this exact peer, qualifies.
+    let inferredRead: MessageRecord | undefined;
+    if (replyTarget?.peer?.direction === "outbound" && replyTarget.peer.agentId === peer.agentId && !replyTarget.readAt && replyTarget.status !== "dropped" && replyTarget.status !== "failed") {
+      inferredRead = this.markMessageDelivery(replyTarget.messageId, "delivered", undefined, input.createdAt);
+    }
+    return { message, duplicate: false, ...(inferredRead ? { inferredRead } : {}) };
   }
 
   markMessageDelivery(messageId: string, status: MessageRecord["status"], error?: string, readAt?: string): MessageRecord {

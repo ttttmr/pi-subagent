@@ -1,5 +1,5 @@
 import { Type, type Static } from "typebox";
-import { AGENT_STATES, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "./core/types.ts";
+import { AGENT_STATES, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS, boundedText } from "./core/types.ts";
 
 const id = Type.String({ minLength: 1 });
 // Optional free-text fields accept "" as "omitted"; prepareArguments deletes them
@@ -23,6 +23,9 @@ export const AgentStatusParameters = Type.Object({ agentId: id, detail: Type.Opt
 /** Tool schema for changing a strict descendant's model and/or thinking level. CONFIG_EMPTY fires in execute when both fields normalize to omitted. */
 export const AgentConfigParameters = Type.Object({ agentId: id, model: Type.Optional(optionalId), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])) });
 export type AgentConfigParameters = Static<typeof AgentConfigParameters>;
+/** Root-only discovery of other root sessions on this machine; takes no arguments. */
+export const AgentPeersParameters = Type.Object({});
+export type AgentPeersParameters = Static<typeof AgentPeersParameters>;
 export function parseModel(value: string): { provider: string; id: string } {
   const slash = value.indexOf("/");
   if (slash <= 0 || slash === value.length - 1) throw new Error("PI_SUBAGENT_MODEL_INVALID: model must be provider/id");
@@ -47,6 +50,7 @@ const TOOL_SCHEMAS: Record<string, { required?: string[]; properties?: Record<st
   agent_create: AgentCreateParameters,
   agent_config: AgentConfigParameters,
   agent_profiles: AgentProfilesParameters,
+  agent_peers: AgentPeersParameters,
   agent_read: AgentReadParameters,
   agent_list: AgentListParameters,
   agent_status: AgentStatusParameters,
@@ -110,6 +114,14 @@ export interface AgentMessageMetadata {
   expectsReply: boolean;
   replyWithinMs?: number;
   replyToMessageId?: string;
+  /** Present only for a message from another root session; self-claimed, so it is labelled as such. */
+  origin?: { name?: string; cwd?: string };
+}
+/** One inert line: control characters and newlines are removed and values are JSON-quoted, so a peer's name cannot forge envelope lines. */
+function peerOriginLine(origin: { name?: string; cwd?: string }): string {
+  const name = origin.name ? ` name=${JSON.stringify(boundedText(origin.name, 80, ""))}` : "";
+  const cwd = origin.cwd ? ` cwd=${JSON.stringify(boundedText(origin.cwd, 200, ""))}` : "";
+  return `origin: peer root (claimed)${name}${cwd}`;
 }
 export function agentMessageText(senderId: string, text: string, metadata?: AgentMessageMetadata): string {
   if (!metadata) return `[From Agent ${senderId}]\n${text}`;
@@ -117,6 +129,7 @@ export function agentMessageText(senderId: string, text: string, metadata?: Agen
     `[From Agent ${senderId}]`,
     "[Coordination]",
     `messageId: ${metadata.messageId}`,
+    ...(metadata.origin ? [peerOriginLine(metadata.origin)] : []),
     `createdAt: ${metadata.createdAt}`,
     `expectsReply: ${metadata.expectsReply}`,
     ...(metadata.replyWithinMs === undefined ? [] : [`replyWithinMs: ${metadata.replyWithinMs}`]),

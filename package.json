@@ -14,6 +14,7 @@
     "validate:actual": "node --experimental-transform-types scripts/actual-model-check.mjs",
     "validate:watchdog": "node --experimental-transform-types scripts/actual-watchdog-check.mjs",
     "validate:fork": "node --experimental-transform-types scripts/actual-fork-check.mjs",
+    "validate:peer": "node --experimental-transform-types scripts/actual-peer-check.mjs",
     "validate:profile": "node --experimental-transform-types scripts/actual-profile-check.mjs",
     "validate:interrupt": "node --experimental-transform-types scripts/actual-interrupt-check.mjs",
     "validate:interrupt-runtime": "node --experimental-transform-types scripts/actual-interrupt-runtime-check.mjs",

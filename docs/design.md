@@ -12,7 +12,8 @@
 - `native/agent-history.ts`：root 注册表 + child 原生物理历史的有界投影。
 - `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/name 验证、open Agent 的 model/thinking 配置回读、队列控制、事件观察与退出确认。thinking 按 Pi 模型能力规范化，实际值回写注册表。stdin RPC 承载 Pi 原生控制动词（`get_state`/`set_model`/`set_thinking_level`/`abort`）。
 - `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。父→子的会话投递（`inbound_message`、通知、`close_request`）全部走这条数据面，不再使用扩展命令。
-- `tool-contract.ts`、`skills/agent-coordination/`：共享十工具合同与轻量工作流说明。
+- `tool-contract.ts`、`skills/agent-coordination/`：共享十工具合同与轻量工作流说明；root 另有 `agent_peers`（child 不注册）。
+- `peer/`：同机 root 互通。复用每个 root 的 bridge socket，按**第一帧**分流：`hello` 走 child 认证，`peer_*` 走无 Agent 身份的单请求连接；发现靠扫目录加 `peer_info` 探测；两端镜像记录、自动已读回执、回复即已读兜底、仅发送方计时。设计与评审结论见 [peer-plan](peer-plan.md)。
 
 root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
 

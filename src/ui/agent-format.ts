@@ -64,6 +64,19 @@ export function agentContentLines(text: string, width: number, limit = Infinity)
   if (lines.length <= limit) return lines;
   return [...lines.slice(0, Math.max(0, limit - 1)), agentClipLine(`… ${lines.length - limit + 1} lines hidden`, width)];
 }
+/**
+ * Label peer roots found on messages. A peer is not an Agent record, so it has no entry in the tree labels;
+ * its self-claimed name is shown with a `peer` marker so a message from another session is never mistaken
+ * for one of this tree's Agents. Existing labels are never overwritten.
+ */
+export function withPeerLabels(labels: Map<string, string>, messages: readonly { peer?: { agentId: string; name?: string } }[]): Map<string, string> {
+  for (const { peer } of messages) {
+    if (!peer || labels.has(peer.agentId)) continue;
+    const name = peer.name ? agentDisplayText(peer.name).replace(/\n/g, " ") : agentDisplayText(peer.agentId);
+    labels.set(peer.agentId, `${name} · peer`);
+  }
+  return labels;
+}
 /** Resolve names once per presentation snapshot, keeping Self anchored to the session. */
 export function agentLabels(agents: readonly Pick<AgentRecord, "agentId" | "name">[], selfId: string): Map<string, string> {
   const shorts = agentShortIds(agents);

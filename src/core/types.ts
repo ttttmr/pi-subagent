@@ -31,6 +31,8 @@ export interface SendResult {
   replyToMessageId?: string;
   replyWithinMs?: number;
   readAt?: string;
+  /** Present only when the recipient is a peer root rather than a tree Agent. */
+  peer?: { agentId: string; name?: string };
 }
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 
@@ -114,6 +116,31 @@ export interface AgentRecord {
   closedAt?: string;
 }
 
+/** Socket address key of a peer root; also the only part of a path a frame may supply. */
+export const PEER_ROOT_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+/**
+ * Characters that can break the line structure of a coordination envelope. An identifier that carries one is
+ * rejected rather than cleaned: sanitizing an ID would turn it into a different ID and break correlation.
+ */
+export const ENVELOPE_UNSAFE_PATTERN = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
+export const PEER_NAME_MAX = 256;
+export const PEER_CWD_MAX = 4096;
+
+/**
+ * The other end of a cross-root message. A peer root is not an AgentRecord: it never joins
+ * the tree. `direction` is set by local code only and is never taken from the network.
+ */
+export interface MessagePeer {
+  /** Durable logical identity of the peer root. */
+  agentId: string;
+  /** Socket address key; never derived from agentId. */
+  rootSessionId: string;
+  /** Self-claimed by the peer and sanitized; not authenticated. */
+  name?: string;
+  cwd?: string;
+  direction: "outbound" | "inbound";
+}
+
 /** Acceptance and context delivery are separate; neither implies execution success. */
 export interface MessageRecord {
   messageId: string;
@@ -127,6 +154,8 @@ export interface MessageRecord {
   error?: string;
   /** Internal compatibility marker for v2 edge-watchdog records; omitted from new writes. */
   legacyWatchdog?: boolean;
+  /** Present only for a cross-root message; exactly one endpoint is then the local root. */
+  peer?: MessagePeer;
   /** Whether the sender requests a correlated reply. */
   expectsReply: boolean;
   /** The request message this message completes; progress reports omit the field. */
@@ -280,6 +309,27 @@ export interface SendInput {
   replyToMessageId?: string;
   /** Reply bound in ms; defaults to DEFAULT_REPLY_WITHIN_MS when expectsReply is true. */
   replyWithinMs?: number;
+}
+
+/** A local root sending to a peer root. The peer is described, never registered as an Agent. */
+export interface PeerOutboundInput extends Omit<SendInput, "toAgentId"> {
+  peer: Omit<MessagePeer, "direction">;
+}
+
+/** Immutable sender-supplied fields of a cross-root message; the receiver owns every local state field. */
+export interface PeerInboundInput {
+  messageId: string;
+  fromAgentId: string;
+  fromRootSessionId: string;
+  fromName?: string;
+  fromCwd?: string;
+  toAgentId: string;
+  text: string;
+  delivery: MessageDelivery;
+  createdAt: string;
+  expectsReply: boolean;
+  replyWithinMs?: number;
+  replyToMessageId?: string;
 }
 
 export interface AgentRuntime {

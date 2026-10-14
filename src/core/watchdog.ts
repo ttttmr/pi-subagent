@@ -17,6 +17,8 @@ export const systemDeadlineScheduler: DeadlineScheduler = {
 
 /** Shared read-only deadline projection for scheduling and UI countdowns. */
 export function messageReplyDeadline(message: MessageRecord): number | undefined {
+  // The expectation belongs to the sender: an inbound peer mirror is never timed on the receiving side.
+  if (message.peer?.direction === "inbound") return;
   if (!message.expectsReply || message.replyWithinMs === undefined || message.doneAt !== undefined || message.completionCancelledAt !== undefined || message.status === "dropped" || message.status === "failed") return;
   const due = message.replyDueAt ? Date.parse(message.replyDueAt) : Date.parse(message.replyAlertedAt ?? message.createdAt) + message.replyWithinMs;
   return Number.isFinite(due) ? due : undefined;

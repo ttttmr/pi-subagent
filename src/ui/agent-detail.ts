@@ -4,7 +4,7 @@ import { visibleWidth, type Component, type TUI, type TuiMouseEvent, type TuiMou
 import type { StateCore } from "../core/state.ts";
 import type { AgentReadType, AgentRecord } from "../core/types.ts";
 import { readAgentHistory } from "../native/agent-history.ts";
-import { agentActive, agentClipLine, agentContentLines, agentDisplayText, agentInboundQueue, agentLabels, agentStateColor, agentStateLabel } from "./agent-format.ts";
+import { agentActive, agentClipLine, agentContentLines, agentDisplayText, agentInboundQueue, agentLabels, agentStateColor, agentStateLabel, withPeerLabels } from "./agent-format.ts";
 import { agentHistoryItemComponent } from "./agent-history-view.ts";
 import { AgentViewer } from "./agent-viewer.ts";
 
@@ -385,7 +385,7 @@ export class AgentDetail implements Component {
     if (this.cacheWidth !== width || this.cacheExpanded !== this.expanded) {
       this.cacheWidth = width; this.cacheExpanded = this.expanded; this.lineCache.clear();
     }
-    const labels = agentLabels(this.state.getAgents(), this.selfId);
+    const labels = withPeerLabels(agentLabels(this.state.getAgents(), this.selfId), this.state.getMessages(this.agentId));
     this.currentLabels = labels;
     // Labels change when agents are added, renamed or removed; re-render rows only when they do.
     const signature = [...labels.entries()].map(([id, name]) => `${id}=${name}`).sort().join(",");

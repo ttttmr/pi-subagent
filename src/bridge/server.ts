@@ -2,8 +2,11 @@ import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { createServer, connect, type Server, type Socket } from "node:net";
-import { createBridgeDecoder, encodeBridgeMessage } from "./protocol.ts";
+import { createBridgeDecoder, encodeBridgeMessage, isBridgeMessage, MAX_BRIDGE_LINE_BYTES } from "./protocol.ts";
 import type { BridgeMessage } from "./protocol.ts";
+import { StrictJsonlDecoder } from "../rpc/line-codec.ts";
+import { encodePeerFrame, isPeerFrame, isPeerRequestType, PEER_REQUEST_TIMEOUT_MS } from "../peer/protocol.ts";
+import type { PeerRequestFrame, PeerResponseFrame } from "../peer/protocol.ts";
 
 /** Default concurrent-socket ceiling for one BridgeServer; high enough not to gate a normal tree. */
 export const BRIDGE_DEFAULT_MAX_CONNECTIONS = 500;
@@ -31,6 +34,8 @@ export class BridgeServer {
   private readonly socketGenerations = new WeakMap<Socket, string>();
   private readonly handlers = new Set<(message: BridgeMessage, socket: Socket) => void>();
   private readonly disconnectHandlers = new Set<(agentId: string, connectionId: string) => void>();
+  /** Answers one peer request; absent when peers are disabled, in which case peer connections are dropped silently. */
+  private peerHandler?: (frame: PeerRequestFrame) => Promise<PeerResponseFrame | undefined>;
   private listening = false;
 
   constructor(private readonly options: BridgeServerOptions) {
@@ -62,6 +67,13 @@ export class BridgeServer {
   }
 
   getAgentId(socket: Socket): string | undefined { return this.socketAgents.get(socket); }
+
+  /**
+   * Serve peer requests on this socket. A peer connection has no Agent identity: it never enters
+   * `socketAgents`/`activeConnections` and never reaches `onMessage` handlers. Pass undefined to
+   * stop answering, which also hides this root from discovery.
+   */
+  setPeerHandler(handler: ((frame: PeerRequestFrame) => Promise<PeerResponseFrame | undefined>) | undefined): void { this.peerHandler = handler; }
 
   isAgentConnected(agentId: string, connectionId: string): boolean {
     const socket = this.activeConnections.get(agentId);
@@ -146,7 +158,11 @@ export class BridgeServer {
     // A peer that connects but never authenticates must not hold its slot indefinitely.
     const helloTimeout = setTimeout(() => { if (!authenticated) socket.destroy(); }, this.options.helloTimeoutMs ?? BRIDGE_HELLO_TIMEOUT_MS);
     const clearHelloTimeout = () => clearTimeout(helloTimeout);
-    const decoder = createBridgeDecoder((message) => {
+    const connectedAt = Date.now();
+    // Peer connections carry exactly one request. The mode is fixed in the first-frame callback,
+    // synchronously, so frames sharing a data chunk can never both be processed.
+    let peerMode: "pending" | "consumed" | undefined;
+    const handleBridge = (message: BridgeMessage) => {
       if (socket.destroyed || socket.writableEnded) return;
       if (!authenticated) {
         const expected = message.type === "hello" ? this.expectedConnections.get(message.agentId) : undefined;
@@ -163,8 +179,38 @@ export class BridgeServer {
         socket.write(encodeBridgeMessage({ type: "hello_ack", connectionId: message.connectionId }));
       }
       for (const handler of this.handlers) handler(message, socket);
-
-    }, () => socket.destroy());
+    };
+    const handlePeer = (frame: PeerRequestFrame) => {
+      const handler = this.peerHandler;
+      if (!handler) { socket.destroy(); return; }
+      clearHelloTimeout();
+      // The deadline runs from connection time. A request that only arrives after it has passed is dropped
+      // without ever reaching the handler: a timer would still let the handler run first.
+      const remaining = PEER_REQUEST_TIMEOUT_MS - (Date.now() - connectedAt);
+      if (remaining <= 0) { socket.destroy(); return; }
+      const deadline = setTimeout(() => socket.destroy(), remaining);
+      socket.once("close", () => clearTimeout(deadline));
+      void handler(frame).then((response) => {
+        if (!response || socket.destroyed || !socket.writable) { socket.destroy(); return; }
+        // Only `end` would leave the slot held until the peer closes its side.
+        socket.once("finish", () => socket.destroy());
+        socket.end(encodePeerFrame(response));
+      }, () => socket.destroy());
+    };
+    const decoder = new StrictJsonlDecoder<unknown>((value) => {
+      if (socket.destroyed || socket.writableEnded) return;
+      if (peerMode) { socket.destroy(); return; }
+      // A peer frame is recognized only on an unauthenticated connection's first frame. On an
+      // authenticated child connection it falls through to bridge validation and is rejected.
+      if (!authenticated && isPeerRequestType(value)) {
+        peerMode = "consumed";
+        if (!isPeerFrame(value)) { socket.destroy(); return; }
+        handlePeer(value as PeerRequestFrame);
+        return;
+      }
+      if (!isBridgeMessage(value)) throw new Error("BRIDGE_MESSAGE_INVALID: malformed bridge envelope");
+      handleBridge(value);
+    }, () => socket.destroy(), { maxLineBytes: MAX_BRIDGE_LINE_BYTES });
     socket.on("data", (chunk) => decoder.push(chunk));
     socket.on("end", () => decoder.end());
     socket.on("close", () => { clearHelloTimeout(); this.removeSocket(socket); });

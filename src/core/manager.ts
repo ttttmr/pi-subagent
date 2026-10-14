@@ -5,7 +5,11 @@ import type {
   AgentConfigureInput, AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
   OutcomeReceipt, ReadState, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort, WatchdogAlertReceipt,
 } from "./types.ts";
-import { BUSY_ACTIVITIES, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
+import { BUSY_ACTIVITIES, READ_CONFIRM_TIMEOUT_MS, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
+import type { AgentActivity, MessagePeer } from "./types.ts";
+import { PeerTransportError } from "../peer/protocol.ts";
+import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerRequestFrame } from "../peer/protocol.ts";
+import { PEER_RECEIPT_RETRY_MS, type PeerEndpoint } from "../peer/endpoint.ts";
 
 function formatUnexpectedExitMessage(event: Extract<RuntimeLifecycleEvent, { type: "exit" }>): string {
   const base = "Agent runtime exited without a confirmed close";
@@ -26,6 +30,12 @@ export class AgentManager {
   private readonly interrupts = new Set<string>();
   private lifecycleFailure?: Error;
   private readonly deadlines: MessageDeadlineWatchdog;
+  private peer?: PeerEndpoint;
+  /** One per in-flight peer send: registered before the frame leaves, so a read acknowledgement that beats the ack is kept. */
+  private readonly peerReadWaiters = new Map<string, { promise: Promise<string>; resolve: (readAt: string) => void }>();
+  private readonly peerReceipts = new Set<Promise<void>>();
+  private readonly peerReceiptTimers = new Set<ReturnType<typeof setTimeout>>();
+  private peerDisposed = false;
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
   private recordLifecycleFailure(error: unknown): void {
@@ -49,7 +59,23 @@ export class AgentManager {
   }
 
   /** Release armed deadline timers; the next manager over the same port re-arms them. */
-  dispose(): void { this.deadlines.dispose(); }
+  dispose(): void {
+    this.deadlines.dispose();
+    this.peerDisposed = true;
+    for (const timer of this.peerReceiptTimers) clearTimeout(timer);
+    this.peerReceiptTimers.clear();
+  }
+
+  /** Attach the network side of peer messaging; without it every peer path is unavailable. */
+  setPeerEndpoint(endpoint: PeerEndpoint | undefined): void { this.peer = endpoint; }
+
+  /** Wait (bounded) for in-flight peer receipts, e.g. dropped notices during shutdown. */
+  async flushPeerReceipts(timeoutMs: number): Promise<void> {
+    if (!this.peerReceipts.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled([...this.peerReceipts]), new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+    clearTimeout(timer);
+  }
 
   async create(input: AgentCreateInput): Promise<{ agent: AgentRecord; observation: RuntimeObservation }> {
     this.assertHealthy();
@@ -134,15 +160,7 @@ export class AgentManager {
       ? this.markDelivered(message.messageId, result.observation?.observedAt)
       : this.state.markMessageDelivery(message.messageId, status, result.error);
     if (stored.status === "failed" || stored.status === "dropped") this.deadlines.disarm(stored.messageId);
-    return {
-      messageId: stored.messageId, fromAgentId: stored.fromAgentId, toAgentId: stored.toAgentId,
-      delivery: stored.delivery, status: stored.status, readState: this.readState(stored), createdAt: stored.createdAt,
-      ...(stored.error ? { error: stored.error } : {}),
-      expectsReply: stored.expectsReply,
-      ...(stored.replyToMessageId ? { replyToMessageId: stored.replyToMessageId } : {}),
-      ...(stored.replyWithinMs !== undefined ? { replyWithinMs: stored.replyWithinMs } : {}),
-      ...(stored.readAt ? { readAt: stored.readAt } : {}),
-    };
+    return this.sendResult(stored);
   }
 
   /**
@@ -150,13 +168,27 @@ export class AgentManager {
    * queues it behind the current turn, which can take arbitrarily long; an idle one
    * should have flushed it, so an overdue ack there is worth surfacing separately.
    */
-  private readState(message: MessageRecord): ReadState {
+  private readState(message: MessageRecord, peerActivity?: AgentActivity): ReadState {
     if (message.status === "delivered") return "read";
     if (message.status === "failed") return "rejected";
     if (message.status === "dropped") return "dropped";
     if (message.status !== "accepted") return "unknown";
-    const recipient = this.state.getAgent(message.toAgentId);
-    return recipient && BUSY_ACTIVITIES.includes(recipient.activity) ? "queued" : "unconfirmed";
+    // A peer root is not an Agent record; its own ack says whether it was busy.
+    const activity = message.peer ? peerActivity : this.state.getAgent(message.toAgentId)?.activity;
+    return activity && BUSY_ACTIVITIES.includes(activity) ? "queued" : "unconfirmed";
+  }
+
+  private sendResult(stored: MessageRecord, peerActivity?: AgentActivity): SendResult {
+    return {
+      messageId: stored.messageId, fromAgentId: stored.fromAgentId, toAgentId: stored.toAgentId,
+      delivery: stored.delivery, status: stored.status, readState: this.readState(stored, peerActivity), createdAt: stored.createdAt,
+      ...(stored.error ? { error: stored.error } : {}),
+      expectsReply: stored.expectsReply,
+      ...(stored.replyToMessageId ? { replyToMessageId: stored.replyToMessageId } : {}),
+      ...(stored.replyWithinMs !== undefined ? { replyWithinMs: stored.replyWithinMs } : {}),
+      ...(stored.readAt ? { readAt: stored.readAt } : {}),
+      ...(stored.peer ? { peer: { agentId: stored.peer.agentId, ...(stored.peer.name ? { name: stored.peer.name } : {}) } } : {}),
+    };
   }
 
   /**
@@ -300,7 +332,9 @@ export class AgentManager {
   /** Push one terminal outcome into the sender's own session; omitted senders keep only the status. */
   private notifyOutcome(message: MessageRecord, outcome: OutcomeReceipt["outcome"], observedAt: string, error?: string): void {
     if (message.fromAgentId === message.toAgentId) return;
-    const sender = this.state.getAgent(message.fromAgentId), peer = this.state.getAgent(message.toAgentId);
+    // An inbound peer message's sender is another root: its outcome travels as a peer frame, not a session injection.
+    if (message.peer?.direction === "inbound") { this.sendPeerReceipt(message, outcome, observedAt, error); return; }
+    const sender = this.state.getAgent(message.fromAgentId), peer = this.state.getAgent(message.toAgentId) ?? (message.peer ? { name: message.peer.name } : undefined);
     try { this.runtimes.get(message.fromAgentId)?.deliverOutcomeReceipt?.({ toAgentId: message.fromAgentId, peerAgentId: message.toAgentId, messageId: message.messageId, outcome, observedAt, ...(sender?.name ? { senderName: sender.name } : {}), ...(peer?.name ? { peerName: peer.name } : {}), ...(error ? { error } : {}) }); }
     catch { /* receipts are best-effort bookkeeping, never lifecycle failures */ }
   }
@@ -385,7 +419,8 @@ export class AgentManager {
   /** The alert goes to the message sender — whoever set the bound owns the expectation. */
   private notifyWatchdogAlert(message: MessageRecord, observedAt: string, expiredReplyDueAt?: string): void {
     const target = this.state.getAgent(message.toAgentId);
-    const name = target?.name ?? message.toAgentId;
+    const name = target?.name ?? message.peer?.name ?? message.toAgentId;
+    const inspect = message.peer ? "inspect with agent_peers" : "inspect with agent_status / agent_read";
     const replyDueAt = expiredReplyDueAt ?? message.replyDueAt ?? new Date(Date.parse(message.replyAlertedAt ?? message.createdAt) + (message.replyWithinMs ?? 0)).toISOString();
     const waitedMs = Math.max(0, Date.parse(observedAt) - Date.parse(message.createdAt));
     const expected = `${Math.round((message.replyWithinMs ?? 0) / 60_000)}min`;
@@ -397,7 +432,7 @@ export class AgentManager {
     const receipt: WatchdogAlertReceipt = {
       toAgentId: message.fromAgentId, childAgentId: message.toAgentId, alertKind: "overdue",
       ...(target?.name ? { childName: target.name } : {}),
-      message: boundedText(`Agent did not reply within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · alert #${alertCount} · ${evidence} · ${state} · inspect with agent_status / agent_read`, RUNTIME_FAULT_MESSAGE_MAX, "reply overdue"),
+      message: boundedText(`Agent did not reply within ${expected}: ${name} (${message.toAgentId}) · message ${message.messageId} · alert #${alertCount} · ${evidence} · ${state} · ${inspect}`, RUNTIME_FAULT_MESSAGE_MAX, "reply overdue"),
       alertCount,
       messageId: message.messageId, replyDueAt, waitedMs,
       ...(message.readAt ? { readAt: message.readAt } : {}),
@@ -406,6 +441,211 @@ export class AgentManager {
     };
     try { this.runtimes.get(message.fromAgentId)?.deliverWatchdogAlert?.(receipt); }
     catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
+  }
+
+  // ───────────────────────────── peer roots ─────────────────────────────
+
+  /**
+   * Send to a peer root. The local root is the only legal sender; the peer is described, never registered
+   * as an Agent. Mirrors `send`: accepted, then up to a short read window, then a later receipt upgrades it.
+   */
+  async sendPeer(input: Omit<SendInput, "toAgentId"> & { peer: Omit<MessagePeer, "direction"> }): Promise<SendResult> {
+    this.assertHealthy();
+    const message = this.state.acceptPeerOutbound(input);
+    this.deadlines.arm(message);
+    if (message.replyToMessageId) this.completeReply(message);
+    return this.deliverPeer(message);
+  }
+
+  private async deliverPeer(message: MessageRecord): Promise<SendResult> {
+    const endpoint = this.peer;
+    const peer = message.peer!;
+    if (!endpoint) return this.finishPeerSend(message, "failed", "PEER_DISABLED: peer messaging is not available");
+    const local = endpoint.local();
+    const frame: PeerMessageFrame = {
+      type: "peer_message", messageId: message.messageId, fromAgentId: message.fromAgentId, fromRootSessionId: local.rootSessionId,
+      ...(local.name ? { fromName: local.name } : {}), ...(local.cwd ? { fromCwd: local.cwd } : {}),
+      toAgentId: message.toAgentId, text: message.text, delivery: message.delivery, createdAt: message.createdAt, expectsReply: message.expectsReply,
+      ...(message.replyWithinMs === undefined ? {} : { replyWithinMs: message.replyWithinMs }),
+      ...(message.replyToMessageId === undefined ? {} : { replyToMessageId: message.replyToMessageId }),
+    };
+    // Registered before the frame leaves: the receiver may read and acknowledge before its ack arrives.
+    let resolveRead!: (readAt: string) => void;
+    const read = new Promise<string>((resolve) => { resolveRead = resolve; });
+    this.peerReadWaiters.set(message.messageId, { promise: read, resolve: resolveRead });
+    try {
+      let ack: PeerAckFrame | undefined;
+      // `possiblySent` is sticky across attempts: once any attempt may have reached the receiver, a later
+      // "peer absent" cannot prove the message was never delivered.
+      let possiblySent = false;
+      let failure: PeerTransportError | undefined;
+      // A repeat with the same messageId is idempotent at the receiver, so one retry is safe.
+      for (let attempt = 0; attempt < 2 && !ack; attempt++) {
+        try {
+          const response = await endpoint.transport.message({ agentId: peer.agentId, rootSessionId: peer.rootSessionId }, frame);
+          // An answer to some other message is not an answer to this one.
+          if (response.messageId !== message.messageId) throw new PeerTransportError("invalid", "peer_ack names a different message");
+          ack = response; failure = undefined;
+        } catch (error) {
+          failure = error instanceof PeerTransportError ? error : new PeerTransportError("invalid", String(error));
+          if (failure.kind !== "offline") possiblySent = true;
+          // A peer that is simply absent will not answer a retry either.
+          else break;
+        }
+      }
+      // Read evidence that already arrived is authoritative whatever happened to the ack.
+      const early = ack?.status === "delivered" && ack.readAt ? ack.readAt : await this.settledRead(read);
+      if (!ack) {
+        if (early) return this.sendResult(this.markDelivered(message.messageId, early));
+        // Only a failure with no chance of delivery is a definite failure; anything else stays undecided.
+        if (failure?.kind === "offline" && !possiblySent) return this.finishPeerSend(message, "failed", `PEER_OFFLINE: ${failure.message}`);
+        return this.finishPeerSend(message, "unknown", failure?.message ?? "PEER_UNKNOWN");
+      }
+      if (ack.result === "rejected") return this.finishPeerSend(message, "failed", ack.error ?? "PEER_REJECTED");
+      // A repeat reports the receiver's known state; map every one of them, never invent "still queued".
+      if (ack.status === "dropped" || ack.status === "failed") return this.finishPeerSend(message, ack.status, ack.error);
+      if (ack.status === "unknown" && !early) return this.finishPeerSend(message, "unknown", ack.error ?? "PEER_UNKNOWN: receiver restarted before the message was read");
+      let readAt = early;
+      if (!readAt) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        readAt = await Promise.race([read, new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), endpoint.readConfirmTimeoutMs ?? READ_CONFIRM_TIMEOUT_MS); })]);
+        clearTimeout(timer);
+      }
+      if (readAt) return this.sendResult(this.markDelivered(message.messageId, readAt), ack.activity);
+      return this.sendResult(this.state.markMessageDelivery(message.messageId, "accepted"), ack.activity);
+    } finally { this.peerReadWaiters.delete(message.messageId); }
+  }
+
+  /** A read acknowledgement that has already been delivered to the waiter, without waiting for a new one. */
+  private async settledRead(read: Promise<string>): Promise<string | undefined> {
+    const none = Symbol("pending");
+    const value = await Promise.race([read, Promise.resolve(none)]);
+    return value === none ? undefined : (value as string);
+  }
+
+  private finishPeerSend(message: MessageRecord, status: MessageRecord["status"], error?: string): SendResult {
+    const stored = this.state.markMessageDelivery(message.messageId, status, error);
+    if (stored.status === "failed" || stored.status === "dropped") this.deadlines.disarm(stored.messageId);
+    return this.sendResult(stored);
+  }
+
+  /** Answer one peer request. `peer_info` is handled by the owner of the session, not here. */
+  async handlePeerRequest(frame: PeerRequestFrame): Promise<PeerAckFrame | undefined> {
+    if (frame.type === "peer_message") return this.receivePeer(frame);
+    if (frame.type === "peer_delivered") return this.onPeerDelivered(frame);
+    if (frame.type === "peer_dropped") return this.onPeerDropped(frame);
+    return undefined;
+  }
+
+  private reject(messageId: string, error: string): PeerAckFrame { return { type: "peer_ack", messageId, result: "rejected", error }; }
+
+  /** Synchronous on purpose: no await between the admission gate and the append, so no window to change under it. */
+  receivePeer(frame: PeerMessageFrame): PeerAckFrame {
+    const endpoint = this.peer;
+    if (!endpoint) return this.reject(frame.messageId, "PEER_DISABLED: peer messaging is not available");
+    const refused = endpoint.admit();
+    if (refused) return this.reject(frame.messageId, refused);
+    try { this.assertHealthy(); } catch (error) { return this.reject(frame.messageId, `PEER_UNAVAILABLE: ${String(error)}`); }
+    const local = endpoint.local();
+    if (frame.toAgentId !== local.agentId) return this.reject(frame.messageId, "PEER_TARGET_MISMATCH: not this root");
+    // A repeat of an accepted message is not new traffic, so it must not be refused by the limiter.
+    const repeated = this.state.getMessage(frame.messageId) !== undefined;
+    if (!repeated && endpoint.limiter && !endpoint.limiter.allow(frame.fromAgentId)) return this.reject(frame.messageId, "PEER_RATE_LIMITED: too many peer messages");
+    let accepted;
+    try {
+      accepted = this.state.acceptPeerInbound({
+        messageId: frame.messageId, fromAgentId: frame.fromAgentId, fromRootSessionId: frame.fromRootSessionId,
+        ...(frame.fromName ? { fromName: frame.fromName } : {}), ...(frame.fromCwd ? { fromCwd: frame.fromCwd } : {}),
+        toAgentId: frame.toAgentId, text: frame.text, delivery: frame.delivery, createdAt: frame.createdAt, expectsReply: frame.expectsReply,
+        ...(frame.replyWithinMs === undefined ? {} : { replyWithinMs: frame.replyWithinMs }),
+        ...(frame.replyToMessageId === undefined ? {} : { replyToMessageId: frame.replyToMessageId }),
+      });
+    } catch (error) {
+      const text = String(error instanceof StateError ? error.message : error);
+      return this.reject(frame.messageId, text.startsWith("PEER_") || /^[A-Z_]+:/.test(text) ? text : `PEER_REJECTED: ${text}`);
+    }
+    if (accepted.duplicate) {
+      // Never replay: report what is already known, and never answer a terminal state as accepted.
+      const known = accepted.message;
+      return { type: "peer_ack", messageId: known.messageId, result: "accepted", status: known.status, ...(known.readAt ? { readAt: known.readAt } : {}), ...(endpoint.activity() ? { activity: endpoint.activity() } : {}), ...(known.error ? { error: known.error } : {}) };
+    }
+    try { endpoint.enqueueInbound(accepted.message); }
+    catch (error) {
+      try { this.state.markMessageDelivery(accepted.message.messageId, "failed", `PEER_ENQUEUE_FAILED: ${String(error)}`); } catch (inner) { this.recordLifecycleFailure(inner); }
+      return this.reject(frame.messageId, `PEER_ENQUEUE_FAILED: ${String(error)}`);
+    }
+    // A reply proves its author read the request even if that read receipt was lost.
+    if (accepted.message.replyToMessageId) this.completeReply(accepted.message);
+    if (accepted.inferredRead) this.onPeerReadEvidence(accepted.inferredRead, accepted.inferredRead.readAt ?? frame.createdAt);
+    const activity = endpoint.activity();
+    return { type: "peer_ack", messageId: accepted.message.messageId, result: "accepted", ...(activity ? { activity } : {}) };
+  }
+
+  /** Apply read evidence to a peer request: wake an inline sender, or upgrade and notify exactly once. */
+  private onPeerReadEvidence(request: MessageRecord, readAt: string): void {
+    const waiter = this.peerReadWaiters.get(request.messageId);
+    if (waiter) { waiter.resolve(readAt); return; }
+    this.notifyOutcome(request, "delivered", readAt);
+  }
+
+  /** A receipt must match a local outbound peer record in every identifying field before it may change anything. */
+  private outboundForReceipt(frame: PeerDeliveredFrame | PeerDroppedFrame): MessageRecord | PeerAckFrame {
+    const message = this.state.getMessage(frame.messageId);
+    const peer = message?.peer;
+    if (!message || !peer || peer.direction !== "outbound" || peer.agentId !== frame.readerAgentId || peer.rootSessionId !== frame.readerRootSessionId ||
+      message.toAgentId !== frame.readerAgentId || message.fromAgentId !== frame.toAgentId) return this.reject(frame.messageId, "PEER_RECEIPT_UNKNOWN: no matching outbound message");
+    return message;
+  }
+
+  private onPeerDelivered(frame: PeerDeliveredFrame): PeerAckFrame {
+    const message = this.outboundForReceipt(frame);
+    if ("type" in message) return message;
+    const wasDelivered = message.status === "delivered";
+    // Persist the read first, always. The waiter only decides whether a separate receipt is also needed:
+    // letting it stand in for the write would lose the evidence if the original ack never arrives.
+    const stored = this.markDelivered(message.messageId, frame.readAt);
+    const waiter = this.peerReadWaiters.get(message.messageId);
+    if (waiter) waiter.resolve(stored.readAt ?? frame.readAt);
+    else if (!wasDelivered && stored.status === "delivered") this.notifyOutcome(stored, "delivered", frame.readAt);
+    return { type: "peer_ack", messageId: message.messageId, result: "accepted", status: stored.status };
+  }
+
+  private onPeerDropped(frame: PeerDroppedFrame): PeerAckFrame {
+    const message = this.outboundForReceipt(frame);
+    if ("type" in message) return message;
+    const stored = this.state.markMessageDelivery(message.messageId, "dropped", frame.error ?? "PI_SUBAGENT_DROPPED: peer ended before reading");
+    // A read that already landed is authoritative: a late drop notice must neither overwrite it nor cancel a reply wait that is still valid.
+    if (stored.status === "dropped") {
+      this.deadlines.disarm(message.messageId);
+      if (message.status !== "dropped") this.notifyOutcome(stored, "dropped", frame.observedAt, stored.error);
+    }
+    return { type: "peer_ack", messageId: message.messageId, result: "accepted", status: stored.status };
+  }
+
+  /** Tell a peer its message was read or dropped; best effort, retried while this process lives. */
+  private sendPeerReceipt(message: MessageRecord, outcome: OutcomeReceipt["outcome"], observedAt: string, error?: string): void {
+    const endpoint = this.peer, peer = message.peer;
+    if (!endpoint || !peer || this.peerDisposed) return;
+    const local = endpoint.local();
+    const target = { agentId: peer.agentId, rootSessionId: peer.rootSessionId };
+    const base = { messageId: message.messageId, readerAgentId: local.agentId, readerRootSessionId: local.rootSessionId, toAgentId: message.fromAgentId };
+    const attempt = (): Promise<PeerAckFrame> => outcome === "delivered"
+      ? endpoint.transport.delivered(target, { type: "peer_delivered", ...base, readAt: message.readAt ?? observedAt })
+      : endpoint.transport.dropped(target, { type: "peer_dropped", ...base, observedAt, ...(error ? { error: boundedText(error, 2048) } : {}) });
+    const schedule = endpoint.receiptRetryMs ?? PEER_RECEIPT_RETRY_MS;
+    const run = (async () => {
+      for (const delay of schedule) {
+        if (delay > 0) await new Promise<void>((resolve) => { const timer = setTimeout(() => { this.peerReceiptTimers.delete(timer); resolve(); }, delay); timer.unref?.(); this.peerReceiptTimers.add(timer); });
+        if (this.peerDisposed) return;
+        try {
+          const ack = await attempt();
+          // Only a matching, accepted answer ends the retries; anything else is tried again on the next slot.
+          if (ack.messageId === message.messageId && ack.result === "accepted") return;
+        } catch { /* retry on the next slot; the sender's reply also proves the read */ }
+      }
+    })().catch(() => {});
+    this.peerReceipts.add(run);
+    void run.finally(() => this.peerReceipts.delete(run));
   }
 
   /** Parent exit stops processes without deliberately closing persistent relationships. */

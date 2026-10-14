@@ -2,7 +2,7 @@ import { getMarkdownTheme, type KeybindingsManager, type Theme } from "@earendil
 import { Box, Markdown, Spacer, Text, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { StateCore } from "../core/state.ts";
 import type { MessageRecord } from "../core/types.ts";
-import { agentClipLine, agentDisplayText, agentLabels } from "./agent-format.ts";
+import { agentClipLine, agentDisplayText, agentLabels, withPeerLabels } from "./agent-format.ts";
 
 /** Read-only pending inbound messages, including the message-box window and native queue. */
 export class AgentMessageBox implements Component {
@@ -65,8 +65,8 @@ export class AgentMessageBox implements Component {
   render(width: number): string[] {
     const framed = width >= 12;
     const inner = Math.max(1, width - (framed ? 4 : 0));
-    const labels = agentLabels(this.state.getAgents(), this.selfId);
     const messages = this.state.getMessages(this.agentId).filter((message) => message.toAgentId === this.agentId && message.status === "accepted");
+    const labels = withPeerLabels(agentLabels(this.state.getAgents(), this.selfId), messages);
     const previousBlocks = this.blocks;
     const anchorIndex = previousBlocks.findIndex((block) => this.scroll >= block.start && this.scroll < block.start + block.height);
     const anchor = previousBlocks[anchorIndex];

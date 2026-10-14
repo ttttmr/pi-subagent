@@ -32,7 +32,7 @@ function plain(component: Component, width = 100): string[] {
   return lines.map(agentDisplayText);
 }
 
-test("Self is label-only and cannot open details or messages in either viewer", () => {
+test("Self is a label: no details or state, but its own inbox is reachable through its badge", () => {
   const { state } = fixture(1);
   state.configureAgent("root", { model: { provider: "test", id: "self-model" }, thinkingLevel: "high" });
   state.acceptMessage({ fromAgentId: "a0", toAgentId: "root", text: "pending", expectsReply: true });
@@ -42,15 +42,51 @@ test("Self is label-only and cannot open details or messages in either viewer", 
       (id) => opened.push(id), () => {}, { compact, openMessages: (id) => queued.push(id) });
     const lines = plain(view);
     const y = lines.findIndex((line) => line.includes("Self"));
-    assert.match(lines[y]!, /Self\s*│$/);
-    assert.doesNotMatch(lines[y]!, /self-model|idle|WD|↓|high/);
+    // Still no model, state, watchdog or thinking on the Self row; only the inbox depth.
+    assert.match(lines[y]!, /Self · ↓1\s*│$/);
+    assert.doesNotMatch(lines[y]!, /self-model|idle|WD|high/);
+    // Clicking the label or pressing Enter opens nothing; only the badge and `m` open the inbox.
     view.handleMouse(mouse("click", 6, y));
-    view.handleInput("\r"); view.handleInput("m");
+    view.handleInput("\r");
     assert.deepEqual(opened, []); assert.deepEqual(queued, []);
+    view.handleMouse(mouse("click", lines[y]!.indexOf("↓") + 1, y));
+    assert.deepEqual(queued.splice(0), ["root"]);
+    view.handleInput("m");
+    assert.deepEqual(queued.splice(0), ["root"]);
     view.handleMouse(mouse("click", 8, lines.findIndex((line) => line.includes("Worker 0"))));
     assert.equal(opened.pop(), "a0");
     view.dispose();
   }
+});
+
+test("a lone root shows its widget only while it has queued inbound mail, from a child or a peer", () => {
+  const port = new FakeNativeStatePort({ rootSessionId: "lone-root" });
+  const state = new StateCore(port);
+  state.registerRoot({ agentId: "root", name: "Root", cwd: "/project", childSessionFile: "/missing/root.jsonl" });
+  const queued: string[] = [];
+  const compact = new AgentViewer(state, "root", false, theme, keys, () => {}, () => 30, () => {}, () => {}, { compact: true, openMessages: (id) => queued.push(id) });
+  assert.deepEqual(compact.render(100), [], "no relations and nothing pending: hidden, as before");
+  state.acceptPeerInbound({ messageId: "p1", fromAgentId: "peer-x", fromRootSessionId: "peer-root-session-1", fromName: "Beta", toAgentId: "root", text: "hello from another root", delivery: "followUp", createdAt: new Date().toISOString(), expectsReply: false });
+  const lines = plain(compact);
+  assert.ok(lines.length > 0, "visible with a pending peer message");
+  assert.match(lines.find((line) => line.includes("Self"))!, /Self · ↓1/);
+  compact.handleMouse(mouse("click", lines.find((line) => line.includes("Self"))!.indexOf("↓") + 1, lines.findIndex((line) => line.includes("Self"))));
+  assert.deepEqual(queued, ["root"]);
+  state.markMessageDelivery("p1", "delivered");
+  assert.deepEqual(compact.render(100), [], "hidden again once the inbox is empty");
+  compact.dispose();
+});
+
+test("the Message Box merges child and peer mail in one inbox and marks where each came from", () => {
+  const { state } = fixture(1);
+  state.acceptMessage({ fromAgentId: "a0", toAgentId: "root", text: "from my child" });
+  state.acceptPeerInbound({ messageId: "p1", fromAgentId: "peer-x", fromRootSessionId: "peer-root-session-1", fromName: "Beta\nforged line", toAgentId: "root", text: "from another root", delivery: "followUp", createdAt: new Date().toISOString(), expectsReply: false });
+  const box = new AgentMessageBox(state, "root", "root", theme, keys, () => {}, () => 40, () => {});
+  const text = plain(box).join("\n");
+  assert.match(text, /From Worker 0/);
+  assert.match(text, /From Beta forged line · peer/, "a peer is labelled as one and its name cannot break the line");
+  assert.match(text, /from my child/); assert.match(text, /from another root/);
+  box.dispose();
 });
 
 test("shared compact and expanded lists scroll without more and route row/badge clicks separately", () => {

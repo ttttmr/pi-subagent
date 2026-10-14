@@ -1,7 +1,7 @@
 import { getSettingsListTheme, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { SettingsList, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult, type TuiMode } from "@earendil-works/pi-tui";
 import type { StateCore } from "../core/state.ts";
-import { AGENT_STATES, type AgentRecord } from "../core/types.ts";
+import { AGENT_STATES, BUSY_ACTIVITIES, type AgentRecord } from "../core/types.ts";
 import { agentClipLine, agentInboundQueue, agentLabels, agentStateColor } from "./agent-format.ts";
 import { agentRowText, agentWatchdogLabel } from "./agent-row.ts";
 import { AGENT_FILTER_MODES, agentFilterLabel, agentFilterMode, agentFilterSelection, agentFilterSet, agentTreeRows, type AgentFilter, type AgentFilterMode, type AgentTreeRow } from "./agent-filter.ts";
@@ -95,7 +95,8 @@ export class AgentViewer implements Component {
     if (!row) return;
     this.select(row.agentId);
     if (event.x >= row.badgeStart && event.x < row.badgeEnd) this.options.openMessages?.(row.agentId);
-    else this.openDetail(row.agentId);
+    // Self has an inbox but no detail panel: only its badge is clickable.
+    else if (row.agentId !== this.selfId) this.openDetail(row.agentId);
     this.requestRender();
     // Never steal the editor's keyboard focus on a persistent widget click.
     return { handled: true };
@@ -108,7 +109,8 @@ export class AgentViewer implements Component {
     }
     const match = (key: Parameters<KeybindingsManager["matches"]>[1]) => this.keys.matches(data, key);
     if (match("tui.select.cancel")) { if (this.options.compact) this.done(); else this.close(); return; }
-    if (data === "m") { if (this.selectedId !== this.selfId) this.options.openMessages?.(this.selectedId); return; }
+    // Self has no detail panel, but it does have an inbox: child, parent and peer messages all queue there.
+    if (data === "m") { this.options.openMessages?.(this.selectedId); return; }
     if (data === "f" && !this.options.compact) this.openFilter();
     else {
       const rows = this.treeRows(), index = rows.findIndex((row) => row.agent.agentId === this.selectedId);
@@ -134,7 +136,9 @@ export class AgentViewer implements Component {
     if (framed) width -= 4;
     const agents = this.agents(), labels = agentLabels(this.state.getAgents(), this.selfId), tree = this.treeRows();
     this.mouseRows = []; this.treeBounds = undefined; this.filterOrigin = undefined;
-    if (this.options.compact && (!agents.some((agent) => agent.agentId === (this.options.scopeId ?? this.selfId)) || tree.length <= 1)) return [];
+    // A lone root is normally hidden, but queued inbound mail (from a peer root, say) needs a visible way in.
+    const selfPending = this.historical ? 0 : this.state.countInbound(this.selfId, "accepted");
+    if (this.options.compact && (!agents.some((agent) => agent.agentId === (this.options.scopeId ?? this.selfId)) || (tree.length <= 1 && selfPending === 0))) return [];
     const panel = this.focus === "filter" ? this.panel : undefined;
     const panelLines = panel ? panel.render(width).map((line) => agentClipLine(line, width)) : [];
     // Frame, header and two footer lines cost five rows; keep the whole panel inside the overlay height.
@@ -149,8 +153,18 @@ export class AgentViewer implements Component {
     const now = Date.now(), messages = this.historical ? [] : this.state.getMessages();
     const treeBody = tree.slice(this.treeOffset, this.treeOffset + height).map(({ agent, depth, structural }, index) => {
         const prefix = `${agent.agentId === this.selectedId ? "›" : " "}${"  ".repeat(Math.min(depth, 6))}${this.collapsed.has(agent.agentId) ? "+" : depth ? "└" : "·"} `;
-        // Self is a relationship anchor, not an inspectable agent row.
-        if (agent.agentId === this.selfId) return this.theme.fg("accent", agentClipLine(`${prefix}Self`, width));
+        // Self is a relationship anchor, not an inspectable agent row; it only shows its own inbox depth.
+        if (agent.agentId === this.selfId) {
+          const own = this.historical ? 0 : this.state.countInbound(agent.agentId, "accepted");
+          const selfBadge = own > 0 ? ` · ↓${own}` : "";
+          const base = agentClipLine(`${prefix}Self`, width);
+          const selfText = selfBadge && visibleWidth(base) + visibleWidth(selfBadge) <= width ? base + this.theme.fg(BUSY_ACTIVITIES.includes(agent.activity) ? "dim" : "warning", selfBadge) : base;
+          if (selfBadge) {
+            const end = visibleWidth(selfText);
+            this.mouseRows.push({ y: index + 1 + (framed ? 1 : 0), agentId: agent.agentId, badgeStart: end - visibleWidth(selfBadge) + (framed ? 2 : 0), badgeEnd: end + (framed ? 2 : 0) });
+          }
+          return this.theme.fg("accent", selfText);
+        }
         // Accepted inbound stays queued behind a busy turn; an idle recipient is overdue.
         const pending = this.state.countInbound(agent.agentId, "accepted");
         const queue = agentInboundQueue(agent, pending);
