@@ -301,9 +301,9 @@ export class NativeProcessRuntime implements AgentRuntime {
     if (!this.rpc || this.rpc.exited) return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" };
     try {
       // Interrupt pauses the current turn only. Queued inbound messages stay in the
-      // native queue, matching Pi's own abort semantics, so an interrupted agent still
-      // reads what was already sent to it. clear_queue belongs to Esc-to-discard, which
-      // this control does not express.
+      // native queue and are not dropped — but native abort does not kick the queue,
+      // so the child sits idle until the next message wakes it and drains it together.
+      // clear_queue belongs to Esc-to-discard, which this control does not express.
       const abort = await this.rpc.request({ type: "abort" }, this.options.abortTimeoutMs ?? ABORT_TIMEOUT_MS);
       return { accepted: abort.success, observedAt: new Date().toISOString(), error: abort.success ? undefined : "PI_SUBAGENT_ABORT_REJECTED" };
     } catch (error) {

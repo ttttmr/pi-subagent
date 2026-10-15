@@ -193,9 +193,10 @@ export class AgentManager {
 
   /**
    * Interrupt pauses the current turn and nothing else. Queued inbound messages stay in
-   * the native queue, so an interrupted agent still reads what was already sent to it and
-   * the sender keeps a live message rather than a dropped one. Closing or exiting the
-   * reader is what makes queued messages undeliverable, and those paths still drop them.
+   * the native queue and are not dropped — but the agent does not consume them on its own
+   * after the interrupt: it stays idle until the next message wakes it and drains the queue.
+   * Closing or exiting the reader is what makes queued messages undeliverable, and those
+   * paths still drop them.
    */
   async interrupt(callerId: string, agentId: string) {
     this.assertHealthy();

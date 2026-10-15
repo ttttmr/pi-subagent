@@ -41,7 +41,7 @@ pi --extension . \
 | `agent_read({agentId,types?,limit?,page?,order?})` | 立即分页读取自己或后代的可见原生历史；类型为 user/assistant/agent_message/tool_call/tool_result/event，无 wait 参数。排序与翻页独立：`order` 排序合并时间线（默认 newest，页 1 从最新活动开始；oldest 按时间正序），`page` 在该序列上翻页；重新读页 1 即可看到新增条目（含投递状态更新）。注入的 delivery receipt、turn error、runtime fault、watchdog 告警以 `event` 条目出现 |
 | `agent_list({recursive?,states?,excludeStates?,limit?,page?,order?})` | self/直接 parent 固定头部，children/descendants 按创建时间排序分页（默认 newest，`order: "oldest"` 反转）；可选 `states` 只保留给定生命周期状态，`excludeStates` 在分页前先排除这些状态，两者默认都不筛选、都作用于候选集合，因此页码不会被空页打断；self/parent 始终返回；`total` 报告过滤后的集合大小；保留已退出记录 |
 | `agent_status({agentId,detail?})` | 执行观察，不是工作成功或业务结果；另报告 `pendingInbound`，即目标尚未读取的排队消息数。默认输出有界，省略冻结的 profile prompt；`detail: true` 返回完整记录 |
-| `agent_interrupt({agentId})` | 暂停后代的当前回合，保留进程、会话、后代与排队输入。排队消息仍可读，被中断的 Agent 之后仍能读到已发给它的内容，并接着执行那个排队回合。因为它要等子 Agent 变为 idle，所以会在队列排空后才返回；排队回合很长时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认，用 `agent_status` 查看），而不是报失败。不撤销已发生副作用 |
+| `agent_interrupt({agentId})` | 暂停后代的当前回合，保留进程、会话、后代与排队输入。排队消息留在原生队列里**不会丢**，但 agent 中断后**不会自动消化**，停在 `idle` 直到下一条消息把它唤醒，届时队列里的消息一起被投递处理。因为它要等子 Agent 变为 idle，所以会在队列排空后才返回；排队回合很长时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认，用 `agent_status` 查看），而不是报失败。不撤销已发生副作用 |
 | `agent_close({agentId})` | 关闭指定后代整棵子树，逐进程确认退出，保留历史。调用者名下指向该子树、且已读取的消息会取消完成等待；未读消息由生命周期清理丢弃 |
 | `agent_resume({agentId})` | 显式重开 closed 后代，沿用 ID/session/config，不启动模型回合；closed 祖先须先重开 |
 | `agent_config({agentId,model?,thinking?})` | 修改严格后代的 model 和/或 thinking；open 立即生效，stopped 在下次唤醒时使用。至少提供一个字段，不启动模型回合。Pi 可能按目标模型能力 clamp thinking，实际回读值会被保留 |
