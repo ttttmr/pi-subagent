@@ -169,7 +169,7 @@ test("message box keeps the visible message anchored when earlier queued message
   const earlier = state.acceptMessage({ fromAgentId: "root", toAgentId: "a0", text: "Earlier message\n\n".repeat(10) });
   state.acceptMessage({ fromAgentId: "root", toAgentId: "a0", text: Array.from({ length: 30 }, (_, n) => `Current paragraph ${n}`).join("\n\n") });
   const box = new AgentMessageBox(state, "root", "a0", theme, keys, () => {}, () => 24, () => {});
-  plain(box); box.handleInput("\x1b[F");
+  plain(box); box.handleInput("\x1b[1;5F");
   const before = plain(box).slice(2, -2);
   assert.match(before.join("\n"), /Current paragraph 29/);
   state.markMessageDelivery(earlier.messageId, "delivered");

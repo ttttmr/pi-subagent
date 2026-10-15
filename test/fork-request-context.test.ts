@@ -9,7 +9,7 @@ import { createForkedChildSession } from "../src/native/fork-session.ts";
 // SDK to exercise newer native system-message/checkpoint formats without models.
 const sdkEntry = process.env.PI_FORK_TEST_SDK_ENTRY ?? import.meta.resolve("@earendil-works/pi-coding-agent");
 const { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, convertToLlm } = await import(sdkEntry);
-const { AssistantMessageEventStream } = await import(new URL("../node_modules/@earendil-works/pi-ai/dist/index.js", sdkEntry).href);
+const { AssistantMessageEventStream } = await import(import.meta.resolve("@earendil-works/pi-ai"));
 
 for (const compacted of [false, true]) test(`native fork ${compacted ? "checkpoint" : "history"} survives the first custom-message model request`, async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-fork-request-"));

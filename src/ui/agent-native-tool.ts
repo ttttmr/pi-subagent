@@ -32,7 +32,7 @@ export function agentNativeToolComponent(call: AgentHistoryViewItem | undefined,
   const factory = Object.hasOwn(builtins, name) ? builtins[name as keyof typeof builtins] : undefined;
   const definition: NativeToolRenderers | undefined = factory?.(context.cwd);
   const renderCall: NativeToolRenderers["renderCall"] = definition?.renderCall
-    ? (...[args, theme, renderContext]: Parameters<NonNullable<NativeToolRenderers["renderCall"]>>) => definition.renderCall!(args, theme, name === "edit" ? { ...renderContext, argsComplete: false } : renderContext)
+    ? (...[args, theme, renderContext]: Parameters<NonNullable<NativeToolRenderers["renderCall"]>>) => definition.renderCall!(args as never, theme, name === "edit" ? { ...renderContext, argsComplete: false } : renderContext)
     : undefined;
   // edit's live preview reads today's filesystem. History must show only the recorded diff.
   const renderers: ConstructorParameters<typeof ToolExecutionComponent>[4] = definition ? {

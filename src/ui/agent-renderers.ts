@@ -149,7 +149,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
     } };
   };
   return {
-    renderCall(args: object, theme: Theme, context: RenderContext): Component {
+    renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
       const value = snapshot(context); value.args = args as Record<string, unknown>;
       return component(value, !!context.expanded, theme);
     },

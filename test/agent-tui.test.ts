@@ -392,7 +392,7 @@ test("detail opens at the latest entries, backfills older pages at the top and f
     assert.match(first, /答案39/); assert.doesNotMatch(first, /答案0|HIDDEN_REASONING/);
     assert.match(first, /↑ earlier/);
     // Home jumps to the top; reaching the boundary loads the previous page in place.
-    detail.handleInput("\x1b[H");
+    detail.handleInput("\x1b[1;5H");
     const older = detail.render(120).join("\n");
     assert.match(older, /答案0/); assert.doesNotMatch(older, /答案39|↑ earlier/);
     // Refresh preserves the backfilled window instead of snapping back to the tail.
@@ -420,12 +420,12 @@ test("detail tail-follows while working and reports new entries when scrolled up
     detail.refresh();
     assert.match(detail.render(100).join("\n"), /滚动输出/);
     // Scrolled up, new arrivals keep position and surface a counter instead of yanking the view.
-    detail.handleInput("\x1b[H");
+    detail.handleInput("\x1b[1;5H");
     append(["更新输出"]);
     detail.refresh();
     const scrolled = detail.render(100).join("\n");
     assert.doesNotMatch(scrolled, /更新输出/); assert.match(scrolled, /↓ 1 new/);
-    detail.handleInput("\x1b[F");
+    detail.handleInput("\x1b[1;5F");
     assert.match(detail.render(100).join("\n"), /更新输出/);
     detail.dispose();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -556,7 +556,7 @@ test("detail keeps chronological order across multi-page bursts and backfill", (
     assertAscending("after 65-entry burst");
     assert.equal(sequence().at(-1), 164, "the newest entry must survive the burst");
     // Repeated backfill to the oldest page used to reverse page order.
-    for (let pass = 0; pass < 6 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[H"); detail.render(80); assertAscending(`backfill pass ${pass}`); }
+    for (let pass = 0; pass < 6 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[1;5H"); detail.render(80); assertAscending(`backfill pass ${pass}`); }
     assert.equal(internals.hasMoreOlder, false, "backfill should reach the oldest entry");
     assert.equal(sequence()[0], 0);
     detail.dispose();
@@ -602,15 +602,15 @@ test("detail backfill still reaches the oldest entry after dropped churn inflate
     const detail = new AgentDetail(state, "root_test", "a", theme, new KeybindingsManager(TUI_KEYBINDINGS), () => {}, () => 20, () => {});
     const internals = detail as unknown as { items: { type: string; text?: string }[]; hasMoreOlder: boolean };
     const sequence = () => internals.items.filter((item) => item.type === "assistant").map((item) => Number(String(item.text).replace("MSG-", "")));
-    detail.handleInput("\x1b[H"); detail.render(80);
-    detail.handleInput("\x1b[H"); detail.render(80);
+    detail.handleInput("\x1b[1;5H"); detail.render(80);
+    detail.handleInput("\x1b[1;5H"); detail.render(80);
     assert.equal(sequence()[0], 0, "two backfills should reach the oldest entry");
     // Dropped activity observations advance covered positions without adding rows.
     for (let index = 0; index < 120; index++) state.markActivity("a", index % 2 ? "generating" : "tool");
     detail.refresh();
     assert.equal(internals.hasMoreOlder, true, "churn alone must not claim the oldest entry is loaded");
     // Coverage-based paging must still notice there is nothing older and clear the hint.
-    for (let pass = 0; pass < 4 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[H"); detail.render(80); }
+    for (let pass = 0; pass < 4 && internals.hasMoreOlder; pass++) { detail.handleInput("\x1b[1;5H"); detail.render(80); }
     assert.equal(internals.hasMoreOlder, false, "backfill must not stall once every entry is loaded");
     assert.equal(sequence()[0], 0);
     detail.dispose();
