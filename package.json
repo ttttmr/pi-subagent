@@ -8,7 +8,7 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "test": "node --import ./scripts/test-root-environment.mjs --test --experimental-transform-types test/*.test.ts",
+    "test": "node --import ./scripts/test-root-environment.mjs --test --test-timeout=60000 --test-force-exit --experimental-transform-types test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck",
     "validate:actual": "node --experimental-transform-types scripts/actual-model-check.mjs",
