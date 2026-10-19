@@ -28,6 +28,7 @@ import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/a
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
+import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
 import { formatToolActivity } from "./core/tool-activity.ts";
 import { sendToolResult } from "./core/send-summary.ts";
 import { AgentCreateParameters, AgentPeersParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
@@ -54,7 +55,12 @@ export class RootRuntime implements AgentRuntime {
   /** Last-mile coalescing for everything injected into the root session. */
   readonly box: MessageBox;
   constructor(private readonly pi: ExtensionAPI, private readonly observation: RuntimeObservation, private readonly agentName: (id: string) => string | undefined, private readonly readConfirmTimeoutMs: number = READ_CONFIRM_TIMEOUT_MS, boxOptions: MessageBoxOptions = {}) {
-    this.box = new MessageBox((message, options) => this.pi.sendMessage(message, options), boxOptions);
+    this.box = new MessageBox((message, options) => this.pi.sendMessage(message, options), {
+      ...boxOptions,
+      onConsumed: (message) => {
+        for (const messageId of agentDeliveryMessageIds(message)) this.recordDelivery(messageId, { ...this.observation, observedAt: new Date().toISOString() });
+      },
+    });
   }
   onLifecycleEvent(listener: (event: RuntimeLifecycleEvent) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   async start(): Promise<RuntimeObservation> { return this.observation; }
@@ -152,6 +158,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   /** Why session_start left the runtime unbuilt; surfaced inside SESSION_NOT_STARTED. */
   let startupError: unknown;
   let rootRuntime: RootRuntime | undefined;
+  registerMessageBoxLifecycle(pi, () => rootRuntime?.box);
   let profileCatalog: AgentProfileCatalog | undefined;
   let rootAgentId = "";
   /** Peers: directory and resolver exist only while the safety check passed and peers are enabled. */
@@ -178,7 +185,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!current.state.getAgent(rootAgentId)) current.registerRoot({ agentId: rootAgentId, name: pi.getSessionName() ?? "Root", childSessionFile: sessionFile, cwd: ctx.cwd, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel });
     if (!rootRuntime) {
       const observation = { pid: process.pid, sessionFile, model: modelConfig(ctx.model), thinkingLevel: ctx.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() };
-      rootRuntime = new RootRuntime(pi, observation, (id) => current.state.getAgent(id)?.name); current.setRuntime(rootAgentId, rootRuntime); current.state.markStarted(rootAgentId, observation);
+      rootRuntime = new RootRuntime(pi, observation, (id) => current.state.getAgent(id)?.name, READ_CONFIRM_TIMEOUT_MS, { isIdle: () => ctx.isIdle() }); current.setRuntime(rootAgentId, rootRuntime); current.state.markStarted(rootAgentId, observation);
     }
     return current.state.getAgent(rootAgentId)!;
   };
@@ -316,11 +323,6 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
   // The settled lifecycle event marks the agent idle.
   pi.on("agent_settled", () => rootRuntime?.recordSettled());
-  pi.on("message_end", (event, ctx) => {
-    const message = event.message;
-    if (message.role !== "custom") return;
-    for (const messageId of agentDeliveryMessageIds(message)) rootRuntime?.recordDelivery(messageId, { sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString() });
-  });
   pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. When the initial message hands over work, set expectsReply: its watchdog is the only signal that reaches you if the child silently stalls (hung tool, forgotten reply, lost process). replyWithinMs is the reply timeout (1min–24h, default 30min); size it to the expected duration — alerts renew and never stop the child. For multi-stage work the child sends interim reports and decision requests without replyToMessageId and the correlated reply only when the whole task ends. Omit it for an idle child or a pure notification. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.", parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"), execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_create", params as Record<string, unknown>));

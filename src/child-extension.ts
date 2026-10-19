@@ -6,6 +6,7 @@ import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox } from "./core/message-box.ts";
+import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
@@ -45,6 +46,7 @@ export default function childExtension(pi: ExtensionAPI): void {
   let watchdog: ParentWatchdog | undefined;
   /** Last-mile coalescing for everything injected into this child session. */
   let box: MessageBox | undefined;
+  registerMessageBoxLifecycle(pi, () => box);
   let forceExitTimer: ReturnType<typeof setTimeout> | undefined;
   let shuttingDown = false;
   const requests = new Map<string, (message: Extract<BridgeMessage, { type: "child_result" }>) => void>();
@@ -82,7 +84,15 @@ export default function childExtension(pi: ExtensionAPI): void {
       ctx.shutdown();
     };
     box?.dispose();
-    box = new MessageBox((payload, options) => pi.sendMessage(payload, options));
+    box = new MessageBox((payload, options) => pi.sendMessage(payload, options), {
+      isIdle: () => ctx.isIdle(),
+      onConsumed: (payload) => {
+        for (const messageId of agentDeliveryMessageIds(payload)) bridge?.send({
+          type: "delivered", messageId, agentId,
+          sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString(),
+        });
+      },
+    });
     watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
     watchdog.start();
     bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID);
@@ -158,18 +168,6 @@ export default function childExtension(pi: ExtensionAPI): void {
       }
     });
     await bridge.connect();
-  });
-
-  pi.on("message_end", (event, ctx) => {
-    const message = event.message;
-    if (message.role !== "custom" || !bridge) return;
-    for (const messageId of agentDeliveryMessageIds(message)) bridge.send({
-      type: "delivered",
-      messageId,
-      agentId,
-      sessionFile: ctx.sessionManager.getSessionFile(),
-      observedAt: new Date().toISOString(),
-    });
   });
 
   pi.registerTool({

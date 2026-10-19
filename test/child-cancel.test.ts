@@ -137,7 +137,10 @@ test("child accepts a batch then confirms every ID only after native consumption
   const confirmations = new Promise<void>((resolve) => { consumed = resolve; });
   try {
     await server.listen();
-    await handlers.get("session_start")!({}, {} as ExtensionContext);
+    await handlers.get("session_start")!({}, {
+      isIdle: () => true,
+      sessionManager: { getSessionFile: () => "child.jsonl", getBranch: () => [] },
+    } as unknown as ExtensionContext);
     const unsubscribe = server.onMessage((message) => {
       if (message.type === "inbound_result") results.push({ messageId: message.messageId, accepted: message.accepted });
       if (message.type === "delivered") { delivered.push(message.messageId); if (delivered.length === 2) consumed(); }

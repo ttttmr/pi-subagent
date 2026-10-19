@@ -31,12 +31,12 @@ function harness(dir: string, sessionId: string, name: string): Harness {
     sendMessage(message: Harness["sent"][number]["message"], options: Harness["sent"][number]["options"]) { sent.push({ message, options }); },
   } as unknown as ExtensionAPI;
   const ctx = {
-    cwd: dir, model: { provider: "p", id: "m" }, thinkingLevel: "high",
+    cwd: dir, model: { provider: "p", id: "m" }, thinkingLevel: "high", isIdle: () => true,
     ui: { notify() {}, setWidget() {}, setStatus() {}, custom: async () => undefined, theme: {} },
     abort() {}, shutdown() {},
     sessionManager: {
       getSessionId: () => sessionId, getSessionFile: () => sessionFile, getSessionDir: () => dir, getHeader: () => null,
-      getEntries: () => port.readEntries(),
+      getEntries: () => port.readEntries(), getBranch: () => [],
     },
   } as unknown as ExtensionContext;
   rootExtension(pi);

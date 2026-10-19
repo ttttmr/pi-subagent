@@ -78,7 +78,8 @@ replyWithinMs 到期未收到关联回复 → notifyWatchdogAlert→ watchdog_al
                                    │
                                    ▼
    RootRuntime.box.enqueue ／ bridge 帧 → child box.enqueue
-   → pi.sendMessage（display:true，同模式批次 envelope，triggerTurn:true）
+   → 空闲：pi.sendMessage（display:true，同模式批次 envelope，triggerTurn:true）
+   → 忙碌：box 保管；安全边界以 triggerTurn:false 追加当前上下文并请求继续
 ```
 
 通知与来信共用 MessageBox 合批窗口，相同 delivery 的突发包装为一条原生消息；回执是尽力送达的簿记，不改变投递状态机。
@@ -132,9 +133,13 @@ Message `status`：accepted/delivered/dropped/failed/unknown。
 
 创建记录先写入，再启动并验证实际 model/name；Pi clamp 后的实际 thinking 会回写记录。无初始 message 不触发模型；有初始消息按普通 send 投递。`agent_config` 只允许严格祖先修改后代：open 通过 RPC 回读，stopped 只更新注册表，均不启动模型回合。
 
-接收方最后一公里按会话合批（`core/message-box.ts`）：缓存窗口从第一条起算（非 debounce，延迟有界），满容量立即 flush。同一 delivery 的多条消息包装成一个 `pi-subagent-message-batch`，单条保留原格式，每次原生注入都设置 `triggerTurn:true`。批次正文保留每条消息的发送者、ID、回复关联与原文，details 保存独立 payload。不同 delivery 在入队时分批；steer 立即注入自己的批次，不把已有 followUp 提升成 steer。原生 `message_end` 消费批次后才逐条确认，注册表、Watchdog 与回复关联仍以原 message ID 为单位；UI 分别渲染原卡片，历史读取不重复注册表来信。注入失败不确认、不自动重试可能已消费的批次。关闭路径 dispose 后残余与后续到达一并丢弃。
+接收方最后一公里按会话合批（`core/message-box.ts`），root 与 child 共用 `core/message-box-lifecycle.ts`：缓存窗口从第一条起算（非 debounce，延迟有界），满容量立即尝试 flush。同一 delivery 的多条消息包装成一个 `pi-subagent-message-batch`，单条保留原格式。批次正文保留每条消息的发送者、ID、回复关联与原文，details 保存独立 payload。空闲时用 `triggerTurn:true` 唤醒一次；忙碌时由 box 保管，不进入 Escape 会清空的原生 steer/followUp 队列。steer 在 `turn_end` 安全边界追加，followUp 等 `agent_before_settle` 的自然结束边界；错误回合的原生循环会忽略 `turn_end` 的继续请求，因此该分支保留 steer，等重试/压缩处理结束后交给 `agent_before_settle` 投递。追加均为 `triggerTurn:false`，边界返回 `continue:true`。Pi 把待追加上下文放在工具结果之后、下一次模型请求之前，避免拆开 tool call/result。
 
-禁止用前几条 `triggerTurn:false`、仅最后一条 true 模拟批次：Pi 会把 false 消息追加到历史而非当前执行上下文，且不经过扩展消费事件。历史存在不代表当前模型已收到。旧遗留记录不自动重发或伪造 delivered，避免其在后续回合进入上下文后重复消费。
+每个 envelope 有独立 UUID；消费通过原生扩展 `message_end` 或活动分支的 custom_message 提交记录确认，且只确认本 box 跟踪的 envelope。后者弥补上下文追加不发扩展 `message_end` 的差异；确认表示进入会话上下文，不保证模型已采取行动。注册表、Watchdog 与回复关联仍以原 message ID 为单位；UI 分别渲染原卡片，历史读取不重复注册表来信。注入失败不确认、不自动重试可能已消费的批次；后续真实运行先核对活动分支，再恢复未提交 handoff。关闭或 reload dispose 后残余与后续到达一并丢弃，旧遗留注册表记录不自动重发。
+
+Escape 或 interrupt 中断时暂停旧缓存和计时器，不自动启动下一回合；工具取消还检查 `ctx.signal.aborted`，因为原生 `turn_end.outcome` 可能仍为 completed。下一次显式运行或新来信恢复投递，保留的 steer 在恢复运行的首次响应前追加，followUp 仍等自然结束。边界已提交的消息保持已消费语义，不撤回历史。
+
+公开 API 仍有两个空闲通知缺口：手动压缩成功后无 `agent_settled`，压缩期间到达的来信可能等到下一次输入才处理；`agent_settled` 内延迟唤醒若在 `before_agent_start` 前预检失败，也可能需要新用户输入解开唤醒闩。普通空闲启动已有原生 busy guard 后立即释放本地闩，失败不阻挡后续新来信。这里不靠超时或轮询猜测压缩/settled 是否结束。
 
 send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗口内读到返回 delivered，否则保持 accepted 并附 `readState` 说明未确认的原因（`queued` 表示接收方忙、消息排在它的回合后；`unconfirmed` 表示接收方空闲却未冲刷，值得查证）；终态 delivered/dropped/failed 只能前进不能倒退，关闭/退出造成的 dropped 不会被晚到 delivered 事件复活。目标上下文 message hook 用 Message ID 提供相关证据；接收方在读之前结束（close/exit/spawn_failed）时，其名下仍 accepted/unknown 且无 readAt 的入站消息记为 dropped。interrupt 不再丢弃排队消息：它只暂停当前回合，接收方之后仍能读到已发给它的内容。终态 `delivered`/`dropped` 由会唤醒发送方的回执系统消息送达，硬失败 `failed` 由 send 内联返回；晚到 delivered 不被 timeout 降级。没有 responded、task_complete 或工作成功状态。
 
@@ -152,7 +157,7 @@ followUp 在接收方原生回合结束后处理；steer 在工具调用后的�
 
 ## 生命周期
 
-interrupt 对一个后代执行 abort，只暂停它的当前回合；保留身份、会话、进程、后代及排队未读的入站消息。消息继续保留在原生队列中不丢，但 agent 中断后停在 idle、不会自动消化队列，需下一条消息唤醒后才读到并执行那个排队回合（原生 `abort` 不主动触发队列消费）。abort 要等子进程变为 idle，因此会在队列排空后才返回；排队回合过长可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认），不报失败。共享原生队列不是按 Message ID 撤回，已发生副作用不回滚。
+interrupt 对一个后代执行 abort，只暂停它的当前回合；保留身份、会话、进程、后代及 box 中未读的入站消息。中断后停在 idle，不自动处理旧缓存；下一次显式输入或新来信恢复投递。abort 等当前原生运行进入 idle 才返回；原生执行迟迟未结束时可能超过 RPC 超时，此时报 `PI_SUBAGENT_ABORT_PENDING`（已请求暂停、完成情况未确认），不报失败。中断不是按 Message ID 撤回，已提交消息与已发生副作用不回滚。
 
 close 先标记整棵后代树 closing，等待启动边界，逐进程确认退出后标记 closed；退出不能证明则 unknown。即使 beginClose 写入失败，也必须按先前持有的后代快照尝试 teardown，随后报告持久化失败。
 

@@ -9,6 +9,18 @@ const boxed = (deliverAs: "steer" | "followUp", customType = "kind"): BoxedMessa
 });
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+test("a busy recipient keeps unread messages in the box instead of Pi's clearable queues", () => {
+  const calls: string[] = [];
+  const options = { capacity: 1, isIdle: () => false };
+  const box = new MessageBox((message) => calls.push(message.customType), options);
+  try {
+    box.enqueue(boxed("followUp", "background-result"));
+    box.enqueue(boxed("steer", "correction"));
+    assert.equal(calls.length, 0, "busy messages must stay outside Pi's clearable queues");
+    assert.equal(box.size, 2);
+  } finally { box.dispose(); }
+});
+
 test("a burst inside the window becomes one model-visible envelope with one wake",  async () => {
   const calls: { customType: string; triggerTurn: boolean; deliverAs: string }[] = [];
   const box = new MessageBox((message, options) => calls.push({ customType: message.customType, ...options }), { windowMs: 30 });
@@ -60,6 +72,46 @@ test("a failed envelope is not silently retried and does not block later batches
   box.enqueue(boxed("steer"));
   assert.equal(calls, 2);
   box.dispose();
+});
+
+test("a failed idle launch releases its latch and recovers only uncommitted envelopes on the next run", () => {
+  let calls = 0;
+  const injected: BoxedMessage["message"][] = [];
+  const consumed: string[] = [];
+  const box = new MessageBox((message) => {
+    injected.push(message);
+    if (++calls === 1) throw new Error("injection failed");
+  }, { capacity: 1, isIdle: () => true, onConsumed: (message) => consumed.push(String(message.content)) });
+  try {
+    box.enqueue(boxed("followUp", "failed"));
+    box.enqueue(boxed("steer", "starter"));
+    assert.equal(calls, 2, "a failed launch must not block new arrivals");
+    box.beginRun(injected[1]);
+    assert.equal(box.size, 1, "only the failed handoff is recovered, not the current starter");
+    box.confirmConsumed(injected[1]!);
+    box.confirmConsumed(injected[1]!);
+    assert.deepEqual(consumed, ["starter body"]);
+    assert.equal(box.deliverAtBoundary("followUp"), true);
+    box.confirmConsumed(injected[2]!);
+    assert.deepEqual(consumed, ["starter body", "failed body"]);
+    assert.equal(box.hasUnconfirmed, false);
+  } finally { box.dispose(); }
+});
+
+test("pausing cancels an old wake timer until an explicit run resumes the box", async () => {
+  const injected: boolean[] = [];
+  const box = new MessageBox((_message, options) => injected.push(options.triggerTurn), { windowMs: 10, isIdle: () => true });
+  try {
+    box.enqueue(boxed("followUp"));
+    box.pause();
+    await sleep(25);
+    box.flush();
+    assert.deepEqual(injected, []);
+    assert.equal(box.size, 1);
+    box.beginRun();
+    assert.equal(box.deliverAtBoundary("followUp"), true);
+    assert.deepEqual(injected, [false]);
+  } finally { box.dispose(); }
 });
 
 test("batch retains member identity, bodies and correlation while receipts cannot create read acknowledgements", () => {
