@@ -98,3 +98,33 @@ test("unbounded JSONL accepts large valid frames when no protocol bound is suppl
   decoder.push(JSON.stringify({ text: "x".repeat(1_100_000) }) + "\n");
   assert.equal(values.length, 1);
 });
+
+test("message_result carries an optional bounded recipient snapshot", () => {
+  const base = { type: "message_result", messageId: "m", status: "accepted", readState: "queued" };
+  assert.equal(isBridgeMessage(base), true);
+  assert.equal(isBridgeMessage({ ...base, recipient: { state: "open", activity: "tool", toolName: "bash", activityForMs: 72_000_000 } }), true);
+  assert.equal(isBridgeMessage({ ...base, recipient: { state: "open", activity: "napping" } }), false);
+  assert.equal(isBridgeMessage({ ...base, recipient: { state: "open", activity: "tool", activityForMs: -1 } }), false);
+  assert.equal(isBridgeMessage({ ...base, recipient: "busy" }), false);
+});
+
+test("send summary states the outcome without instructions", async () => {
+  const { sendResultSummary, sendToolResult } = await import("../src/core/send-summary.ts");
+  assert.equal(sendResultSummary({ status: "delivered", readState: "read" }), "Read by the recipient.");
+  assert.equal(sendResultSummary({ status: "accepted", readState: "queued", delivery: "followUp", recipient: { state: "open", activity: "generating", activityForMs: 30_000 } }),
+    "Not read yet: the recipient is generating for 30s; a followUp is read when its current turn ends.");
+  assert.equal(sendResultSummary({ status: "accepted", readState: "queued", delivery: "steer", recipient: { state: "open", activity: "tool", toolName: "bash", activityForMs: 16 * 3_600_000 } }),
+    "Not read yet: the recipient is running bash for 16h; a steer is read at its next model/tool boundary.");
+  assert.equal(sendResultSummary({ status: "accepted", readState: "unconfirmed", recipient: { state: "open", activity: "idle", activityForMs: 300_000 } }),
+    "Not read yet: the recipient is idle for 5m and has not consumed it.");
+  assert.equal(sendResultSummary({ status: "accepted", readState: "queued", expectsReply: true, replyWithinMs: 7_200_000 }),
+    "Not read yet: the recipient is busy; a followUp is read when its current turn ends. Reply expected within 2h.");
+  assert.equal(sendResultSummary({ status: "failed", expectsReply: true }), "Not delivered.");
+  // No imperative advice: no tool names to call, no "do not"/"should".
+  for (const text of [sendResultSummary({ status: "accepted", readState: "queued", recipient: { state: "open", activity: "tool", toolName: "bash", activityForMs: 3_600_000 } }), sendResultSummary({ status: "unknown" })])
+    assert.doesNotMatch(text, /agent_|interrupt|do not|should|inspect|resend/i);
+  // Model-visible text only; structured details stay unchanged for the TUI.
+  const result = sendToolResult({ status: "accepted" as const, readState: "queued" as const }, { delivery: "followUp" });
+  assert.match(result.content[0].text, /"summary":"Not read yet/);
+  assert.equal("summary" in result.details, false);
+});

@@ -3,7 +3,7 @@ import { StateCore, StateError } from "./state.ts";
 import { MessageDeadlineWatchdog, systemDeadlineScheduler, type DeadlineScheduler } from "./watchdog.ts";
 import type {
   AgentConfigureInput, AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
-  OutcomeReceipt, ReadState, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort, WatchdogAlertReceipt,
+  OutcomeReceipt, ReadState, RecipientSnapshot, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort, WatchdogAlertReceipt,
 } from "./types.ts";
 import { BUSY_ACTIVITIES, READ_CONFIRM_TIMEOUT_MS, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
 import type { AgentActivity, MessagePeer } from "./types.ts";
@@ -188,7 +188,27 @@ export class AgentManager {
       ...(stored.replyWithinMs !== undefined ? { replyWithinMs: stored.replyWithinMs } : {}),
       ...(stored.readAt ? { readAt: stored.readAt } : {}),
       ...(stored.peer ? { peer: { agentId: stored.peer.agentId, ...(stored.peer.name ? { name: stored.peer.name } : {}) } } : {}),
+      ...(stored.status === "accepted" && !stored.peer ? this.recipientSnapshot(stored.fromAgentId, stored.toAgentId) : {}),
     };
+  }
+
+  /**
+   * An unread send says what it waits behind, so a hung tool is visible without a status call.
+   * Only an ancestor gets it — the same observer `agent_status` already allows — and only the
+   * tool name: arguments such as a Bash command line stay behind `agent_status`/`agent_read`.
+   * A child sending upward gets nothing, matching the compact parent view.
+   */
+  private recipientSnapshot(fromAgentId: string, toAgentId: string): { recipient?: RecipientSnapshot } {
+    const agent = this.state.getAgent(toAgentId);
+    if (!agent || !this.state.isAncestor(fromAgentId, toAgentId)) return {};
+    const since = agent.activitySince ? Date.parse(agent.activitySince) : NaN;
+    const forMs = Number.isFinite(since) ? Math.max(0, Date.parse(this.clock.now()) - since) : undefined;
+    const toolName = agent.activity === "tool" ? agent.currentTool?.split(": ", 1)[0]?.trim() : undefined;
+    return { recipient: {
+      state: agent.state, activity: agent.activity,
+      ...(toolName ? { toolName } : {}),
+      ...(forMs !== undefined && Number.isFinite(forMs) ? { activityForMs: forMs } : {}),
+    } };
   }
 
   /**

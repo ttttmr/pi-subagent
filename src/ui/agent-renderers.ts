@@ -2,6 +2,9 @@ import { type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Text, type Component } from "@earendil-works/pi-tui";
 import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel, withPeerLabels } from "./agent-format.ts";
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
+import { agentDuration } from "./agent-row.ts";
+import { recipientLooksStalled } from "../core/send-summary.ts";
+import type { RecipientSnapshot } from "../core/types.ts";
 import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
 
@@ -26,6 +29,19 @@ function cachedLinesComponent(render: (width: number) => string[]): Component {
 }
 type Snapshot = { agents?: Identity["agents"]; args?: Record<string, unknown>; labels?: Map<string, string>; selfId?: string; result?: { content: unknown; details?: unknown }; error?: boolean; partial?: boolean };
 type RenderContext = { expanded?: boolean; isError?: boolean; state?: Record<string, unknown> };
+/** Short human status for an unread send: queued (busy) / unread (idle); terminal statuses stay as-is. */
+function sendStatusLabel(status: string, readState: string | undefined): string {
+  if (status === "accepted" && readState === "queued") return "queued";
+  if (status === "accepted" && readState === "unconfirmed") return "unread";
+  return status;
+}
+
+/** "running bash · 16h": what the recipient is doing, from the send's recipient snapshot. */
+function recipientDoingText(snapshot: Record<string, unknown>): string {
+  const what = snapshot.activity === "tool" && typeof snapshot.toolName === "string" ? `running ${agentDisplayText(snapshot.toolName)}` : agentDisplayText(snapshot.activity);
+  return typeof snapshot.activityForMs === "number" ? `${what} · ${agentDuration(snapshot.activityForMs)}` : what;
+}
+
 function messageView(data: Record<string, unknown>): AgentMessageView {
   return { fromAgentId: String(data.fromAgentId ?? "unknown sender"), toAgentId: String(data.toAgentId ?? "unknown recipient"), text: String(data.text ?? ""), status: String(data.status ?? "unknown"), delivery: data.delivery as string | undefined, messageId: data.messageId as string | undefined, createdAt: data.createdAt as string | undefined, error: data.error as string | undefined };
 }
@@ -91,11 +107,25 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       const peer = record(data.peer);
       if (typeof peer.agentId === "string") withPeerLabels(labels, [{ peer: { agentId: peer.agentId, ...(typeof peer.name === "string" ? { name: peer.name } : {}) } }]);
       if (value.error) { message.status = "failed"; message.error = textParts(value.result?.content); }
-      const lines = agentMessageLines(message, labels, expanded, width, theme);
-      // An accepted send is not necessarily readable soon: say which kind of wait this is.
+      // Human view: who → whom, a plain status, and one hint line only when the wait needs attention.
+      // The agent gets its own factual summary in the model-visible text, not here.
       const readState = typeof data.readState === "string" ? data.readState : undefined;
-      if (readState === "queued") lines.push(...agentContentLines(theme.fg("dim", "Queued behind the recipient's current turn; steer reaches it sooner."), width));
-      else if (readState === "unconfirmed") lines.push(...agentContentLines(theme.fg("warning", "Accepted but unread by an idle recipient; inspect before resending."), width));
+      if (value.result && !value.error) message.status = sendStatusLabel(message.status, readState);
+      const lines = agentMessageLines(message, labels, expanded, width, theme);
+      const recipient = record(data.recipient);
+      const recipientName = label(message.toAgentId);
+      if (readState === "queued" && typeof recipient.activity === "string") {
+        const stalled = recipientLooksStalled(recipient as unknown as RecipientSnapshot);
+        lines.push(...agentContentLines(stalled
+          ? theme.fg("warning", `${recipientName} has been ${recipientDoingText(recipient)} — possibly stuck; it reads this after that tool returns.`)
+          : theme.fg("dim", `${recipientName} is ${recipientDoingText(recipient)}; it reads this when free.`), width));
+      } else if (readState === "queued") lines.push(...agentContentLines(theme.fg("dim", `${recipientName} is busy; it reads this when free.`), width));
+      else if (readState === "unconfirmed") lines.push(...agentContentLines(theme.fg("warning", `${recipientName} is idle but has not read this yet.`), width));
+      if (expanded && value.result) {
+        const expects = args.expectsReply === true || data.expectsReply === true;
+        const within = typeof args.replyWithinMs === "number" ? args.replyWithinMs : typeof data.replyWithinMs === "number" ? data.replyWithinMs : undefined;
+        lines.push(...agentContentLines(theme.fg("dim", `Reply: ${expects ? `expected within ${agentDuration(within ?? 30 * 60_000)}` : "not requested"}`), width));
+      }
       if (value.result && !Object.keys(data).length && !value.error) lines.push(...agentContentLines(agentDisplayText(textParts(value.result.content)), width));
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));
       return value.selfId && !unresolved ? done(lines) : lines;

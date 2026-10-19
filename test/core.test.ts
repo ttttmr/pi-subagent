@@ -416,3 +416,25 @@ test("readState only classifies messages whose recipient is reachable", async ()
     assert.equal((await manager.send({ fromAgentId: "r", toAgentId: "a", text: activity })).readState, "unconfirmed", `${activity} is an unconfirmed wait`);
   }
 });
+
+test("an unread send reports what the recipient is busy with, to ancestors only and without arguments", async () => {
+  const { manager, runtimes, create } = setup();
+  await create("a"); await create("c", "a");
+  runtimes.get("a")!.readConfirmed = false; runtimes.get("c")!.readConfirmed = false;
+  manager.state.markActivity("c", "tool", undefined, "bash: git rebase -i --secret-token=xyz");
+  for (const from of ["r", "a"]) {
+    const queued = await manager.send({ fromAgentId: from, toAgentId: "c", text: "are you stuck?" });
+    assert.equal(queued.readState, "queued");
+    assert.deepEqual(Object.keys(queued.recipient ?? {}).sort(), ["activity", "activityForMs", "state", "toolName"]);
+    assert.equal(queued.recipient?.toolName, "bash");
+    assert.doesNotMatch(JSON.stringify(queued), /rebase|secret/);
+  }
+  // Upward: a child never sees what its ancestor is running.
+  manager.state.markActivity("a", "tool", undefined, "bash: cat ~/.ssh/config");
+  const upward = await manager.send({ fromAgentId: "c", toAgentId: "a", text: "report" });
+  assert.equal(upward.readState, "queued");
+  assert.equal(upward.recipient, undefined);
+  runtimes.get("c")!.readConfirmed = true;
+  const read = await manager.send({ fromAgentId: "r", toAgentId: "c", text: "read" });
+  assert.equal(read.recipient, undefined);
+});

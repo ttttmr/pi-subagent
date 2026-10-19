@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { sendToolResult } from "./core/send-summary.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
@@ -175,7 +176,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     ...agentToolRenderers("agent_send", identity),
     name: "agent_send",
     label: "Send Agent Message",
-    description: "Send text to an ancestor or descendant. steer reaches a busy recipient at its next safe boundary; followUp waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. Waits up to ~5s for a read acknowledgement and reports readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). Set expectsReply to request a correlated reply and create a watchdog; replyWithinMs is the reply timeout (1min–24h, default 30min). Progress reports omit replyToMessageId; a final reply names the request message ID to clear its watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
+    description: "Send text to an ancestor or descendant. delivery chooses when the recipient sees it relative to its current work: steer is for messages that expire if late (corrections, added constraints, reprioritization) and reaches a busy recipient at its next safe boundary without aborting a running tool; followUp (default) is for next-turn messages (new work, follow-ups, reports) and waits for the recipient's whole turn to end, so a long-running turn delays it indefinitely. When unsure, prefer steer — a late steer is noise, a late followUp can be wasted work. Waits up to ~5s for a read acknowledgement; an unread send to a descendant also returns recipient (state, activity, toolName, activityForMs = how long that activity has lasted) — a long-running tool means it will not read until that tool returns; inspect details with agent_status. readState: read, queued (recipient busy), or unconfirmed (idle recipient did not flush it). Set expectsReply to request a correlated reply and create a watchdog; replyWithinMs is the reply timeout (1min–24h, default 30min). Progress reports omit replyToMessageId; a final reply names the request message ID to clear its watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
     parameters: AgentSendParameters,
     prepareArguments: prepareAgentArgs("agent_send"),
     execute: async (_toolCallId, params, signal) => {
@@ -191,7 +192,7 @@ export default function childExtension(pi: ExtensionAPI): void {
           result,
           new Promise<Extract<BridgeMessage, { type: "message_result" }>>((resolve) => { timer = setTimeout(() => resolve({ type: "message_result", messageId, status: "unknown", error: "PI_SUBAGENT_MESSAGE_RESULT_TIMEOUT: message result timed out" }), 30_000); }),
         ]), signal);
-        return { content: [{ type: "text", text: JSON.stringify(outcome) }], details: outcome };
+        return sendToolResult(outcome, { delivery: (cleaned.delivery as "steer" | "followUp" | undefined) ?? "followUp", expectsReply: cleaned.expectsReply === true, ...(cleaned.replyWithinMs === undefined ? {} : { replyWithinMs: cleaned.replyWithinMs as number }) });
       } finally {
         clearTimeout(timer);
         messageResults.delete(messageId);
@@ -199,7 +200,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. Set expectsReply when the initial task must produce a correlated result; replyWithinMs is its reply timeout (1min–24h, default 30min). Ordinary messages and progress reports do not arm a watchdog. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
+  pi.registerTool({ ...agentToolRenderers("agent_create", identity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. When the initial message hands over work, set expectsReply: its watchdog is the only signal that reaches you if the child silently stalls (hung tool, forgotten reply, lost process). replyWithinMs is the reply timeout (1min–24h, default 30min); size it to the expected duration — alerts renew and never stop the child. For multi-stage work the child sends interim reports and decision requests without replyToMessageId and the correlated reply only when the whole task ends. Omit it for an idle child or a pure notification. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.",
     parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"),
     execute: async (_id, params, signal) => {
       const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_create", params as Record<string, unknown>));

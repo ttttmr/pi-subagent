@@ -33,6 +33,17 @@ export interface SendResult {
   readAt?: string;
   /** Present only when the recipient is a peer root rather than a tree Agent. */
   peer?: { agentId: string; name?: string };
+  /** Recipient snapshot for an unread tree send: shows what the message is waiting behind. */
+  recipient?: RecipientSnapshot;
+}
+/** Bounded execution snapshot of a send's recipient, returned to ancestors only; observation, not task progress. */
+export interface RecipientSnapshot {
+  state: AgentState;
+  activity: AgentActivity;
+  /** Tool name only (e.g. "bash"); arguments stay behind agent_status / agent_read. */
+  toolName?: string;
+  /** How long the current state/activity has lasted when the send returned. */
+  activityForMs?: number;
 }
 export type AgentReadType = "user" | "assistant" | "agent_message" | "tool_call" | "tool_result" | "event";
 

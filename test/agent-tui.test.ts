@@ -73,14 +73,22 @@ test("tool calls share one receipt and freeze identity across later state change
   assert.doesNotMatch(text, /Private root|root_id|child_id|Changed|followUp/); assert.deepEqual(result.render(80), []);
 });
 
-test("send receipts name the kind of wait an unread message is in", () => {
+test("send receipts give humans a plain status and flag a stuck recipient", () => {
   const renderer = agentToolRenderers("agent_send", () => ({ selfId: "root_id", agents: [{ agentId: "root_id", name: "Root" }, { agentId: "child_id", name: "Review" }] }));
-  const render = (readState: string) => renderer.renderResult({ content: [], details: { fromAgentId: "root_id", toAgentId: "child_id", text: "Body", status: "accepted", delivery: "followUp", readState } }, { expanded: false, isPartial: false }, theme, { state: {} }).render(100).join("\n");
-  // A busy queue and an idle non-flush are different problems, so they read differently.
-  assert.match(render("queued"), /Queued behind the recipient's current turn/);
-  assert.match(render("unconfirmed"), /unread by an idle recipient/);
-  // A confirmed read needs no extra explanation.
-  assert.doesNotMatch(render("read"), /Queued behind|unread by an idle/);
+  const render = (details: Record<string, unknown>, expanded = false) => renderer.renderResult({ content: [], details: { fromAgentId: "root_id", toAgentId: "child_id", text: "Body", status: "accepted", delivery: "followUp", ...details } }, { expanded, isPartial: false }, theme, { state: {} }).render(100).join("\n");
+  assert.match(render({ status: "delivered", readState: "read" }), /Self → Review\s+delivered/);
+  const busy = render({ readState: "queued", recipient: { state: "open", activity: "generating", activityForMs: 12_000 } });
+  assert.match(busy, /Self → Review\s+queued/); assert.match(busy, /Review is generating · 12s; it reads this when free/);
+  const stuck = render({ readState: "queued", recipient: { state: "open", activity: "tool", toolName: "bash", activityForMs: 16 * 3_600_000 } });
+  assert.match(stuck, /Review has been running bash · 16h — possibly stuck/);
+  assert.match(render({ readState: "queued" }), /Review is busy; it reads this when free/);
+  assert.match(render({ readState: "unconfirmed" }), /Self → Review\s+unread/);
+  assert.match(render({ readState: "unconfirmed" }), /idle but has not read this yet/);
+  // Agent-facing tool names and raw transport terms stay out of the collapsed human card.
+  assert.doesNotMatch(stuck, /agent_interrupt|steer|followUp/);
+  // Expanded shows the send options and the full result.
+  const expanded = render({ readState: "queued", expectsReply: true, replyWithinMs: 3_600_000 }, true);
+  assert.match(expanded, /Reply: expected within 1h/); assert.match(expanded, /Result snapshot/);
 });
 
 test("create receipts resolve duplicate names and omit redundant initial-message direction", () => {

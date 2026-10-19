@@ -21,7 +21,7 @@ There are only Agents and Messages. An Agent is a persistent Pi session, not a t
 
 ### As a parent: delegate
 
-1. `agent_create({ name, cwd?, message, expectsReply: true })`, with a self-contained message (see below). Keep the returned `agentId`.
+1. `agent_create({ name, cwd?, message, expectsReply: true, replyWithinMs })`, with a self-contained message (see below). Keep the returned `agentId`. **Handing over work always carries `expectsReply`**, however long or multi-stage the task: its Watchdog is the only signal that reaches you when a child stops silently (a hung command, a forgotten reply, a lost process). Size `replyWithinMs` to the expected duration (up to 24h); an alert only reminds you and never stops the child.
 2. Continue independent work or end your turn. **Do not sleep, poll or loop on `agent_status`/`agent_read`**; replies, receipts, alerts and faults arrive as messages and wake you. Ending a turn does not close the child. This applies at every level: a child waiting for its own parent or children also just ends its turn.
 3. When the reply arrives, check the result yourself; a reply means an answer was supplied, not that it is correct.
 4. Send follow-up work to the same child, or `agent_close` it when its retained session is no longer needed.
@@ -56,8 +56,12 @@ Messages travel between ancestors and descendants, not siblings; to coordinate s
 
 ### Delivery mode
 
-- `followUp` (default) waits until the recipient's whole turn ends. Use it when the message can wait; a long-running turn can delay it indefinitely.
-- `steer` reaches a busy recipient at a safe model/tool boundary. Use it when the message should affect current execution. It does not abort an executing tool.
+Decide by the message's relationship to what the recipient is doing **right now**, not by mechanics:
+
+- `followUp` (default) is for messages **about the next turn**: new work, follow-ups, progress reports, notifications — anything that stands alone and can wait. It is delivered when the recipient's whole turn ends; a long-running turn delays it indefinitely.
+- `steer` is for messages that **expire if late**: corrections, added constraints, reprioritization, or an answer the recipient is waiting on. It reaches a busy recipient at the next safe model/tool boundary — it does not abort an executing tool.
+
+When unsure, weigh the stale-message cost: a late `steer` is harmless noise, a late `followUp` can be wasted work on a corrected course.
 
 Inbound messages with the same mode may coalesce into one batch; each keeps its own message ID, reply correlation and read confirmation. `steer` does not promote buffered `followUp` messages.
 
@@ -66,7 +70,8 @@ Inbound messages with the same mode may coalesce into one batch; each keeps its 
 Whether a reply is needed is the sender's decision, not a consequence of the parent/child relationship. Set `expectsReply: true` on `agent_send`, or on `agent_create` with an initial message, to create a per-message reply Watchdog in either direction.
 
 - `replyWithinMs` defaults to 30 minutes, range 1 minute–24 hours, starting at acceptance (allow for queue time). It is ignored without `expectsReply: true`.
-- Notifications, progress updates, acknowledgements, replies and **result reports** normally omit both fields. Sending a finished result with `expectsReply: true` makes the recipient owe you an answer it usually has no reason to give. Request a reply only when you genuinely need a decision or answer back, and then ask a clear question. Creating an idle child needs no Watchdog.
+- **Set it** when you hand over work (create with a task, or send new work) or ask a question you need answered. For multi-stage work, the child's interim reports and decision requests omit `replyToMessageId`, so the wait stays armed until the correlated reply that ends the whole task.
+- **Omit it** on notifications, progress updates, acknowledgements, replies and result reports: a finished result sent with `expectsReply: true` makes the recipient owe you an answer it has no reason to give. An idle child (created without a message) needs no Watchdog.
 - A conclusive reply sets `replyToMessageId` to the request's ID and clears only that request's Watchdog. Interim updates omit it so the wait stays active. If the original ID is out of context, recover it with `agent_read`.
 - `replyToMessageId` is **not a threading field**. Set it only when answering a message whose envelope carried the `Final reply must set replyToMessageId:` line, and only to that ID. Never set it on acknowledgements, reminders, supersede notices, follow-ups to your own earlier request, or replies to messages without that line. To refer to another message, quote its ID in the text.
 - A conclusive answer may be a result, an inability to proceed, a needed decision, or "superseded/no longer applicable". For a temporary condition while a later answer is still expected, send an interim update instead. If you already answered a request without the correlation, send a short correlated reply saying so.
@@ -75,7 +80,7 @@ Whether a reply is needed is the sender's decision, not a consequence of the par
 
 ### Delivery outcomes
 
-A send waits up to about 5 seconds for read confirmation:
+A send waits up to about 5 seconds for read confirmation. Its result ends with a one-sentence `summary` of the outcome and, for an unread send to a descendant, what the recipient is doing (`recipient`); the table and Observation section below say how to respond.
 
 | Status | Meaning |
 | --- | --- |
@@ -130,6 +135,7 @@ On any notice below, inspect status and, if needed, recent history once, then de
 | Signal | Meaning and action |
 | --- | --- |
 | Watchdog alert | No correlated reply to that request yet. It is **not a liveness or stuck-detector**: an alert while the recipient is still working is correct, not a false positive. If the work is legitimately long, leave it running. If the recipient already answered without the correlation, or the request is obsolete, ask it for a correlated close-out (see Reply tracking). Alerts renew the same Watchdog; they never change delivery status or stop the recipient. |
+| Send result shows `readState: queued` with `recipient.activity: tool` and a long `recipient.activityForMs` | The recipient is stuck inside one tool call (for example a command waiting on an editor or prompt) and reads nothing, `steer` included, until it returns. `recipient` (state, activity, `toolName`, `activityForMs` = how long that activity has lasted) is only returned for sends to your descendants. Check `agent_status` / `agent_read` once to see the actual call; if it is hung, `agent_interrupt` it, then send what it should do. Do not attribute the stall to an older `lastTurnError` without checking. |
 | Turn-error message | A descendant's turn ended with a model/provider error; its session remains. Inspect the error before asking it to continue. |
 | Runtime-fault (`PI_SUBAGENT_*`) | Process/protocol/control failure. Inspect the failure and current state before retrying. |
 | `unknown` state | Does not prove the process or side effect is absent; inspect before acting. |

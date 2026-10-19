@@ -1,6 +1,6 @@
 import { encodeJsonl, StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { AGENT_ACTIVITIES, AGENT_STATES, REPLY_WITHIN_MAX_MS, REPLY_WITHIN_MIN_MS } from "../core/types.ts";
-import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RuntimeFaultPhase } from "../core/types.ts";
+import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, RecipientSnapshot, RuntimeFaultPhase } from "../core/types.ts";
 
 /** Maximum bridge frame size; business fields are validated separately before routing. */
 export const MAX_BRIDGE_LINE_BYTES = 1024 * 1024;
@@ -10,7 +10,7 @@ export type BridgeMessage =
   | { type: "hello"; agentId: string; token: string; connectionId: string }
   | { type: "hello_ack"; connectionId: string }
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; expectsReply?: boolean; replyToMessageId?: string; replyWithinMs?: number }
-  | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string }
+  | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string; recipient?: RecipientSnapshot }
   // Parent → child business delivery; the separate type keeps the two directions distinct.
   | { type: "inbound_message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; createdAt: string; expectsReply: boolean; replyToMessageId?: string; replyWithinMs?: number }
   | { type: "inbound_result"; messageId: string; accepted: boolean; error?: string }
@@ -48,6 +48,14 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
   const bool = (key: string, optional = false): boolean => (optional && item[key] === undefined) || typeof item[key] === "boolean";
   const boundedInt = (key: string, min: number, max: number, optional = false): boolean =>
     (optional && item[key] === undefined) || (typeof item[key] === "number" && Number.isInteger(item[key]) && item[key] >= min && item[key] <= max);
+  const recipient = (value: unknown): boolean => {
+    if (value === undefined) return true;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+    const snapshot = value as Record<string, unknown>;
+    return AGENT_STATES.includes(snapshot.state as string) && AGENT_ACTIVITIES.includes(snapshot.activity as string)
+      && (snapshot.toolName === undefined || textValue(snapshot.toolName, 128))
+      && (snapshot.activityForMs === undefined || (typeof snapshot.activityForMs === "number" && Number.isInteger(snapshot.activityForMs) && snapshot.activityForMs >= 0));
+  };
   if (["taskId", "task", "kind", "replyTo", "waitMs", "explicitResume", "modelOverride", "thinkingOverride"].some((key) => key in item)) return false;
   // `outcome` is a legacy business field everywhere except the delivery receipt.
   if (item.type !== "delivery_receipt" && "outcome" in item) return false;
@@ -55,7 +63,7 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
     case "hello": return id("agentId") && id("connectionId") && id("token");
     case "hello_ack": return id("connectionId");
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && bool("expectsReply", true) && id("replyToMessageId", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true);
-    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true);
+    case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true) && recipient(item.recipient);
     case "inbound_message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && text("createdAt") && bool("expectsReply") && id("replyToMessageId", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true);
     case "inbound_result": return id("messageId") && bool("accepted") && text("error", true);
     case "close_request": return true;
