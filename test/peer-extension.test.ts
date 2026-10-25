@@ -95,7 +95,10 @@ test("two real roots discover each other and exchange a message end to end", asy
     // B replies on the same channel; the request is cleared on A.
     const messageId = (b.sent[0]!.message.details as { messageId: string }).messageId;
     const reply = b.call("agent_send", { agentId: a.sessionId, text: "hi Alpha", replyToMessageId: messageId });
-    await wait(400);
+    // Wait until the peer_message has actually been injected into A's session before
+    // simulating its read; a bare 400ms can race the socket hop under load.
+    for (let i = 0; i < 40 && a.sent.length === 0; i++) await wait(50);
+    assert.equal(a.sent.length, 1, "B's reply reached A's session");
     await pretendRead(a);
     assert.equal(((await reply) as { status: string }).status, "delivered");
     const request = a.port.readEntries().flatMap((entry) => { const env = entry.data as { recordType?: string; data?: { messageId?: string; doneAt?: string } } | undefined; return env?.recordType === "message" && env.data?.messageId === messageId ? [env.data] : []; }).at(-1);

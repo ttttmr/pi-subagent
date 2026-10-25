@@ -8,7 +8,7 @@ import type {
 import { BUSY_ACTIVITIES, READ_CONFIRM_TIMEOUT_MS, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
 import type { AgentActivity, MessagePeer } from "./types.ts";
 import { PeerTransportError } from "../peer/protocol.ts";
-import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerRequestFrame } from "../peer/protocol.ts";
+import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerRequestFrame, PeerResumedFrame } from "../peer/protocol.ts";
 import { PEER_RECEIPT_RETRY_MS, type PeerEndpoint } from "../peer/endpoint.ts";
 
 function formatUnexpectedExitMessage(event: Extract<RuntimeLifecycleEvent, { type: "exit" }>): string {
@@ -35,6 +35,9 @@ export class AgentManager {
   private readonly peerReadWaiters = new Map<string, { promise: Promise<string>; resolve: (readAt: string) => void }>();
   private readonly peerReceipts = new Set<Promise<void>>();
   private readonly peerReceiptTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** MessageIds currently inside an async isOnline probe — prevents double-renewal when
+   *  deadlines.restore re-arms an expired replyDueAt while the probe is still in flight. */
+  private readonly replyDueInFlight = new Set<string>();
   private peerDisposed = false;
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
@@ -427,14 +430,60 @@ export class AgentManager {
     // No live sender runtime means nobody can be woken: leave the bound untouched so a
     // later runtime registration restores the expired watchdog and retries the alert.
     if (!this.runtimes.get(message.fromAgentId)?.deliverWatchdogAlert) return;
-    const observedAt = this.clock.now();
+    // The bound renews every cycle regardless of recipient state: replyAlertCount tracks the
+    // number of elapsed periods, and the expired replyDueAt is always pushed forward. The
+    // alert itself is held back while the recipient cannot act on it — a stopped/closed child
+    // or an offline peer does not get a wake, but the next period after it comes back does.
+    // Child starting counts as "coming back" — it is being woken by the message pipeline.
+    const target = this.state.getAgent(message.toAgentId);
+    if (target) {
+      const notified = target.state === "open" || target.state === "starting";
+      this.renewAndAlert(message, this.clock.now(), notified);
+      return;
+    }
+    if (message.peer) {
+      const peer = this.peer;
+      // Fail-open when there is no probe: we cannot know the peer is offline, so renew and
+      // alert as if reachable — the sender should be told the bound elapsed.
+      if (!peer) { this.renewAndAlert(message, this.clock.now(), true); return; }
+      // Guard against overlapping cycles while isOnline is in flight — restore() re-arms the same
+      // expired replyDueAt and would otherwise fire a second onReplyDue for the same message.
+      if (this.replyDueInFlight.has(messageId)) return;
+      this.replyDueInFlight.add(messageId);
+      void peer.isOnline(message.peer.agentId).then((online) => {
+        // Re-check after the async hop: another event may have settled the request meanwhile,
+        // and dispose() may have run while the probe was in flight.
+        if (this.peerDisposed) return;
+        const current = this.state.getMessage(messageId);
+        if (!current || current.doneAt || current.completionCancelledAt || current.status === "dropped" || current.status === "failed") return;
+        this.renewAndAlert(current, this.clock.now(), online === true);
+      }).catch(() => {
+        if (this.peerDisposed) return;
+        const current = this.state.getMessage(messageId);
+        if (current && !current.doneAt && !current.completionCancelledAt && current.status !== "dropped" && current.status !== "failed") {
+          this.renewAndAlert(current, this.clock.now(), false);
+        }
+      }).finally(() => { this.replyDueInFlight.delete(messageId); });
+      return;
+    }
+    // Non-peer message to a non-agent: unreachable in practice (agent records are never
+    // deleted), but explicit so the deadline cannot silently vanish.
+    this.renewAndAlert(message, this.clock.now(), true);
+  }
+
+  /** Advance the deadline. When deliverAlert is true the alert fires and the alert counter
+   *  increments; when false only replyDueAt is pushed forward (markReplyRenewed). */
+  private renewAndAlert(message: MessageRecord, observedAt: string, deliverAlert: boolean): void {
     const expiredReplyDueAt = message.replyDueAt ?? new Date(Date.parse(message.replyAlertedAt ?? message.createdAt) + (message.replyWithinMs ?? 0)).toISOString();
     const nextReplyDueAt = new Date(Date.parse(observedAt) + (message.replyWithinMs ?? 0)).toISOString();
     let renewed: MessageRecord;
-    try { renewed = this.state.markReplyAlerted(messageId, observedAt, nextReplyDueAt); }
-    catch (error) { this.recordLifecycleFailure(error); return; }
+    try {
+      renewed = deliverAlert
+        ? this.state.markReplyAlerted(message.messageId, observedAt, nextReplyDueAt)
+        : this.state.markReplyRenewed(message.messageId, observedAt, nextReplyDueAt);
+    } catch (error) { this.recordLifecycleFailure(error); return; }
     this.deadlines.arm(renewed);
-    this.notifyWatchdogAlert(renewed, observedAt, expiredReplyDueAt);
+    if (deliverAlert) this.notifyWatchdogAlert(renewed, observedAt, expiredReplyDueAt);
   }
 
   /** The alert goes to the message sender — whoever set the bound owns the expectation. */
@@ -555,6 +604,7 @@ export class AgentManager {
     if (frame.type === "peer_message") return this.receivePeer(frame);
     if (frame.type === "peer_delivered") return this.onPeerDelivered(frame);
     if (frame.type === "peer_dropped") return this.onPeerDropped(frame);
+    if (frame.type === "peer_resumed") return this.onPeerResumed(frame);
     return undefined;
   }
 
@@ -641,6 +691,50 @@ export class AgentManager {
       if (message.status !== "dropped") this.notifyOutcome(stored, "dropped", frame.observedAt, stored.error);
     }
     return { type: "peer_ack", messageId: message.messageId, result: "accepted", status: stored.status };
+  }
+
+  /**
+   * A peer that restarted announces itself by naming the inbound expectsReply messages it still owes
+   * a reply to. The IDs are the unforgeable credential: each must resolve to a local outbound record
+   * whose peer.agentId, peer.rootSessionId, toAgentId and fromAgentId all match the frame's claimed
+   * identities. Any ID that fails validation invalidates the whole frame — a forged peer_resumed
+   * cannot inject notifications into a sender session.
+   */
+  private onPeerResumed(frame: PeerResumedFrame): PeerAckFrame {
+    const endpoint = this.peer;
+    if (!endpoint) return this.reject(frame.messageId, "PEER_DISABLED: peer messaging is not available");
+    // Validate every claimed ID; any record that does not name this peer invalidates the whole frame.
+    const matched: MessageRecord[] = [];
+    for (const messageId of frame.pendingMessageIds) {
+      const message = this.state.getMessage(messageId);
+      const peer = message?.peer;
+      if (!message || !peer || peer.direction !== "outbound" || peer.agentId !== frame.readerAgentId || peer.rootSessionId !== frame.readerRootSessionId ||
+        message.toAgentId !== frame.readerAgentId || message.fromAgentId !== frame.toAgentId) {
+        return this.reject(frame.messageId, `PEER_RESUMED_INVALID: unknown outbound message ${messageId}`);
+      }
+      matched.push(message);
+    }
+    // Distinct senders among the matched messages — usually just the local root.
+    const senders = new Map<string, MessageRecord[]>();
+    for (const message of matched) {
+      const list = senders.get(message.fromAgentId) ?? [];
+      list.push(message);
+      senders.set(message.fromAgentId, list);
+    }
+    for (const [senderId, messages] of senders) {
+      try {
+        this.runtimes.get(senderId)?.deliverPeerResumed?.({
+          toAgentId: senderId,
+          peerAgentId: frame.readerAgentId,
+          peerRootSessionId: frame.readerRootSessionId,
+          ...(frame.peerName ? { peerName: frame.peerName } : {}),
+          ...(frame.peerCwd ? { peerCwd: frame.peerCwd } : {}),
+          pendingMessageIds: messages.map((m) => m.messageId),
+          observedAt: frame.observedAt,
+        });
+      } catch { /* notifications are best-effort bookkeeping, never lifecycle failures */ }
+    }
+    return { type: "peer_ack", messageId: frame.messageId, result: "accepted" };
   }
 
   /** Tell a peer its message was read or dropped; best effort, retried while this process lives. */

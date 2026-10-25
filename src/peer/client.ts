@@ -2,7 +2,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { encodePeerFrame, isPeerFrame, MAX_PEER_LINE_BYTES, PeerTransportError, PEER_REQUEST_TIMEOUT_MS } from "./protocol.ts";
-import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerInfoResultFrame, PeerMessageFrame, PeerRequestFrame, PeerResponseFrame, PeerTransport } from "./protocol.ts";
+import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerInfoResultFrame, PeerMessageFrame, PeerRequestFrame, PeerResponseFrame, PeerResumedFrame, PeerTransport } from "./protocol.ts";
 import { PEER_ROOT_SESSION_ID_PATTERN } from "../core/types.ts";
 import { isSafePeerSocket } from "./socket-safety.ts";
 
@@ -53,7 +53,7 @@ export class SocketPeerTransport implements PeerTransport {
     const info = await peerInfo(this.directory, peer.rootSessionId, Math.min(1_000, this.timeoutMs));
     if (info.rootSessionId !== peer.rootSessionId || info.agentId !== peer.agentId) throw new PeerTransportError("offline", "the process on this socket is not the intended peer");
   }
-  private async ack(peer: { agentId: string; rootSessionId: string }, frame: PeerMessageFrame | PeerDeliveredFrame | PeerDroppedFrame, verify = true): Promise<PeerAckFrame> {
+  private async ack(peer: { agentId: string; rootSessionId: string }, frame: PeerMessageFrame | PeerDeliveredFrame | PeerDroppedFrame | PeerResumedFrame, verify = true): Promise<PeerAckFrame> {
     if (verify) await this.verify(peer);
     const response = await peerRequest(peerSocketPath(this.directory, peer.rootSessionId), frame, this.timeoutMs);
     if (response.type !== "peer_ack") throw new PeerTransportError("invalid", "expected peer_ack");
@@ -65,6 +65,9 @@ export class SocketPeerTransport implements PeerTransport {
   // A receipt goes back to a peer that just exchanged messages with us and is matched by the receiver against its own record.
   delivered(peer: { agentId: string; rootSessionId: string }, frame: PeerDeliveredFrame) { return this.ack(peer, frame); }
   dropped(peer: { agentId: string; rootSessionId: string }, frame: PeerDroppedFrame) { return this.ack(peer, frame); }
+  // peer_resumed announces the sender's identity; the receiver validates the claimed agentId/rootSessionId
+  // against its own outbound records (onPeerResumed), so verify still applies at the transport layer.
+  resumed(peer: { agentId: string; rootSessionId: string }, frame: PeerResumedFrame) { return this.ack(peer, frame); }
 }
 
 export async function peerInfo(directory: string, rootSessionId: string, timeoutMs = 1_000): Promise<PeerInfoResultFrame> {

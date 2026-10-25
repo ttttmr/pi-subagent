@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AgentManager } from "../src/core/manager.ts";
-import type { AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeLifecycleEvent, WatchdogAlertReceipt } from "../src/core/types.ts";
+import type { AgentRuntime, MessageRecord, OutcomeReceipt, PeerResumedReceipt, RuntimeLifecycleEvent, WatchdogAlertReceipt } from "../src/core/types.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { PeerTransportError } from "../src/peer/protocol.ts";
 import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerTransport } from "../src/peer/protocol.ts";
@@ -15,6 +15,7 @@ const KEY_B = "root-session-bbbb";
 class RootFake implements AgentRuntime {
   receipts: OutcomeReceipt[] = [];
   alerts: WatchdogAlertReceipt[] = [];
+  peerResumed: PeerResumedReceipt[] = [];
   listeners = new Set<(event: RuntimeLifecycleEvent) => void>();
   async start() { return { observedAt: new Date().toISOString() }; }
   async send() { return { delivered: true }; }
@@ -24,6 +25,7 @@ class RootFake implements AgentRuntime {
   emit(event: RuntimeLifecycleEvent) { for (const listener of this.listeners) listener(event); }
   deliverOutcomeReceipt(receipt: OutcomeReceipt) { this.receipts.push(receipt); }
   deliverWatchdogAlert(receipt: WatchdogAlertReceipt) { this.alerts.push(receipt); }
+  deliverPeerResumed(receipt: PeerResumedReceipt) { this.peerResumed.push(receipt); }
 }
 
 class ManualScheduler implements DeadlineScheduler {
@@ -60,11 +62,13 @@ function pair(options: { scheduler?: DeadlineScheduler; readConfirmTimeoutMs?: n
       },
       async delivered(_peer, frame: PeerDeliveredFrame) { net.frames.push(frame.type); if (net.drop.has("delivered") || net.offline) throw new PeerTransportError("offline", "lost"); return (await peerSide().manager.handlePeerRequest(frame))!; },
       async dropped(_peer, frame: PeerDroppedFrame) { net.frames.push(frame.type); if (net.offline) throw new PeerTransportError("offline", "gone"); return (await peerSide().manager.handlePeerRequest(frame))!; },
+      async resumed(_peer, frame) { net.frames.push(frame.type); if (net.offline) throw new PeerTransportError("offline", "gone"); return (await peerSide().manager.handlePeerRequest(frame))!; },
     };
     const endpoint: PeerEndpoint = {
       transport, local: () => ({ agentId, rootSessionId: key, name, cwd: "/work/" + name }),
       enqueueInbound: (message) => { inbox.push(message); }, activity: () => activity.value, admit: () => admit.value,
       ...(options.limiter ? { limiter: options.limiter } : {}), readConfirmTimeoutMs: options.readConfirmTimeoutMs ?? 50, receiptRetryMs: [0],
+      isOnline: async () => !net.offline,
     };
     manager.setPeerEndpoint(endpoint);
     return { port, manager, runtime, endpoint, inbox, admit, activity };
@@ -303,6 +307,7 @@ test("only the sender is timed: the receiver never alerts, and the sender alerts
   assert.equal(scheduler.timers.length, 1, "exactly one timer, on the sender");
   assert.equal(b.manager.state.getMessage(request.messageId)?.expectsReply, true);
   scheduler.advance(61_000);
+  await Promise.resolve(); // let the async isOnline hop resolve before asserting
   assert.equal(b.runtime.alerts.length, 0);
   assert.equal(a.runtime.alerts.length, 1);
   assert.match(a.runtime.alerts[0]!.message, /agent_peers/);
@@ -311,14 +316,111 @@ test("only the sender is timed: the receiver never alerts, and the sender alerts
   assert.equal(scheduler.timers.length, 1, "the alert renews the same request");
 });
 
-test("an offline peer still triggers the sender's Watchdog for a request that was accepted", async () => {
+test("an offline peer does not renew or alert while it is unreachable", async () => {
   const scheduler = new ManualScheduler();
   const { a, net } = pair({ scheduler });
   const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
   assert.equal(request.status, "accepted");
   net.offline = true; // the receiver crashed: no dropped notice can ever arrive
   scheduler.advance(61_000);
+  // The isOnline probe is async; flush enough microtask rounds for .then to run.
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(a.runtime.alerts.length, 0, "an offline peer holds the alert");
+  assert.equal(scheduler.timers.length, 1, "the bound still renews; only the alert is held");
+  // When the peer comes back the next due cycle fires the alert normally.
+  net.offline = false;
+  scheduler.advance(61_000);
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
   assert.equal(a.runtime.alerts.length, 1);
+});
+
+test("peer_resumed announces outstanding expectsReply debts to the senders", async () => {
+  const { a, b } = pair();
+  // A sent an expectsReply request to B before B went down — B still owes the reply.
+  const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  assert.equal(request.status, "accepted");
+  // B restarts: its announcePeerResumed sends peer_resumed to A, naming the messages it still owes.
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-1",
+    readerAgentId: "agent-b", readerRootSessionId: KEY_B, toAgentId: "agent-a",
+    pendingMessageIds: [request.messageId], observedAt: new Date().toISOString(), peerName: "B",
+  });
+  assert.equal(resumed?.result, "accepted");
+  // The notification reaches the sender's runtime with the pending IDs intact.
+  assert.equal(a.runtime.peerResumed.length, 1);
+  assert.equal(a.runtime.peerResumed[0]!.peerAgentId, "agent-b");
+  assert.deepEqual(a.runtime.peerResumed[0]!.pendingMessageIds, [request.messageId]);
+  assert.equal(a.runtime.peerResumed[0]!.peerName, "B");
+});
+
+test("peer_resumed rejects forged message ids", async () => {
+  const { a } = pair();
+  await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-2",
+    readerAgentId: "agent-b", readerRootSessionId: KEY_B, toAgentId: "agent-a",
+    pendingMessageIds: ["message_does-not-exist"], observedAt: new Date().toISOString(),
+  });
+  assert.equal(resumed?.result, "rejected");
+  assert.match(resumed?.error ?? "", /PEER_RESUMED_INVALID/);
+});
+
+test("peer_resumed rejects when peer.agentId does not match", async () => {
+  const { a } = pair();
+  const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-3a",
+    readerAgentId: "agent-c", readerRootSessionId: KEY_B, toAgentId: "agent-a",
+    pendingMessageIds: [request.messageId], observedAt: new Date().toISOString(),
+  });
+  assert.equal(resumed?.result, "rejected");
+});
+
+test("peer_resumed rejects when peer.rootSessionId does not match", async () => {
+  const { a } = pair();
+  const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-3b",
+    readerAgentId: "agent-b", readerRootSessionId: "root-session-xxxx", toAgentId: "agent-a",
+    pendingMessageIds: [request.messageId], observedAt: new Date().toISOString(),
+  });
+  assert.equal(resumed?.result, "rejected");
+});
+
+test("peer_resumed rejects when frame.toAgentId does not match message.fromAgentId", async () => {
+  const { a } = pair();
+  const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-3c",
+    readerAgentId: "agent-b", readerRootSessionId: KEY_B, toAgentId: "agent-x",
+    pendingMessageIds: [request.messageId], observedAt: new Date().toISOString(),
+  });
+  assert.equal(resumed?.result, "rejected");
+});
+
+test("peer_resumed rejects when a single invalid id poisons the whole frame", async () => {
+  const { a } = pair();
+  const request = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-3d",
+    readerAgentId: "agent-b", readerRootSessionId: KEY_B, toAgentId: "agent-a",
+    pendingMessageIds: [request.messageId, "message_forge"], observedAt: new Date().toISOString(),
+  });
+  assert.equal(resumed?.result, "rejected");
+});
+
+test("peer_resumed accepts multiple valid ids and notifies the sender once", async () => {
+  const { a } = pair();
+  const first = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q1", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const second = await a.manager.sendPeer({ fromAgentId: "agent-a", text: "q2", expectsReply: true, replyWithinMs: 60_000, peer: PEER_B });
+  const resumed = await a.manager.handlePeerRequest({
+    type: "peer_resumed", messageId: "resume-4",
+    readerAgentId: "agent-b", readerRootSessionId: KEY_B, toAgentId: "agent-a",
+    pendingMessageIds: [first.messageId, second.messageId], observedAt: new Date().toISOString(), peerName: "B", peerCwd: "/work/B",
+  });
+  assert.equal(resumed?.result, "accepted");
+  assert.equal(a.runtime.peerResumed.length, 1);
+  assert.deepEqual(a.runtime.peerResumed[0]!.pendingMessageIds.sort(), [first.messageId, second.messageId].sort());
 });
 
 test("a peer send is refused unless the sender is the local root, and tree sends still reject peer ids", async () => {
@@ -351,6 +453,7 @@ function scripted(steps: ((frame: PeerMessageFrame) => Promise<PeerAckFrame>)[],
   return { calls, transport: {
     async message(_peer, frame) { calls.push(frame); const step = steps[calls.length - 1] ?? tail; if (!step) throw new PeerTransportError("timeout", "no step"); return step(frame); },
     async delivered() { throw new PeerTransportError("offline", "n/a"); }, async dropped() { throw new PeerTransportError("offline", "n/a"); },
+    async resumed() { throw new PeerTransportError("offline", "n/a"); },
   } };
 }
 function soloSender(transport: PeerTransport, scheduler?: DeadlineScheduler, readConfirmTimeoutMs = 30) {
@@ -360,7 +463,7 @@ function soloSender(transport: PeerTransport, scheduler?: DeadlineScheduler, rea
   const manager = new AgentManager(port, { create: () => runtime }, undefined, clock, scheduler ?? systemDeadlineScheduler);
   manager.registerRoot({ agentId: "agent-a", name: "A", cwd: "/work/A", childSessionFile: "a.jsonl" });
   manager.setRuntime("agent-a", runtime);
-  const endpoint: PeerEndpoint = { transport, local: () => ({ agentId: "agent-a", rootSessionId: KEY_A, name: "A" }), enqueueInbound() {}, activity: () => "idle", admit: () => undefined, readConfirmTimeoutMs, receiptRetryMs: [0] };
+  const endpoint: PeerEndpoint = { transport, local: () => ({ agentId: "agent-a", rootSessionId: KEY_A, name: "A" }), enqueueInbound() {}, activity: () => "idle", admit: () => undefined, readConfirmTimeoutMs, receiptRetryMs: [0], isOnline: async () => true };
   manager.setPeerEndpoint(endpoint);
   return { manager, runtime, port };
 }

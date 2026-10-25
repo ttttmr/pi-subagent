@@ -57,7 +57,7 @@ export class MessageDeadlineWatchdog {
       const active = this.timers.get(message.messageId);
       if (!active || active.handle !== handle) return;
       this.timers.delete(message.messageId);
-      this.onReplyDue(message.messageId);
+      void this.onReplyDue(message.messageId);
     }, delay);
     this.timers.set(message.messageId, { handle });
   }

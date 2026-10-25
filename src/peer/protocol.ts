@@ -67,8 +67,26 @@ export interface PeerDroppedFrame {
   observedAt: string;
   error?: string;
 }
+/**
+ * Receiver → sender (after a restart): the receiver has come back online and still owes replies to
+ * these earlier inbound expectsReply requests. `pendingMessageIds` is the evidence — each ID is an
+ * unforgeable reference to a message the sender already owns. `readerAgentId`/`readerRootSessionId`
+ * are the peer's identities as recorded on those outbound records (stable across restart).
+ */
+export interface PeerResumedFrame {
+  type: "peer_resumed";
+  /** Identifier for the ack round-trip; not tied to a business messageId. */
+  messageId: string;
+  readerAgentId: string;
+  readerRootSessionId: string;
+  toAgentId: string;
+  pendingMessageIds: string[];
+  observedAt: string;
+  peerName?: string;
+  peerCwd?: string;
+}
 
-export type PeerRequestFrame = PeerInfoFrame | PeerMessageFrame | PeerDeliveredFrame | PeerDroppedFrame;
+export type PeerRequestFrame = PeerInfoFrame | PeerMessageFrame | PeerDeliveredFrame | PeerDroppedFrame | PeerResumedFrame;
 export type PeerResponseFrame = PeerInfoResultFrame | PeerAckFrame;
 export type PeerFrame = PeerRequestFrame | PeerResponseFrame;
 
@@ -85,11 +103,12 @@ export interface PeerTransport {
   message(peer: { agentId: string; rootSessionId: string }, frame: PeerMessageFrame): Promise<PeerAckFrame>;
   delivered(peer: { agentId: string; rootSessionId: string }, frame: PeerDeliveredFrame): Promise<PeerAckFrame>;
   dropped(peer: { agentId: string; rootSessionId: string }, frame: PeerDroppedFrame): Promise<PeerAckFrame>;
+  resumed(peer: { agentId: string; rootSessionId: string }, frame: PeerResumedFrame): Promise<PeerAckFrame>;
 }
 
 export function encodePeerFrame(frame: PeerFrame): string { return encodeJsonl(frame, { maxLineBytes: MAX_PEER_LINE_BYTES }); }
 
-const REQUEST_TYPES = ["peer_info", "peer_message", "peer_delivered", "peer_dropped"] as const;
+const REQUEST_TYPES = ["peer_info", "peer_message", "peer_delivered", "peer_dropped", "peer_resumed"] as const;
 
 /** True when the value is shaped like a peer request type; does not validate the rest. */
 export function isPeerRequestType(value: unknown): boolean {
@@ -144,6 +163,12 @@ export function isPeerFrame(value: unknown): value is PeerFrame {
     case "peer_dropped":
       return shape(item, ["type", "messageId", "readerAgentId", "readerRootSessionId", "toAgentId", "observedAt"], ["error"]) &&
         id(item.messageId) && id(item.readerAgentId) && socketKey(item.readerRootSessionId) && id(item.toAgentId) && iso(item.observedAt) && optional(item.error, (v) => text(v, 2048));
+    case "peer_resumed":
+      return shape(item, ["type", "messageId", "readerAgentId", "readerRootSessionId", "toAgentId", "pendingMessageIds", "observedAt"], ["peerName", "peerCwd"]) &&
+        id(item.messageId) && id(item.readerAgentId) && socketKey(item.readerRootSessionId) && id(item.toAgentId) && iso(item.observedAt) &&
+        Array.isArray(item.pendingMessageIds) && item.pendingMessageIds.length > 0 && item.pendingMessageIds.length <= 256 &&
+        (item.pendingMessageIds as unknown[]).every((v) => id(v)) &&
+        optional(item.peerName, (v) => text(v, PEER_NAME_MAX)) && optional(item.peerCwd, (v) => text(v, PEER_CWD_MAX));
     default: return false;
   }
 }

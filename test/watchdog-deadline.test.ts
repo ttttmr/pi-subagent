@@ -399,11 +399,18 @@ test("an alert with no sender runtime stays unalerted and lands on later registr
   scheduler.advance(61_000); // deadline passes while sender 'a' has no runtime
   assert.equal(manager.state.getMessage(message.messageId)?.replyAlertedAt, undefined);
   // Sender comes back (resume registers a runtime); the re-arm fires the expired bound.
+  // Recipient 'c' was also stopped with its parent, so the bound renews but the alert is held.
   const revived = new WatchdogRuntime();
   manager.setRuntime("a", revived);
   scheduler.advance(0);
+  assert.equal(revived.alerts.length, 0, "recipient still down — bound renews without alert");
+  // Resume 'c': once open again the next due cycle delivers the alert normally.
+  await manager.resume("c");
+  assert.equal(manager.state.getAgent("c")?.state, "open");
+  scheduler.advance(61_000);
   assert.equal(revived.alerts.length, 1);
   assert.equal(revived.alerts[0]!.toAgentId, "a");
+  assert.equal(revived.alerts[0]!.childAgentId, "c");
 });
 
 test("dispose disarms armed deadlines", async () => {
@@ -440,9 +447,16 @@ test("restore collapses superseded legacy edge watchdogs without ghost alerts", 
   const rootRuntime = new WatchdogRuntime();
   restored.setRuntime("r", rootRuntime);
   scheduler.advance(61_000);
-  assert.deepEqual(rootRuntime.alerts.map((alert) => alert.messageId), ["m2"]);
-  assert.equal(restored.state.getMessage("m1")?.replyAlertedAt, undefined);
-  assert.equal(restored.state.getMessage("m2")?.replyAlertedAt !== undefined, true);
+  // Restore marks the child stopped (no live runtime): the bound renews but no alert lands.
+  // markReplyRenewed only pushes replyDueAt forward — replyAlertedAt/replyAlertCount stay unset
+  // because no alert was actually delivered.
+  assert.deepEqual(rootRuntime.alerts.map((alert) => alert.messageId), []);
+  const m1After = restored.state.getMessage("m1")!;
+  const m2After = restored.state.getMessage("m2")!;
+  assert.equal(m1After.replyAlertedAt, undefined);
+  assert.equal(m2After.replyAlertedAt, undefined);
+  assert.equal(m2After.replyAlertCount, undefined);
+  assert.ok(Date.parse(m2After.replyDueAt!) > Date.parse(m2After.createdAt));
 });
 
 test("restore keeps every request watchdog independently and renews it", async () => {
@@ -462,16 +476,27 @@ test("restore keeps every request watchdog independently and renews it", async (
   restoredRuntimes.set("r", rootRuntime);
   restored.setRuntime("r", rootRuntime);
   scheduler.advance(61_000);
-  assert.equal(rootRuntime.alerts.filter((alert) => alert.messageId === superseded.messageId).length, 1);
+  // The recipient agent is stopped across the restore, so the due cycles renew
+  // the bounds but no alert reaches the sender until the recipient is open again.
+  // markReplyRenewed pushes replyDueAt forward without touching replyAlertedAt/replyAlertCount.
+  assert.equal(rootRuntime.alerts.filter((alert) => alert.messageId === superseded.messageId).length, 0);
   assert.equal(rootRuntime.alerts.filter((alert) => alert.messageId === latest.messageId).length, 0);
+  const supersededAfter = restored.state.getMessage(superseded.messageId)!;
+  assert.equal(supersededAfter.replyAlertedAt, undefined);
+  assert.equal(supersededAfter.replyAlertCount, undefined);
+  assert.ok(Date.parse(supersededAfter.replyDueAt!) > Date.parse(supersededAfter.createdAt));
   scheduler.advance(539_000); // both request watchdogs remain independent through restore
-  assert.equal(rootRuntime.alerts.filter((alert) => alert.messageId === latest.messageId).length, 1);
-  assert.equal(restored.state.getMessage(superseded.messageId)?.replyAlertedAt !== undefined, true);
-  assert.equal(restored.state.getMessage(latest.messageId)?.replyAlertCount, 1);
-  scheduler.advance(600_000); // the latest watchdog renews instead of disappearing
+  // `latest` was not yet due at 61s; its first due cycle at 600s renews once, still no alert.
+  const latestBeforeResume = restored.state.getMessage(latest.messageId)!;
+  assert.equal(latestBeforeResume.replyAlertedAt, undefined);
+  assert.equal(latestBeforeResume.replyAlertCount, undefined);
+  // Wake 'a' back up: the next due cycle now delivers the alert normally.
+  await restored.resume("a");
+  assert.equal(restored.state.getAgent("a")?.state, "open");
+  scheduler.advance(600_000);
   const latestAlerts = rootRuntime.alerts.filter((alert) => alert.messageId === latest.messageId);
-  assert.equal(latestAlerts.length, 2);
-  assert.equal(latestAlerts[1]!.alertCount, 2);
+  assert.equal(latestAlerts.length, 1);
+  assert.equal(latestAlerts[0]!.alertCount, 1);
 });
 
 test("a new message gets its own request watchdog", async () => {

@@ -21,4 +21,10 @@ export interface PeerEndpoint {
   readConfirmTimeoutMs?: number;
   /** Receipt retry schedule override (tests). */
   receiptRetryMs?: readonly number[];
+  /**
+   * Probe whether the named peer is currently reachable and accepting messages. The reply watchdog
+   * consults this before renewing an alert: the bound always renews, but the alert is held back
+   * while the peer is offline — it resumes on the next cycle after the peer comes back.
+   */
+  isOnline(agentId: string): Promise<boolean>;
 }

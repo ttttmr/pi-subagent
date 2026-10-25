@@ -1,10 +1,11 @@
 import { boundedText } from "./types.ts";
-import type { OutcomeReceipt, RuntimeFaultReceipt, TurnErrorReceipt, WatchdogAlertReceipt } from "./types.ts";
+import type { OutcomeReceipt, PeerResumedReceipt, RuntimeFaultReceipt, TurnErrorReceipt, WatchdogAlertReceipt } from "./types.ts";
 
 export const DELIVERY_RECEIPT_TYPE = "pi-subagent-delivery-receipt";
 export const TURN_ERROR_TYPE = "pi-subagent-turn-error";
 export const RUNTIME_FAULT_TYPE = "pi-subagent-runtime-fault";
 export const WATCHDOG_ALERT_TYPE = "pi-subagent-watchdog";
+export const PEER_RESUMED_TYPE = "pi-subagent-peer-resumed";
 
 /** Identifier-only receipt text; the body never travels with the outcome. */
 export function outcomeReceiptMessage(receipt: OutcomeReceipt): { content: string; details: Record<string, unknown> } {
@@ -51,6 +52,20 @@ export function watchdogAlertMessage(receipt: WatchdogAlertReceipt): { content: 
       toAgentId, childAgentId, alertKind, message, ...(alertCount === undefined ? {} : { alertCount }), messageId, replyDueAt, waitedMs, observedAt,
       ...(childName ? { childName } : {}), ...(readAt ? { readAt } : {}),
       ...(activity ? { activity } : {}), ...(agentState ? { agentState } : {}),
+    },
+  };
+}
+
+/** Peer root restarted and still owes replies; sent once per waiting sender on `peer_resumed`. */
+export function peerResumedMessage(receipt: PeerResumedReceipt): { content: string; details: Record<string, unknown> } {
+  const { toAgentId, peerAgentId, peerRootSessionId, peerName, peerCwd, pendingMessageIds, observedAt } = receipt;
+  const name = peerName ?? peerAgentId;
+  const count = pendingMessageIds.length;
+  return {
+    content: `Peer resumed: ${name} (${peerAgentId}@${peerRootSessionId}) is back online · ${count} pending request${count === 1 ? "" : "s"} unanswered (${observedAt})`,
+    details: {
+      toAgentId, peerAgentId, peerRootSessionId, observedAt, pendingMessageIds,
+      ...(peerName ? { peerName } : {}), ...(peerCwd ? { peerCwd } : {}),
     },
   };
 }

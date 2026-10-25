@@ -13,7 +13,7 @@ import type { PeerRequestFrame, PeerResponseFrame } from "./peer/protocol.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError, agentActionView } from "./core/state.ts";
-import type { AgentRuntime, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
+import type { AgentRuntime, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, PeerResumedReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
@@ -25,7 +25,7 @@ import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
-import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, peerResumedMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
 import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
@@ -139,6 +139,12 @@ export class RootRuntime implements AgentRuntime {
       const { content, details } = watchdogAlertMessage(receipt);
       this.box.enqueue({ message: { customType: WATCHDOG_ALERT_TYPE, content, display: true, details }, deliverAs: "followUp" });
     } catch { /* watchdog notifications are best-effort bookkeeping */ }
+  }
+  deliverPeerResumed(receipt: PeerResumedReceipt): void {
+    try {
+      const { content, details } = peerResumedMessage(receipt);
+      this.box.enqueue({ message: { customType: PEER_RESUMED_TYPE, content, display: true, details }, deliverAs: "followUp" });
+    } catch { /* peer-resume notifications are best-effort bookkeeping */ }
   }
   private emit(event: RuntimeLifecycleEvent): void { for (const listener of this.listeners) listener(event); }
 }
@@ -255,6 +261,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     peerDirectory = directory;
     peerResolver = new PeerResolver(directory, peerRootSessionId);
     peerAccepting = true;
+    const activeResolver = peerResolver;
     const endpoint: PeerEndpoint = {
       transport: new SocketPeerTransport(directory),
       local: () => ({ agentId: rootAgentId, rootSessionId: peerRootSessionId, ...(manager?.state.getAgent(rootAgentId)?.name ? { name: manager.state.getAgent(rootAgentId)!.name } : {}), cwd: ctx.cwd }),
@@ -262,9 +269,58 @@ export default function rootExtension(pi: ExtensionAPI): void {
       activity: () => rootRuntime?.currentActivity(),
       admit: peerAdmission,
       limiter: new PeerRateLimiter(),
+      isOnline: async (agentId) => {
+        try {
+          const peer = await activeResolver.resolve(agentId);
+          return peer?.ready === true;
+        } catch { return false; }
+      },
     };
     activeManager.setPeerEndpoint(endpoint);
     activeBridge.setPeerHandler(handlePeerFrame);
+    // Announce restart to senders we still owe expectsReply replies. The peer_resumed frame is a
+    // fresh connection per sender; each ID is the unforgeable reference to our own inbound record.
+    void announcePeerResumed(activeManager, endpoint);
+  };
+  /** Find inbound peer requests we still owe a reply to and tell each sender we're back. */
+  const announcePeerResumed = async (current: AgentManager, endpoint: PeerEndpoint): Promise<void> => {
+    try {
+      const local = endpoint.local();
+      const startedAt = Date.now();
+      // Only notify about requests whose deadline already passed — anything newer is traffic
+      // from the current session, not a debt we inherited from a previous life.
+      const bySender = new Map<string, { agentId: string; rootSessionId: string; messageIds: string[] }>();
+      for (const message of current.state.getMessages()) {
+        const peer = message.peer;
+        if (!peer || peer.direction !== "inbound") continue;
+        if (!message.expectsReply || message.doneAt || message.completionCancelledAt) continue;
+        if (message.status === "dropped" || message.status === "failed") continue;
+        const dueAt = message.replyDueAt ? Date.parse(message.replyDueAt) : Date.parse(message.replyAlertedAt ?? message.createdAt) + (message.replyWithinMs ?? 0);
+        if (!Number.isFinite(dueAt) || dueAt >= startedAt) continue;
+        const key = `${peer.agentId}@${peer.rootSessionId}`;
+        const entry = bySender.get(key) ?? { agentId: peer.agentId, rootSessionId: peer.rootSessionId, messageIds: [] };
+        entry.messageIds.push(message.messageId);
+        bySender.set(key, entry);
+      }
+      for (const sender of bySender.values()) {
+        // Bail out if the manager was swapped or the peer channel went away mid-announce —
+        // the new owner will run its own announcePeerResumed for the current session.
+        if (manager !== current || !peerAccepting) return;
+        try {
+          await endpoint.transport.resumed({ agentId: sender.agentId, rootSessionId: sender.rootSessionId }, {
+            type: "peer_resumed",
+            messageId: randomUUID(),
+            readerAgentId: local.agentId,
+            readerRootSessionId: local.rootSessionId,
+            toAgentId: sender.agentId,
+            pendingMessageIds: sender.messageIds,
+            observedAt: new Date().toISOString(),
+            ...(local.name ? { peerName: local.name } : {}),
+            ...(local.cwd ? { peerCwd: local.cwd } : {}),
+          });
+        } catch { /* offline or rejected senders are skipped; they may re-probe later */ }
+      }
+    } catch { /* restart announcements are best-effort */ }
   };
   pi.on("session_start", async (event, ctx) => {
     if (context || owner || bridge) await shutdown();

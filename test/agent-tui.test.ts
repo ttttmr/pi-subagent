@@ -251,7 +251,7 @@ test("native incoming host keeps a padded card around collapsed and expanded mes
 test("coordination message renderers register identically for root and child sessions", () => {
   const types: string[] = [];
   registerCoordinationMessageRenderers({ registerMessageRenderer(type: string) { types.push(type); } } as unknown as ExtensionAPI);
-  assert.deepEqual([...types].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-message-batch", "pi-subagent-runtime-fault", "pi-subagent-turn-error", "pi-subagent-watchdog"]);
+  assert.deepEqual([...types].sort(), ["pi-subagent-delivery-receipt", "pi-subagent-message", "pi-subagent-message-batch", "pi-subagent-peer-resumed", "pi-subagent-runtime-fault", "pi-subagent-turn-error", "pi-subagent-watchdog"]);
 });
 
 test("batch renderer keeps each arrival and notification in its own existing card", () => {

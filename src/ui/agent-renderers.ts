@@ -6,7 +6,7 @@ import { agentDuration } from "./agent-row.ts";
 import { recipientLooksStalled } from "../core/send-summary.ts";
 import type { RecipientSnapshot } from "../core/types.ts";
 import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
-import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
+import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
@@ -206,6 +206,7 @@ export function registerCoordinationMessageRenderers(pi: ExtensionAPI): void {
   registerTurnErrorRenderer(registration);
   registerRuntimeFaultRenderer(registration);
   registerWatchdogAlertRenderer(registration);
+  registerPeerResumedRenderer(registration);
   pi.registerMessageRenderer(AGENT_MESSAGE_BATCH_TYPE, (message, options, theme) => {
     const container = new Container();
     for (const member of agentBatchMembers(message)) {
@@ -260,6 +261,25 @@ export function registerWatchdogAlertRenderer(pi: Pick<ExtensionAPI, "registerMe
     const text = String(details.message ?? "no detail recorded");
     const observedAt = String(details.observedAt ?? "");
     const view = messageView({ fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "failed", text: `${String(details.childName ?? childAgentId)} ${alertKind} · did not reply in time`, error: `${text} · ${observedAt}` });
+    const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
+    return card;
+  });
+}
+
+/** Terminal outcome receipts share the incoming-arrival card frame; identifiers only, never the body. */
+export function registerPeerResumedRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
+  pi.registerMessageRenderer(PEER_RESUMED_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const peerAgentId = String(details.peerAgentId ?? "unknown peer");
+    const observedAt = String(details.observedAt ?? "");
+    const pending = Array.isArray(details.pendingMessageIds) ? details.pendingMessageIds.length : 0;
+    const view = messageView({
+      fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "delivered",
+      text: `${String(details.peerName ?? peerAgentId)} resumed · ${pending} pending request${pending === 1 ? "" : "s"} still awaiting a reply`,
+      error: observedAt ? `back online · ${observedAt}` : undefined,
+    });
     const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
     card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));

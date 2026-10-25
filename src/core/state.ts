@@ -550,6 +550,16 @@ export class StateCore {
     this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
   }
 
+  /** Advance `replyDueAt` without recording an alert — used when the recipient is unreachable. */
+  markReplyRenewed(messageId: string, observedAt: string, nextReplyDueAt?: string): MessageRecord {
+    const message = this.messages.get(messageId);
+    if (!message) throw new StateError("MESSAGE_NOT_FOUND", messageId);
+    const next = nextReplyDueAt ?? new Date(Date.parse(observedAt) + (message.replyWithinMs ?? 0)).toISOString();
+    if (!validText(next)) throw new StateError("WATCHDOG_DEADLINE_INVALID", "next reply due time must be a non-empty timestamp");
+    const updated = { ...message, replyDueAt: next, updatedAt: this.clock.now() };
+    this.write("message", updated); this.messages.set(messageId, clone(updated)); this.notifyObservers(); return clone(updated);
+  }
+
   markStarted(agentId: string, observation: RuntimeObservation): AgentRecord {
     const patch: Partial<AgentRecord> = { state: "open", activity: "idle", stopReason: undefined, lastObservation: observation, closedAt: undefined };
     // Pi may clamp a requested thinking level to what the selected model supports.

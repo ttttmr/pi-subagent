@@ -363,6 +363,8 @@ export interface AgentRuntime {
   deliverRuntimeFault?(receipt: RuntimeFaultReceipt): void;
   /** Best-effort behavior-policy alert pushed into the message sender's session. */
   deliverWatchdogAlert?(receipt: WatchdogAlertReceipt): void;
+  /** Best-effort peer-restart notification pushed into each waiting sender's session. */
+  deliverPeerResumed?(receipt: PeerResumedReceipt): void;
 }
 
 /** One settled child turn that ended with a model/provider error, addressed to the parent's own session. */
@@ -388,6 +390,20 @@ export interface OutcomeReceipt {
   outcome: Extract<MessageStatus, "delivered" | "dropped">;
   observedAt: string;
   error?: string;
+}
+
+/** A peer root that restarted announces itself to senders it still owes expectsReply replies. */
+export interface PeerResumedReceipt {
+  /** Local sender (usually the root) to wake with the notification. */
+  toAgentId: string;
+  /** The peer's identities as recorded on the outbound records (stable across restart). */
+  peerAgentId: string;
+  peerRootSessionId: string;
+  peerName?: string;
+  peerCwd?: string;
+  /** Outbound messageIds the peer still owes a reply to (it sent us this list). */
+  pendingMessageIds: string[];
+  observedAt: string;
 }
 
 export interface RuntimeFactory { create(agent: AgentRecord): AgentRuntime }
