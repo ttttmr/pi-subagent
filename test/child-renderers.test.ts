@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import childExtension from "../src/child-extension.ts";
 
-const AGENT_TOOLS = ["agent_send", "agent_create", "agent_profiles", "agent_config", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume"];
+const AGENT_TOOLS = ["agent_send", "agent_create", "agent_profiles", "agent_models", "agent_config", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume"];
 
 test("child registers the shared message renderers and the same tool cards as root", () => {
   const env = {

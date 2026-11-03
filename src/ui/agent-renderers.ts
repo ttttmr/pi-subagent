@@ -168,10 +168,15 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
           body = [meta, ...(detail.prompt ? [agentDisplayText(detail.prompt)] : [])].join("\n");
         } else body = profiles.length ? profiles.map((profile) => [agentDisplayText(profile.name), ...(profile.description ? [agentDisplayText(profile.description)] : []), ...(profile.model ? [`Model: ${agentDisplayText(profile.model)}`] : []), ...(profile.thinking ? [`Thinking: ${agentDisplayText(profile.thinking)}`] : [])].join(" · ")).join("\n") : "No profiles";
       }
+      else if (action === "models") {
+        const models = Array.isArray(data.models) ? data.models.map(record) : [];
+        const costText = (cost: Record<string, unknown>) => typeof cost.input === "number" || typeof cost.output === "number" ? ` · $${agentDisplayText(cost.input ?? 0)}/$${agentDisplayText(cost.output ?? 0)}/M` : "";
+        body = models.length ? models.map((model) => `${agentDisplayText(model.ref)}${model.scoped ? " · scoped" : ""}${model.current ? " · current" : ""}${model.name ? ` · ${agentDisplayText(model.name)}` : ""}${model.reasoning === true ? " · reasoning" : ""}${model.thinkingLevel ? ` · thinking ${agentDisplayText(model.thinkingLevel)}` : ""}${typeof model.contextWindow === "number" ? ` · ${Math.round(Number(model.contextWindow) / 1000)}k ctx` : ""}${costText(record(model.cost))}`).join("\n") : "No models";
+      }
       else body = agentDisplayText(data);
     }
     const initial = action === "create" ? record(data.message) : {};
-    const heading = `${title}${action === "list" || action === "profiles" || action === "peers" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
+    const heading = `${title}${action === "list" || action === "profiles" || action === "peers" || action === "models" ? "" : ` ${target}`}${status ? ` · ${status}` : ""}${initial.status ? ` · ${agentDisplayText(initial.status)}` : ""}`;
     const lines = [...agentContentLines(theme.fg(value.error || initial.status === "failed" ? "error" : initial.status === "unknown" ? "warning" : "accent", heading), width), ...(body ? agentContentLines(agentDisplayText(body), width, expanded || value.error || data.message ? Infinity : 7) : [])];
     if (action === "read" && data.hasMore) lines.push(...agentContentLines(theme.fg("dim", "… continue with page"), width));
     if (expanded) lines.push(...agentContentLines(theme.fg("dim", `\nCall details\n${agentDisplayText(args)}${value.result ? `\nResult snapshot\n${agentDisplayText(data)}` : ""}`), width));

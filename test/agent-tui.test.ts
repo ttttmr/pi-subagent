@@ -193,7 +193,7 @@ test("tree rows and detail info report pending inbound", () => {
 });
 
 test("all tool renderers tolerate partial args, old results, errors and expand snapshots", () => {
-  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume", "agent_profiles", "agent_config"]) {
+  for (const name of ["agent_create", "agent_send", "agent_read", "agent_list", "agent_status", "agent_interrupt", "agent_close", "agent_resume", "agent_profiles", "agent_models", "agent_config"]) {
     const renderer = agentToolRenderers(name);
     for (const width of [20, 80]) {
       assertWidth(renderer.renderCall({}, theme, { expanded: false }).render(width), width);
@@ -214,6 +214,9 @@ test("all tool renderers tolerate partial args, old results, errors and expand s
   assert.match(profiles, /reviewer/); assert.match(profiles, /Review code/); assert.match(profiles, /openai-codex\/gpt-5.6-luna/); assert.match(profiles, /Thinking: high/);
   const detail = agentToolRenderers("agent_profiles").renderResult({ content: [], details: { profile: { name: "reviewer", description: "Review code", prompt: "Review without editing.", path: "/profiles/reviewer.md" } } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
   assert.match(detail, /reviewer/); assert.match(detail, /\/profiles\/reviewer\.md/); assert.match(detail, /Review without editing\./);
+  const models = agentToolRenderers("agent_models").renderResult({ content: [], details: { models: [{ ref: "fixture/group/model-alpha-1-5", scoped: true }, { ref: "fixture/lab/beta-2", current: true, name: "Beta-2 · Lab", contextWindow: 200000, cost: { input: 3, output: 15 } }] } }, { expanded: false, isPartial: false }, theme, { isError: false }).render(100).join("\n");
+  assert.match(models, /fixture\/group\/model-alpha-1-5 · scoped/);
+  assert.match(models, /fixture\/lab\/beta-2 · current · Beta-2 · Lab/); assert.match(models, /200k ctx/); assert.match(models, /\$3\/\$15\/M/);
 });
 
 test("incoming renderer displays authenticated envelope without duplicating or changing content", () => {

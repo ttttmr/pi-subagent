@@ -95,6 +95,7 @@ A later delivered/dropped outcome arrives as a delivery-receipt message with ide
 ## Lifecycle and configuration
 
 - `agent_create`: `name` is always required, even with a profile. Omit `message` to start idle without a model call. Omitted `cwd` inherits yours. Model syntax is `provider/id`. Model and thinking resolve at creation from explicit values, then the profile, then your configuration; inherited thinking applies only when the child runs your model, otherwise it gets Pi's default for its model.
+- `agent_models` lists usable models; `query` filters by name (`{query: "sonnet 5.5"}`), `all: true` drops the scope filter. `matched` counts shown rows; `hidden` counts usable matches the scope hid — retry with `all: true` when it's > 0. Pass a result's `ref` as `agent_create`/`agent_config` `model`.
 - `open` + `idle` means not generating, not business completion. Activity may be `generating`, `tool`, `compacting` or `retrying`.
 - Sending to a `stopped` Agent lazily wakes it and any stopped ancestors with the same IDs, sessions and configuration; this can outlast the read-confirmation window.
 - `agent_interrupt` pauses a descendant's current turn and keeps its session, descendants and queued input. Queued messages are not dropped, but the Agent stays idle until the next message wakes it, then processes the queue with it. It is not queue cancellation. `PI_SUBAGENT_ABORT_PENDING` means the pause outlasted the control timeout; inspect status rather than assuming refusal.

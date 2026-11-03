@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sendToolResult } from "./core/send-summary.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
+import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
@@ -207,6 +207,12 @@ export default function childExtension(pi: ExtensionAPI): void {
   pi.registerTool({ ...agentToolRenderers("agent_profiles", identity), name: "agent_profiles", label: "List Agent Profiles", description: "List optional subagent profiles discovered from Pi's .pi/agents and .agents/agents directories; pass name to read one profile's current on-disk definition including its prompt; agent_status detail exposes an agent's frozen creation-time snapshot. Profiles are optional.", parameters: AgentProfilesParameters,
     prepareArguments: prepareAgentArgs("agent_profiles"),
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "profiles", ...normalizeAgentArgs("agent_profiles", params as Record<string, unknown>) }, signal) });
+  pi.registerTool({ ...agentToolRenderers("agent_models", identity), name: "agent_models", label: "List Models", description: "List models for agent_create/agent_config. Default searches only your configured scope (enabledModels/--models); all searches every usable model with scoped picks flagged and ranked first; hidden reports how many usable matches the scope hid. query word-matches ref+name (\"sonnet 5.5\", \"swe 2\"); provider filters one provider; type switches catalog kind; detail widens each entry with full capability fields. `current` marks your session's model. A model value is `provider/id` — copy the ref verbatim.", parameters: AgentModelsParameters,
+    prepareArguments: prepareAgentArgs("agent_models"),
+    execute: async (_id, params, signal, _update, ctx) => {
+      const cleaned = normalizeAgentArgs("agent_models", params as Record<string, unknown>);
+      return request({ type: "child_action", requestId: randomUUID(), action: "models", ...(cleaned.provider === undefined ? {} : { provider: cleaned.provider as string }), ...(cleaned.query === undefined ? {} : { query: cleaned.query as string }), ...(cleaned.all === undefined ? {} : { all: cleaned.all as boolean }), ...(cleaned.detail === undefined ? {} : { detail: cleaned.detail as boolean }), ...(ctx.model ? { currentRef: `${ctx.model.provider}/${ctx.model.id}` } : {}), ...(cleaned.type === undefined ? {} : { modelType: cleaned.type as string }) }, signal);
+    } });
   pi.registerTool({ ...agentToolRenderers("agent_config", identity), name: "agent_config", label: "Configure Agent", description: "Change the model and/or thinking level of a strict descendant. Open agents are updated immediately; stopped agents use the new configuration on their next wake. This never starts a model turn.", parameters: AgentConfigParameters,
     prepareArguments: prepareAgentArgs("agent_config"),
     execute: async (_id, params, signal) => {

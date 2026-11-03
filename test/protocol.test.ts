@@ -30,6 +30,18 @@ test("bridge rejects malformed JSON shapes before routing", () => {
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", model: { provider: "fixture" } }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", thinkingLevel: "invalid" }), false);
   assert.equal(isBridgeMessage({ type: "child_action", requestId: "c", action: "config", agentId: "a", model: { provider: "fixture", id: "model" }, tools: [] }), false);
+  // models action: all/query/provider/modelType/detail allowed, agentId forbidden,
+  // foreign fields rejected, models fields rejected on other actions.
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", query: "alpha 1.5", provider: "fixture", all: true, detail: true, modelType: "chat" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", modelType: "classifier" }), true);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", modelType: "bogus" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", agentId: "a" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", detail: "yes" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", all: "yes" }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "models", query: "x".repeat(257) }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "list", all: true }), false);
+  assert.equal(isBridgeMessage({ type: "child_action", requestId: "m", action: "status", agentId: "a", query: "x" }), false);
 });
 
 test("parent-to-child inbound frames validate their own shapes", () => {

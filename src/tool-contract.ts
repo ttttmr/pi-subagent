@@ -14,6 +14,9 @@ export const AgentCreateParameters = Type.Object({ name: id, forkId: Type.Option
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({ name: Type.Optional(optionalId) });
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
+/** Root-owned catalog query. Default lists chat models with usable auth, /model-style; all widens to the whole catalog. */
+export const AgentModelsParameters = Type.Object({ provider: Type.Optional(Type.String({ maxLength: 256 })), query: Type.Optional(Type.String({ maxLength: 256, description: "Words to match against provider/id and display name — pass the user's own phrasing (\"sonnet 5.5\", \"swe 2\")." })), all: Type.Optional(Type.Boolean({ description: "Search every usable catalog entry instead of only the configured scope; scoped models stay flagged and ranked first." })), type: Type.Optional(Type.Union([Type.Literal("chat"), Type.Literal("classifier"), Type.Literal("image")])), detail: Type.Optional(Type.Boolean({ description: "Return full model definitions (reasoning, maxTokens, input modalities, limits, cost) instead of the compact picking view." })) });
+export type AgentModelsParameters = Static<typeof AgentModelsParameters>;
 export const AgentSendParameters = Type.Object({ agentId: id, text: id, delivery: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp")])), expectsReply, replyToMessageId, replyWithinMs });
 export const AgentReadParameters = Type.Object({ agentId: id, types: Type.Optional(Type.Array(Type.Union([Type.Literal("user"), Type.Literal("assistant"), Type.Literal("agent_message"), Type.Literal("tool_call"), Type.Literal("tool_result"), Type.Literal("event")]))), ...pageQuery });
 export const AgentListParameters = Type.Object({ recursive: Type.Optional(Type.Boolean()), states: Type.Optional(Type.Array(agentState)), excludeStates: Type.Optional(Type.Array(agentState)), ...pageQuery });
@@ -50,6 +53,7 @@ const TOOL_SCHEMAS: Record<string, { required?: string[]; properties?: Record<st
   agent_create: AgentCreateParameters,
   agent_config: AgentConfigParameters,
   agent_profiles: AgentProfilesParameters,
+  agent_models: AgentModelsParameters,
   agent_peers: AgentPeersParameters,
   agent_read: AgentReadParameters,
   agent_list: AgentListParameters,

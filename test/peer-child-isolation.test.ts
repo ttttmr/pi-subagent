@@ -65,7 +65,7 @@ const text = (result: { content: { text: string }[] }) => result.content.map((pa
 
 test("a real child's tool set has no peer tool and the registry holds peer messages the child cannot reach", async () => {
   await withChild(async ({ tools }) => {
-    assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_config", "agent_create", "agent_interrupt", "agent_list", "agent_profiles", "agent_read", "agent_resume", "agent_send", "agent_status"].sort());
+    assert.deepEqual([...tools.keys()].sort(), ["agent_close", "agent_config", "agent_create", "agent_interrupt", "agent_list", "agent_models", "agent_profiles", "agent_read", "agent_resume", "agent_send", "agent_status"].sort());
     assert.equal(tools.has("agent_peers"), false);
   });
 });
