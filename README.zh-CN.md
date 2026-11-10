@@ -52,6 +52,8 @@ pi --extension . \
 
 ## Agent profile
 
+`agent_create` 和 `agent_config` 均支持 `thinking: ""` 表示不显式覆盖思考强度，即使 provider 要求填满所有字段也可使用。创建时仍按显式级别、profile、同一最终模型下的调用者级别依次取值，否则由 Pi 选择模型默认值。配置时不指定 thinking（并非重置为父级或默认值）；仍须提供实际的 model 或 thinking 配置。`off` 是显式级别，不表示省略。
+
 profile 可选且只读。使用 Pi 自己的资源目录与标准 agent markdown 格式（YAML frontmatter + body），只适配 **name（仅作选择键）、model、thinking、prompt** 的元信息，其余字段忽略。
 
 | 作用域 | Pi 目录 |

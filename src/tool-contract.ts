@@ -5,12 +5,14 @@ const id = Type.String({ minLength: 1 });
 // Optional free-text fields accept "" as "omitted"; prepareArguments deletes them
 // before validation, but forced-schema providers must be able to send the value at all.
 const optionalId = Type.String();
+// Keep an omission value in the enum even when a provider requires every field.
+const optionalThinking = Type.Optional(Type.Union([Type.Literal(""), Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")], { description: 'Omit or pass "" for no thinking override: agent_create uses the profile/caller/model default; agent_config leaves thinking unspecified. Explicit levels override.' }));
 const pageQuery = { limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), page: Type.Optional(Type.Integer({ minimum: 1 })), order: Type.Optional(Type.Union([Type.Literal("newest"), Type.Literal("oldest")])) };
 const agentState = Type.Union(AGENT_STATES.map((state) => Type.Literal(state)));
 const expectsReply = Type.Optional(Type.Boolean({ description: "Request a correlated reply; omitted means an ordinary notification or progress report and creates no watchdog." }));
 const replyToMessageId = Type.Optional(Type.String({ description: "Copy verbatim from the inbound envelope's `Final reply must set replyToMessageId:` line; omit or pass \"\" for ordinary messages." }));
 const replyWithinMs = Type.Optional(Type.Integer({ minimum: REPLY_WITHIN_MIN_MS, maximum: REPLY_WITHIN_MAX_MS, description: "Reply timeout in ms when expectsReply is true (1min–24h, default 30min). Ignored when expectsReply is not true." }));
-export const AgentCreateParameters = Type.Object({ name: id, forkId: Type.Optional(Type.String({ maxLength: 256, description: "Fork a historical Agent or Pi session by its full ID, including other sessions. Creates a new child identity with inherited history; never takes over the source. Omit or pass \"\" to skip." })), cwd: Type.Optional(optionalId), profile: Type.Optional(optionalId), model: Type.Optional(optionalId), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])), message: Type.Optional(Type.String({ description: "Initial task message; omit or pass \"\" to start idle." })), expectsReply, replyWithinMs });
+export const AgentCreateParameters = Type.Object({ name: id, forkId: Type.Optional(Type.String({ maxLength: 256, description: "Fork a historical Agent or Pi session by its full ID, including other sessions. Creates a new child identity with inherited history; never takes over the source. Omit or pass \"\" to skip." })), cwd: Type.Optional(optionalId), profile: Type.Optional(optionalId), model: Type.Optional(optionalId), thinking: optionalThinking, message: Type.Optional(Type.String({ description: "Initial task message; omit or pass \"\" to start idle." })), expectsReply, replyWithinMs });
 export type AgentCreateParameters = Static<typeof AgentCreateParameters>;
 export const AgentProfilesParameters = Type.Object({ name: Type.Optional(optionalId) });
 export type AgentProfilesParameters = Static<typeof AgentProfilesParameters>;
@@ -24,7 +26,7 @@ export const AgentIdParameters = Type.Object({ agentId: id });
 /** detail returns the full record including the frozen profile prompt; the default view is bounded. */
 export const AgentStatusParameters = Type.Object({ agentId: id, detail: Type.Optional(Type.Boolean()) });
 /** Tool schema for changing a strict descendant's model and/or thinking level. CONFIG_EMPTY fires in execute when both fields normalize to omitted. */
-export const AgentConfigParameters = Type.Object({ agentId: id, model: Type.Optional(optionalId), thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")])) });
+export const AgentConfigParameters = Type.Object({ agentId: id, model: Type.Optional(optionalId), thinking: optionalThinking });
 export type AgentConfigParameters = Static<typeof AgentConfigParameters>;
 /** Root-only discovery of other root sessions on this machine; takes no arguments. */
 export const AgentPeersParameters = Type.Object({});

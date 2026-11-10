@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { AgentManager } from "../src/core/manager.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { createChildSessionFile, ensureChildSessionFile } from "../src/native/child-session.ts";
+import { normalizeAgentArgs } from "../src/tool-contract.ts";
 import rootExtension, { createChild, resolveRootAgentId } from "../src/extension.ts";
 import type { AgentRecord, AgentRuntime, RuntimeLifecycleEvent, RuntimeObservation } from "../src/core/types.ts";
 
@@ -188,6 +189,16 @@ test("agent_create inherits thinking only when the child runs the caller's model
     const fallbackRecord = manager.state.getAgent(viaFallback.agent.agentId)!;
     assert.equal(fallbackRecord.model?.id, "gpt-z");
     assert.equal(fallbackRecord.thinkingLevel, "medium");
+
+    // Forced-schema omission reaches the same inheritance path, not an explicit override.
+    for (const thinking of ["", null, "high", "off"]) {
+      const cleaned = normalizeAgentArgs("agent_create", { name: "Forced thinking", thinking });
+      const result = await createChild(manager, ctx, "root-session", {
+        name: cleaned.name as string,
+        ...(cleaned.thinking === undefined ? {} : { thinkingLevel: cleaned.thinking as string }),
+      }, undefined, undefined, { provider: "fixture", id: "model" }, "medium");
+      assert.equal(manager.state.getAgent(result.agent.agentId)?.thinkingLevel, thinking === "" || thinking === null ? "medium" : thinking);
+    }
 
     // A live ctx thinking pairs with the live ctx model: with thinkingFallback set
     // and no modelFallback, the caller's live model is unknown, so a stale parent

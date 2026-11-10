@@ -66,6 +66,8 @@ Forking snapshots persisted history without waking or changing the source. Incom
 
 ## Agent profiles
 
+For `agent_create` and `agent_config`, `thinking: ""` means no explicit thinking override, even when the provider requires every field. Creation keeps the existing precedence: explicit level, then profile, then the caller’s level only for the same resolved model; otherwise Pi chooses the model default. Configuration leaves thinking unspecified (it does not reset to the parent/default); a real model or thinking change is still required. `off` is an explicit level, not omission.
+
 Profiles are optional and read-only. They use Pi's own resource layout with the standard markdown agent format: YAML frontmatter plus a body. Only **name (the selector), model, thinking, and prompt** are adapted; every other field is ignored.
 
 | Scope | Pi layout |
