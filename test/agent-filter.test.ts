@@ -38,30 +38,29 @@ test("include and exclude modes match the agent_list contract and keep enum orde
 
 test("tree rows prune filtered states, keep matching ancestors as context and never orphan a match", () => {
   const agents = tree();
-  assert.deepEqual(ids(agentTreeRows(agents, {}, new Set(), undefined)), ["root", "stopped", "grandchild", "closed"]);
+  assert.deepEqual(ids(agentTreeRows(agents, {}, new Set())), ["root", "stopped", "grandchild", "closed"]);
   // A closed subtree disappears with its descendants, while a stopped ancestor survives for its open child.
-  const hidden = agentTreeRows(agents, { closed: "hide" }, new Set(), undefined);
+  const hidden = agentTreeRows(agents, { closed: "hide" }, new Set());
   assert.deepEqual(ids(hidden), ["root", "stopped", "grandchild"]);
   assert.deepEqual(hidden.map((row) => row.structural), [false, false, false]);
-  const onlyOpen = agentTreeRows(agents, { open: "only" }, new Set(), undefined);
+  const onlyOpen = agentTreeRows(agents, { open: "only" }, new Set());
   assert.deepEqual(ids(onlyOpen), ["root", "stopped", "grandchild"]);
   assert.deepEqual(onlyOpen.map((row) => [row.agent.agentId, row.structural]), [["root", false], ["stopped", true], ["grandchild", false]]);
   // Collapse hides descendants, not a matching node, so expanding always restores them.
-  const collapsed = agentTreeRows(agents, { open: "only" }, new Set(["stopped"]), undefined);
+  const collapsed = agentTreeRows(agents, { open: "only" }, new Set(["stopped"]));
   assert.deepEqual(ids(collapsed), ["root", "stopped"]);
   assert.deepEqual(collapsed.map((row) => [row.agent.agentId, row.structural]), [["root", false], ["stopped", true]]);
-  assert.deepEqual(ids(agentTreeRows(agents, { open: "only" }, new Set(["root"]), undefined)), ["root"]);
+  assert.deepEqual(ids(agentTreeRows(agents, { open: "only" }, new Set(["root"]))), ["root"]);
 });
 
-test("tree rows keep the selection through state changes but report an empty filter instead of a phantom row", () => {
+test("tree rows remove agents when their state stops matching and report an empty filter", () => {
   const agents = tree();
-  const closedSelection = agents.map((item) => item.agentId === "closed" ? { ...item, state: "closed" as const } : item);
-  // The selected node became closed after the filter was set: it stays visible as context.
-  const pinned = agentTreeRows(closedSelection, { closed: "hide" }, new Set(), "closed");
-  assert.deepEqual(ids(pinned), ["root", "stopped", "grandchild", "closed"]);
-  assert.equal(pinned.at(-1)?.structural, true);
-  // Nothing matches: the tree reports the filter instead of keeping the selection alive.
-  assert.deepEqual(agentTreeRows(agents, { unknown: "only" }, new Set(), "root"), []);
+  const worker = agents.find((item) => item.agentId === "closed")!;
+  worker.state = "open";
+  assert.deepEqual(ids(agentTreeRows(agents, { closed: "hide" }, new Set())), ["root", "stopped", "grandchild", "closed"]);
+  worker.state = "closed";
+  assert.deepEqual(ids(agentTreeRows(agents, { closed: "hide" }, new Set())), ["root", "stopped", "grandchild"]);
+  assert.deepEqual(agentTreeRows(agents, { unknown: "only" }, new Set()), []);
 });
 
 test("filter changes re-target the selection to itself, its nearest matching ancestor or the first match", () => {

@@ -55,7 +55,13 @@ export class AgentViewer implements Component {
       .map((agent) => agent.agentId === scope ? { ...agent, parentAgentId: null } : agent);
   }
   private treeRows(): AgentTreeRow[] {
-    return agentTreeRows(this.agents(), this.filter, this.collapsed, this.selectedId);
+    const agents = this.agents();
+    const rows = agentTreeRows(agents, this.filter, this.collapsed);
+    if (!rows.some((row) => row.agent.agentId === this.selectedId)) {
+      const next = agentFilterSelection(agents, this.filter, this.selectedId, this.collapsed);
+      if (next) this.select(next);
+    }
+    return rows;
   }
   /** The panel owns every key while it has focus; Esc returns to the tree through its cancel callback. */
   private openFilter(): void {

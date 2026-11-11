@@ -59,6 +59,31 @@ test("Self is a label: no details or state, but its own inbox is reachable throu
   }
 });
 
+test("clicked agents disappear after close and Esc returns from details without keeping them selected", () => {
+  for (const compact of [true, false]) {
+    const { state } = fixture(1);
+    const queued: string[] = [];
+    let detail: AgentDetail | undefined;
+    const view = new AgentViewer(state, "root", false, theme, keys, () => {}, () => 30,
+      (id) => { detail = new AgentDetail(state, "root", id, theme, keys, () => {}, () => 30, () => {}); },
+      () => {}, { compact, openMessages: (id) => queued.push(id) });
+    try {
+      const lines = plain(view);
+      assert.match(lines.join("\n"), /Worker 0/);
+      view.handleMouse(mouse("click", 8, lines.findIndex((line) => line.includes("Worker 0"))));
+      assert.ok(detail);
+      detail.handleInput("\x1b");
+      state.markClosed("a0");
+      const after = plain(view).join("\n");
+      assert.doesNotMatch(after, /Worker 0/);
+      if (compact) assert.equal(after, "", "the widget disappears when only Self remains");
+      else assert.match(after, /›\s*· Self/);
+      view.handleInput("m");
+      assert.deepEqual(queued, ["root"], "actions use the visible selection after close");
+    } finally { detail?.dispose(); view.dispose(); }
+  }
+});
+
 test("a lone root shows its widget only while it has queued inbound mail, from a child or a peer", () => {
   const port = new FakeNativeStatePort({ rootSessionId: "lone-root" });
   const state = new StateCore(port);

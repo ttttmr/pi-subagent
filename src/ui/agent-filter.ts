@@ -29,15 +29,13 @@ export function agentFilterLabel(filter: AgentFilter): string {
 /**
  * Filtered tree rows. A matching node shows itself; a non-matching node survives only as dim context for a
  * visible descendant, so include filters never orphan a match. Collapse hides descendants, never a whole
- * matching subtree, and the selection stays visible through external state changes while any row matches.
+ * matching subtree. Selection never overrides the filter when an agent changes state.
  */
-export function agentTreeRows(agents: readonly AgentRecord[], filter: AgentFilter, collapsed: ReadonlySet<string>, pinned: string | undefined): AgentTreeRow[] {
+export function agentTreeRows(agents: readonly AgentRecord[], filter: AgentFilter, collapsed: ReadonlySet<string>): AgentTreeRow[] {
   const matches = (agent: AgentRecord) => agentFilterMatches(agent, filter);
-  const keep = agents.some(matches) ? pinned : undefined;
-  const visible = (agent: AgentRecord) => matches(agent) || agent.agentId === keep;
   const visit = (parent: string | null, depth: number): AgentTreeRow[] => agents.filter((agent) => agent.parentAgentId === parent).flatMap((agent) => {
     const descendants = visit(agent.agentId, depth + 1);
-    if (!visible(agent) && !descendants.length) return [];
+    if (!matches(agent) && !descendants.length) return [];
     const row = { agent, depth, structural: !matches(agent) };
     return collapsed.has(agent.agentId) ? [row] : [row, ...descendants];
   });
@@ -50,5 +48,5 @@ export function agentTreeRows(agents: readonly AgentRecord[], filter: AgentFilte
 export function agentFilterSelection(agents: readonly AgentRecord[], filter: AgentFilter, selectedId: string, collapsed: ReadonlySet<string> = new Set()): string | undefined {
   const byId = new Map(agents.map((agent) => [agent.agentId, agent]));
   for (let agent = byId.get(selectedId); agent; agent = agent.parentAgentId ? byId.get(agent.parentAgentId) : undefined) if (agentFilterMatches(agent, filter)) return agent.agentId;
-  return agentTreeRows(agents, filter, collapsed, undefined).find((row) => !row.structural)?.agent.agentId;
+  return agentTreeRows(agents, filter, collapsed).find((row) => !row.structural)?.agent.agentId;
 }
