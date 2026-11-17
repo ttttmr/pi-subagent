@@ -4,11 +4,11 @@ English | [简体中文](README.zh-CN.md)
 
 Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, workflow/approval framework, or permission policy. Optional **agent profiles** only supply a model, thinking level, and system prompt; they are configuration, not a role or permission boundary.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and 200 deterministic/native no-model tests pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and the deterministic/native no-model test suite pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
 ## Usage
 
-Requires Node.js ≥ 22.19, Pi, and working model authentication. The validation baseline is Pi 0.85.1 on macOS. This package has not been published to npm. Run these commands from the repository root:
+Requires Node.js ≥ 22.19, Pi ≥ 1.5.2 (1.x), and working model authentication. The deterministic/native no-model validation baseline is Pi 1.5.2 on macOS; linked real-model records retain the versions used for those runs. This package has not been published to npm. Run these commands from the repository root:
 
 ```bash
 npm ci

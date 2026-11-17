@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { CustomMessageComponent, ToolExecutionComponent, initTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { CustomMessageComponent, ToolExecutionComponent, initTheme, keyHint, keyText, type ExtensionAPI, type ExtensionContext, type MessageRenderOptions, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { StateCore } from "../src/core/state.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
@@ -25,6 +25,11 @@ function fixture() {
   return { state, port, child };
 }
 function assertWidth(lines: string[], width: number) { for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}: ${line}`); }
+
+/** Supply the native renderer contract, including Pi's default keybinding helpers. */
+function messageRenderOptions(expanded: boolean, outputPad: number): MessageRenderOptions {
+  return { expanded, outputPad, keyText, keyHint };
+}
 
 test("state observers see committed creation, activity and deduplicated receipts; failures and disposal are isolated", () => {
   const { state, port, child } = fixture();
@@ -223,7 +228,7 @@ test("incoming renderer displays authenticated envelope without duplicating or c
   let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
   registerAgentMessageRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
   const message = { role: "custom" as const, customType: "pi-subagent-message", content: "[From Agent a]\n正文中文", display: true, details: { fromAgentId: "a", toAgentId: "r", fromAgentName: "检查", delivery: "steer" }, timestamp: 0 };
-  const lines = render(message, { expanded: false, outputPad: 0 }, theme)!.render(100);
+  const lines = render(message, messageRenderOptions(false, 0), theme)!.render(100);
   assert.match(lines.join("\n"), /检查 → Self · steer[\s\S]*正文中文/);
   assert.equal(lines.join("\n").split("正文中文").length, 2);
   assert.equal(message.content, "[From Agent a]\n正文中文");
@@ -235,7 +240,7 @@ test("native incoming host keeps a padded card around collapsed and expanded mes
   const message = { role: "custom" as const, customType: "pi-subagent-message", content: "[From Agent a]\n" + "回复正文\n".repeat(12), display: true, details: { fromAgentId: "a", toAgentId: "r", fromAgentName: "检查", delivery: "followUp" }, timestamp: 0 };
   const backgrounds: string[] = [];
   const cardTheme = { ...theme, bg: (role: string, text: string) => { backgrounds.push(role); return text; } } as Theme;
-  const card = render(message, { expanded: false, outputPad: 1 }, cardTheme)!;
+  const card = render(message, messageRenderOptions(false, 1), cardTheme)!;
   const lines = card.render(80);
   assert.ok(backgrounds.length > 0); assert.ok(backgrounds.every((role) => role === "customMessageBg"));
   assert.equal(lines[0]!.trim(), ""); assert.equal(lines.at(-1)!.trim(), "");
@@ -265,7 +270,7 @@ test("batch renderer keeps each arrival and notification in its own existing car
     { customType: "pi-subagent-message", content: "[From Agent b]\nSECOND_BODY", display: true, details: { messageId: "two", fromAgentId: "b", fromAgentName: "Bob", toAgentId: "r", delivery: "followUp" } },
     { customType: "pi-subagent-watchdog", content: "alert", display: true, details: { childName: "Carol", toAgentId: "r", message: "TIMEOUT_EVIDENCE" } },
   ]);
-  const component = renderers.get(AGENT_MESSAGE_BATCH_TYPE)!({ ...payload, role: "custom", timestamp: 0 }, { expanded: true, outputPad: 1 }, theme)!;
+  const component = renderers.get(AGENT_MESSAGE_BATCH_TYPE)!({ ...payload, role: "custom", timestamp: 0 }, messageRenderOptions(true, 1), theme)!;
   const lines = component.render(80);
   assertWidth(lines, 80);
   const text = lines.join("\n");
@@ -289,7 +294,7 @@ test("delivery receipts share the incoming card frame and never carry the body",
   const message = { role: "custom" as const, customType: "pi-subagent-delivery-receipt", content: "Delivery dropped: message m1 (root_preview → agent_abcd12) · PI_SUBAGENT_DROPPED: reader-exited (t)", display: true, details: { messageId: "m1", fromAgentId: "root_preview", senderName: "Root", peerAgentId: "agent_abcd12", peerName: "检查", outcome: "dropped", observedAt: "t", error: "PI_SUBAGENT_DROPPED: reader-exited" }, timestamp: 0 };
   const backgrounds: string[] = [];
   const cardTheme = { ...theme, bg: (role: string, text: string) => { backgrounds.push(role); return text; } } as Theme;
-  const lines = render(message, { expanded: false, outputPad: 1 }, cardTheme)!.render(80);
+  const lines = render(message, messageRenderOptions(false, 1), cardTheme)!.render(80);
   assert.ok(backgrounds.length > 0); assert.ok(backgrounds.every((role) => role === "customMessageBg"));
   assert.equal(lines[0]!.trim(), ""); assert.equal(lines.at(-1)!.trim(), "");
   assert.match(lines[1]!, /^ Self → 检查/); assert.match(lines[1]!, /dropped\s*$/);
@@ -303,7 +308,7 @@ test("turn-error cards come from System and keep the child name in the body", ()
   let render!: Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
   registerTurnErrorRenderer({ registerMessageRenderer(_type: string, renderer: typeof render) { render = renderer; } } as ExtensionAPI);
   const message = { role: "custom" as const, customType: "pi-subagent-turn-error", content: "Agent turn error: worker (a) · fetch failed (t)", display: true, details: { toAgentId: "r", childAgentId: "a", childName: "worker", error: "fetch failed", observedAt: "t" }, timestamp: 0 };
-  const lines = render(message, { expanded: false, outputPad: 1 }, theme)!.render(80);
+  const lines = render(message, messageRenderOptions(false, 1), theme)!.render(80);
   assert.match(lines[1]!, /^ System → Self/); assert.match(lines[1]!, /failed\s*$/);
   assert.match(lines.join("\n"), /worker turn ended with an error/);
   assert.doesNotMatch(lines.join("\n"), /Self → Self/);
