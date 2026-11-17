@@ -112,6 +112,18 @@ Pi fullscreen 模式（`pi --tui-mode fullscreen`）下，鼠标放在卡片上�
 
 对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](docs/validation/tui.md)。
 
+## RPC 宿主状态（T3 Code）
+
+RPC 模式下，root 通过 Pi 的 `setStatus()` 桥接发布纯文本 `pi-subagent` 状态，T3 Code 会在 Pi 状态区展示，例如：
+
+```text
+Pi · Agents: 2 active · 1 idle · 1 awaiting reply
+```
+
+摘要包含当前树中所有未关闭的后代，不计 root 和其他 peer 会话。活动/生命周期按 Agent 数计数，等待回复按未结束的回复请求数计数；同一个 Agent 可以有多个请求，上下行请求均包含在内，完成、取消、丢弃或失败后不再计入。`with recorded errors` 表示保留有回合/运行时错误记录的 Agent 数，不一定是当前仍在失败。idle 不等于工作完成，stopped 和 unknown 单独标记。
+
+状态由事件驱动，合并短时更新并去重，root 空闲时也会更新。没有可显示的后代、会话退出或切换时清除；历史 fork、print 和 JSON 模式不发布实时状态。TUI 和 RPC 视图共用只读的执行状态分类与待回复投影，root 扩展事件和 child RPC 事件共用活动映射；宿主适配器保持独立，原有 TUI 关系树不变。这是状态摘要，不是 T3 任务卡片、子线程或可展开关系树，不要求工具改名或修改 T3。
+
 ## 跨会话 fork
 
 通过 `agent-history` skill 读取历史 session 时，可从 root registry 发现其子 Agent ID 和 session 路径。已有成果够用就直接阅读；需要继续推理时创建自己的 child：

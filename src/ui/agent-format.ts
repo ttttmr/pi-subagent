@@ -1,5 +1,6 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { BUSY_ACTIVITIES, type AgentRecord } from "../core/types.ts";
+import { agentExecutionObservation } from "../core/agent-observation.ts";
 
 /** Remove terminal control sequences from untrusted agent names, messages and tool output. */
 export function agentDisplayText(value: unknown): string {
@@ -8,12 +9,11 @@ export function agentDisplayText(value: unknown): string {
 }
 /** Lifecycle and activity are observations, never task completion. */
 export function agentStateLabel(state: unknown, activity?: unknown): string {
-  const label = agentDisplayText(state);
-  return state === "open" && activity !== undefined ? agentDisplayText(activity) : label;
+  return agentDisplayText(agentExecutionObservation(state, activity).label);
 }
 /** Execution is in flight; live refresh and status color share this classification. */
 export function agentActive(state: unknown, activity?: unknown): boolean {
-  return ["starting", "closing", "generating", "tool", "compacting", "retrying"].includes(agentStateLabel(state, activity));
+  return agentExecutionObservation(agentStateLabel(state, activity)).active;
 }
 /** Execution activity is emphasized, never colored as successful task completion. */
 export function agentStateColor(state: unknown, activity?: unknown): "accent" | "muted" | "dim" | "warning" {

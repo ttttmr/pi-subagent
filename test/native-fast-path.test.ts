@@ -89,6 +89,18 @@ test("native telemetry forwards tool details and public text but never thinking"
   } finally { await cleanup(); }
 });
 
+test("native RPC activity uses the shared mapping and settles separately", async () => {
+  const { agent, runtime, rpc, cleanup } = await setup(1_000);
+  try {
+    await runtime.start(agent);
+    const events: RuntimeLifecycleEvent[] = [];
+    runtime.onLifecycleEvent((event) => events.push(event));
+    for (const type of ["agent_start", "tool_execution_start", "tool_execution_end", "auto_compaction_start", "auto_compaction_end", "auto_retry_start", "auto_retry_end", "agent_settled"]) rpc.emit({ type });
+    assert.deepEqual(events.map((event) => event.type === "activity" ? event.activity : event.type), ["generating", "tool", "generating", "compacting", "generating", "retrying", "generating", "settled"]);
+    assert.ok(events.every((event) => event.type !== "activity" || event.observation.sessionFile === agent.childSessionFile));
+  } finally { await cleanup(); }
+});
+
 test("native configure applies model and thinking then reads back actual state", async () => {
   const { agent, runtime, cleanup } = await setup(1_000);
   try {

@@ -124,6 +124,18 @@ Navigation follows Pi's keybindings, and the panels show the actual bindings. Se
 
 History is paginated on demand; only a working agent is polled, and polling is gated by file mtime/size and registry growth. Native reads still read whole files and retain their content truncation limits. See the [TUI validation record](docs/validation/tui.md) for implementation and terminal checks.
 
+## RPC host status (T3 Code)
+
+In RPC mode, the root publishes a plain-text `pi-subagent` entry through Pi's `setStatus()` bridge. T3 Code displays it in its Pi status area, for example:
+
+```text
+Pi · Agents: 2 active · 1 idle · 1 awaiting reply
+```
+
+The summary includes all non-closed descendants, not the root or peer sessions. Activity and lifecycle counts are separate from pending reply requests: one agent can owe multiple replies, and requests in either direction count until completed, cancelled, dropped or failed. `with recorded errors` counts agents with retained turn/runtime error evidence, not necessarily current failures. Idle is not task completion; stopped and unknown agents keep their own labels.
+
+Updates are event-driven, coalesced and deduplicated, including while the root is idle. The entry clears when no descendants remain visible and on session shutdown/replacement. Historical forks, print and JSON modes do not publish live status. The TUI and RPC views share read-only execution classification and pending-reply projection; root extension hooks and child RPC events share activity mapping. Their host adapters remain separate, and the existing TUI tree is unchanged. This is a status summary, not a T3 task card, child thread or expandable agent tree; it requires no tool renaming or T3 patch.
+
 ## Recovery and boundaries
 
 Reopen the original root session with Pi's native session picker. Recovery and agent_list do not start children. Sending a new message to a stopped target lazily wakes the necessary ancestors and target, retaining their IDs, sessions, and configuration. Ancestors do not take extra model turns. Sending cannot reopen a closed agent, and an unknown state prevents duplicate spawning. A native Pi session fork is a read-only historical view, not a new owner of the original tree. `agent_create({ forkId })` instead creates an independent child in the caller's tree.

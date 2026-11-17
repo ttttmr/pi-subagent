@@ -1,6 +1,6 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentRecord, MessageRecord } from "../core/types.ts";
-import { messageReplyDeadline, watchdogRequests } from "../core/watchdog.ts";
+import { pendingReplyRequests } from "../core/watchdog.ts";
 import { agentClipLine, agentDisplayText, agentPreviewText, agentStateLabel } from "./agent-format.ts";
 
 export function agentDuration(ms: number): string {
@@ -10,7 +10,7 @@ export function agentDuration(ms: number): string {
 
 /** Receiver-owned reply expectations; outgoing requests are not this agent's work. */
 export function agentWatchdogLabel(agentId: string, messages: MessageRecord[], now: number): string {
-  const deadlines = watchdogRequests(messages).filter((message) => message.toAgentId === agentId).map(messageReplyDeadline).filter((due): due is number => due !== undefined);
+  const deadlines = pendingReplyRequests(messages).filter(({ message }) => message.toAgentId === agentId).map(({ dueAt }) => dueAt);
   if (!deadlines.length) return "";
   const remaining = Math.min(...deadlines) - now;
   return ` · WD${deadlines.length > 1 ? `×${deadlines.length}` : ""} ${remaining <= 0 ? "due" : agentDuration(remaining)}`;

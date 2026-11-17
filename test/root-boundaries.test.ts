@@ -18,9 +18,11 @@ for (const appendFails of [false, true]) {
     const port = new FakeNativeStatePort({ rootSessionId });
     const state = new StateCore(port);
     state.registerRoot({ name: "Root", agentId: rootId, cwd: dir, childSessionFile: path });
+    state.createAgent({ name: "Restored worker", agentId: "worker", parentAgentId: rootId, cwd: dir, childSessionFile: join(dir, "worker.jsonl") });
+    const statuses: Array<string | undefined> = [];
     const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void>>();
     const tools = new Map<string, { execute(id: string, params: Record<string, unknown>): Promise<unknown> }>();
-    const ctx = { cwd: dir, thinkingLevel: "high", sessionManager: {
+    const ctx = { mode: "rpc", ui: { setStatus(key: string, text: string | undefined) { assert.equal(key, "pi-subagent"); statuses.push(text); } }, cwd: dir, thinkingLevel: "high", sessionManager: {
       getSessionId: () => rootSessionId,
       getSessionFile: () => path,
       getEntries: () => port.readEntries(),
@@ -41,12 +43,25 @@ for (const appendFails of [false, true]) {
         assert.equal(existsSync(`${path}.pi-subagent-owner`), false);
       } else {
         await handlers.get("session_start")!({ reason: "startup" }, ctx);
+        assert.equal(statuses.at(-1), "Agents: 1 stopped", "root entry must attach RPC status to the restored tree");
+        for (const [event, activity, currentTool] of [
+          [{ type: "agent_start" }, "generating", undefined],
+          [{ type: "tool_execution_start", toolName: "bash", args: { command: "echo ready" } }, "tool", "bash: echo ready"],
+          [{ type: "tool_execution_end" }, "generating", undefined],
+          [{ type: "agent_settled" }, "idle", undefined],
+        ] as const) {
+          await handlers.get(event.type)!(event, ctx);
+          const result = await tools.get("agent_status")!.execute("root-activity", { agentId: rootId }) as { details: { agent: { activity: string; currentTool?: string } } };
+          assert.equal(result.details.agent.activity, activity, event.type);
+          assert.equal(result.details.agent.currentTool, currentTool, event.type);
+        }
         for (const action of ["interrupt", "close", "resume"]) {
           await assert.rejects(tools.get(`agent_${action}`)!.execute("self", { agentId: rootId }), /ACTION_FORBIDDEN/);
         }
       }
     } finally {
       await handlers.get("session_shutdown")!({}, ctx);
+      if (!appendFails) assert.equal(statuses.at(-1), undefined, "shutdown must clear the RPC status");
       await rm(dir, { recursive: true, force: true });
     }
   });

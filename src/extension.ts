@@ -12,7 +12,7 @@ import type { PeerEndpoint } from "./peer/endpoint.ts";
 import type { PeerRequestFrame, PeerResponseFrame } from "./peer/protocol.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
-import { StateError, agentActionView } from "./core/state.ts";
+import { StateError, agentActionView, type StateCore } from "./core/state.ts";
 import type { AgentRuntime, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, PeerResumedReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
@@ -25,12 +25,13 @@ import { RootOwnerLock } from "./native/root-owner.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
+import { AgentStatusController } from "./ui/agent-status.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, peerResumedMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type MessageBoxOptions } from "./core/message-box.ts";
 import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
-import { formatToolActivity } from "./core/tool-activity.ts";
+import { piRuntimeActivity } from "./core/runtime-activity.ts";
 import { sendToolResult } from "./core/send-summary.ts";
 import { AgentCreateParameters, AgentPeersParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
 
@@ -158,6 +159,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
   if (process.env.PI_SUBAGENT_AGENT_ID) return;
   registerCoordinationMessageRenderers(pi);
   const agentTui = new AgentTuiController(pi);
+  const agentStatus = new AgentStatusController();
+  const attachAgentUi = (ctx: ExtensionContext, state: StateCore | undefined, selfId: string, historical: boolean) => {
+    agentTui.attach(ctx, state, selfId, historical);
+    agentStatus.attach(ctx, state, selfId, historical);
+  };
   let context: ExtensionContext | undefined;
   let manager: AgentManager | undefined;
   let bridge: BridgeServer | undefined;
@@ -212,6 +218,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   }
   const shutdown = async () => {
     agentTui.dispose();
+    agentStatus.dispose();
     let cleanupError: unknown;
     // Refuse new peer messages first so nothing is accepted after the unread ones are dropped.
     peerAccepting = false;
@@ -339,15 +346,15 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
       startupError = new Error("PI_SUBAGENT_CHILD_SESSION_OPENED: this is a subagent session; resume the root session to coordinate agents");
       ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
-      agentTui.attach(ctx, undefined, "", false); return;
+      attachAgentUi(ctx, undefined, "", false); return;
     }
     if (readOnlyFork) {
       manager = new AgentManager(new ExtensionStatePort(pi, sessionView, treeRootSessionId), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
-      agentTui.attach(ctx, manager.state, rootAgentId, true); return;
+      attachAgentUi(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); agentTui.attach(ctx, undefined, "", false); return; }
+    if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
@@ -367,7 +374,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
-      agentTui.attach(ctx, manager.state, rootAgentId, false);
+      attachAgentUi(ctx, manager.state, rootAgentId, false);
       startPeers(bridge, manager, ctx);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
       bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog, prefs).catch(() => { /* peer may exit during request */ }); });
@@ -377,9 +384,14 @@ export default function rootExtension(pi: ExtensionAPI): void {
   pi.on("message_update", (event) => {
     if (event.assistantMessageEvent.type === "text_delta") rootRuntime?.recordPublicText(event.assistantMessageEvent.delta);
   });
-  pi.on("agent_start", () => rootRuntime?.recordActivity("generating"));
-  pi.on("tool_execution_start", (event) => rootRuntime?.recordActivity("tool", formatToolActivity(event.toolName, event.args)));
-  pi.on("tool_execution_end", () => rootRuntime?.recordActivity("generating"));
+  const recordActivity = (event: Parameters<typeof piRuntimeActivity>[0]) => {
+    const activity = piRuntimeActivity(event);
+    if (activity) rootRuntime?.recordActivity(activity.activity, activity.toolName);
+  };
+  // Extension hooks expose fewer events than RPC; share mapping, not transport assumptions.
+  pi.on("agent_start", recordActivity);
+  pi.on("tool_execution_start", recordActivity);
+  pi.on("tool_execution_end", recordActivity);
   // The settled lifecycle event marks the agent idle.
   pi.on("agent_settled", () => rootRuntime?.recordSettled());
   pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. When the initial message hands over work, set expectsReply: its watchdog is the only signal that reaches you if the child silently stalls (hung tool, forgotten reply, lost process). replyWithinMs is the reply timeout (1min–24h, default 30min); size it to the expected duration — alerts renew and never stop the child. For multi-stage work the child sends interim reports and decision requests without replyToMessageId and the correlated reply only when the whole task ends. Omit it for an idle child or a pure notification. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.", parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"), execute: async (_id, params, _signal, _update, ctx) => {

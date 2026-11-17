@@ -34,6 +34,14 @@ export function watchdogRequests(messages: Iterable<MessageRecord>): MessageReco
   return [...current, ...latestLegacy.values()];
 }
 
+/** Project live reply requests once, preserving legacy supersession and sender-owned deadlines. */
+export function pendingReplyRequests(messages: Iterable<MessageRecord>): Array<{ message: MessageRecord; dueAt: number }> {
+  return watchdogRequests(messages).flatMap((message) => {
+    const dueAt = messageReplyDeadline(message);
+    return dueAt === undefined ? [] : [{ message, dueAt }];
+  });
+}
+
 interface ActiveWatchdog {
   handle: unknown;
 }

@@ -75,6 +75,7 @@ test("a session whose header has parentSession is not taken over as a new tree",
     const tools = new Map<string, { execute(id: string, params: Record<string, unknown>): Promise<unknown> }>();
     let appends = 0;
     let notified = 0;
+    const statuses: Array<string | undefined> = [];
     rootExtension({
       registerCommand() {},
       registerMessageRenderer() {},
@@ -85,7 +86,7 @@ test("a session whose header has parentSession is not taken over as a new tree",
     const ctx = {
       cwd: dir,
       mode: "rpc",
-      ui: { notify() { notified++; } },
+      ui: { notify() { notified++; }, setStatus(key: string, text: string | undefined) { assert.equal(key, "pi-subagent"); statuses.push(text); } },
       sessionManager: {
         getSessionId: () => sessionId,
         getSessionFile: () => path,
@@ -97,6 +98,7 @@ test("a session whose header has parentSession is not taken over as a new tree",
     // No owner lock, no bridge, no registry write, and every tool stays unavailable.
     await handlers.get("session_start")!({ reason: "startup" }, ctx);
     assert.equal(notified, 1);
+    assert.deepEqual(statuses, [undefined], "an unavailable registry must clear stale RPC status");
     assert.equal(appends, 0);
     assert.equal(existsSync(`${path}.pi-subagent-owner`), false);
     assert.equal(existsSync(join(tmpdir(), "pi-subagent", `${sessionId}.sock`)), false);
