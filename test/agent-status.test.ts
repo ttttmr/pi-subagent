@@ -41,6 +41,22 @@ for (const activity of ["generating", "tool", "compacting", "retrying"] satisfie
   });
 }
 
+test("RPC agent status expands mixed states and returns to shorthand when states converge", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { state, child, ctx, controller, latest } = fixture();
+  for (const agentId of ["a", "b"]) {
+    child(agentId); state.markStarted(agentId, { observedAt: "now" });
+    state.markActivity(agentId, "generating");
+  }
+  controller.attach(ctx, state, "root", false);
+  assert.equal(latest(), "Agents: 2 active");
+  state.markActivity("b", "idle"); t.mock.timers.tick(40);
+  assert.equal(latest(), "Agents: 2 total (1 active, 1 idle)");
+  state.markActivity("a", "idle"); t.mock.timers.tick(40);
+  assert.equal(latest(), "Agents: 2 idle");
+  controller.dispose();
+});
+
 test("RPC agent status preserves starting, closing, stopped and unknown lifecycle states", () => {
   const { state, child, ctx, controller, latest } = fixture();
   child("starting");
@@ -49,7 +65,7 @@ test("RPC agent status preserves starting, closing, stopped and unknown lifecycl
   child("unknown"); state.markCloseUnconfirmed("unknown");
   child("unknown-activity"); state.markStarted("unknown-activity", { observedAt: "now" }); state.markActivity("unknown-activity", "unknown");
   controller.attach(ctx, state, "root", false);
-  assert.equal(latest(), "Agents: 1 starting · 1 closing · 1 stopped · 2 unknown");
+  assert.equal(latest(), "Agents: 5 total (1 starting, 1 closing, 1 stopped, 2 unknown)");
   controller.dispose();
 });
 
@@ -60,7 +76,28 @@ test("RPC agent status labels retained errors as recorded evidence without expos
   state.markRuntimeFault("a", { code: "SECRET_FAULT", phase: "process", message: "secret runtime message", observedAt: "now" });
   state.markActivity("a", "generating");
   controller.attach(ctx, state, "root", false);
-  assert.equal(latest(), "Agents: 1 active · 1 with recorded errors");
+  assert.equal(latest(), "Agents: 1 active | Error history: 1 agent");
+  controller.dispose();
+});
+
+test("RPC agent status separates mixed agent counts, reply requests and error history", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { state, child, ctx, controller, latest } = fixture();
+  for (const agentId of ["a", "b", "c"]) {
+    child(agentId); state.markStarted(agentId, { observedAt: "now" });
+  }
+  state.markActivity("a", "generating");
+  state.markActivity("b", "tool");
+  const request = state.acceptMessage({ fromAgentId: "root", toAgentId: "a", text: "work", expectsReply: true, replyWithinMs: 60_000 });
+  controller.attach(ctx, state, "root", false);
+  assert.equal(latest(), "Agents: 3 total (2 active, 1 idle) | Replies: 1 pending");
+  state.markTurnError("a", "retained error");
+  state.markTurnError("c", "retained error");
+  t.mock.timers.tick(40);
+  assert.equal(latest(), "Agents: 3 total (1 active, 2 idle) | Replies: 1 pending | Error history: 2 agents");
+  state.markMessageDone(request.messageId, "now");
+  t.mock.timers.tick(40);
+  assert.equal(latest(), "Agents: 3 total (1 active, 2 idle) | Error history: 2 agents");
   controller.dispose();
 });
 
@@ -78,7 +115,7 @@ test("RPC agent status counts pending reply requests in either direction, not ag
   state.acceptMessage({ fromAgentId: "root", toAgentId: "a", text: "progress" });
   state.acceptPeerOutbound({ fromAgentId: "root", peer: { agentId: "peer-agent", rootSessionId: "peer-session" }, text: "peer work", expectsReply: true, replyWithinMs: 60_000 });
   controller.attach(ctx, state, "root", false);
-  assert.equal(latest(), "Agents: 2 idle · 3 awaiting reply");
+  assert.equal(latest(), "Agents: 2 idle | Replies: 3 pending");
   state.markMessageDone(down.messageId, "now");
   state.markMessageDone(up.messageId, "now");
   state.markMessageDone(nested.messageId, "now");

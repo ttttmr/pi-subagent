@@ -129,10 +129,10 @@ History is paginated on demand; only a working agent is polled, and polling is g
 In RPC mode, the root publishes a plain-text `pi-subagent` entry through Pi's `setStatus()` bridge. T3 Code displays it in its Pi status area, for example:
 
 ```text
-Pi · Agents: 2 active · 1 idle · 1 awaiting reply
+Pi · Agents: 3 total (2 active, 1 idle) | Replies: 1 pending
 ```
 
-The summary includes all non-closed descendants, not the root or peer sessions. Activity and lifecycle counts are separate from pending reply requests: one agent can owe multiple replies, and requests in either direction count until completed, cancelled, dropped or failed. `with recorded errors` counts agents with retained turn/runtime error evidence, not necessarily current failures. Idle is not task completion; stopped and unknown agents keep their own labels.
+The summary includes all non-closed descendants, not the root or peer sessions. `Agents` shows the total with mutually exclusive activity/lifecycle counts in parentheses when states are mixed; a single state is shortened to, for example, `Agents: 2 active` or `Agents: 3 idle | Replies: 1 pending`. The separate `Replies` group counts pending reply requests, not additional agents: one agent can owe multiple replies, and requests in either direction count until completed, cancelled, dropped or failed. When present, `Error history: 1 agent` (or `N agents`) counts agents with retained turn/runtime error evidence, not necessarily current failures or additional agents. Reply and error groups are omitted when their counts are zero. Idle is not task completion; stopped and unknown agents keep their own labels.
 
 Updates are event-driven, coalesced and deduplicated, including while the root is idle. The entry clears when no descendants remain visible and on session shutdown/replacement. Historical forks, print and JSON modes do not publish live status. The TUI and RPC views share read-only execution classification and pending-reply projection; root extension hooks and child RPC events share activity mapping. Their host adapters remain separate, and the existing TUI tree is unchanged. This is a status summary, not a T3 task card, child thread or expandable agent tree; it requires no tool renaming or T3 patch.
 

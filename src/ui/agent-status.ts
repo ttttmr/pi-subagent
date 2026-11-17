@@ -17,12 +17,15 @@ function formatAgentStatus(state: StateCore, selfId: string): string | undefined
     // These fields persist after recovery; do not label them as current failures.
     if (agent.lastTurnError || agent.lastRuntimeFault) errors++;
   }
-  const parts = Object.entries(counts).filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`);
+  const statusCounts = Object.entries(counts).filter(([, count]) => count > 0).map(([label, count]) => `${count} ${label}`);
+  const parts = [statusCounts.length === 1
+    ? `Agents: ${statusCounts[0]}`
+    : `Agents: ${agents.length} total (${statusCounts.join(", ")})`];
   const treeIds = new Set([selfId, ...agents.map((agent) => agent.agentId)]);
   const pending = pendingReplyRequests(state.getMessages()).filter(({ message }) => !message.peer && treeIds.has(message.fromAgentId) && treeIds.has(message.toAgentId)).length;
-  if (pending) parts.push(`${pending} awaiting reply`);
-  if (errors) parts.push(`${errors} with recorded errors`);
-  return `Agents: ${parts.join(" · ")}`;
+  if (pending) parts.push(`Replies: ${pending} pending`);
+  if (errors) parts.push(`Error history: ${errors} ${errors === 1 ? "agent" : "agents"}`);
+  return parts.join(" | ");
 }
 
 /** Publish session-scoped RPC status without constructing TUI components or polling. */
