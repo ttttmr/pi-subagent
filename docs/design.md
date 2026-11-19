@@ -47,7 +47,7 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 
 ```text
 agent_send ─► manager.send
-  │ ① acceptMessage：持久化 status=accepted + expectsReply；要求回复时 replyWithinMs 缺省 30min
+  │ ① acceptMessage：持久化 status=accepted + expectsReply；要求回复时 replyWithinMs 缺省 20min
   │ ② deadlines.arm(message)（仅 expectsReply=true；按 messageId 独立计时）
   │ ③ deliver → wakeChain（懒唤醒 stopped 祖先与目标）→ NativeProcessRuntime.send
   │       │── inbound_message ─────────────► child extension
@@ -145,7 +145,7 @@ send 先追加 accepted，再唤醒/投递，最多等待 ~5s 读取确认：窗
 
 followUp 在接收方原生回合结束后处理；steer 在工具调用后的安全边界插入，不强制中止工具。普通 assistant 输出留在原生历史，不自动广播；主动报告由 Skill 引导 agent_send。
 
-任何方向的消息都可设置 `expectsReply=true`，此时 `replyWithinMs`（1min–24h，缺省 30min）创建一个按 `messageId` 维护的独立 Watchdog。首次 `replyDueAt = createdAt + replyWithinMs`，从发送时刻起算、排队等待计入。进度消息不带 `replyToMessageId`，不会解除请求；最终报告带上请求 ID，才会写入 `doneAt` 并 disarm 对应 Watchdog。接收方通过来信的 messageId、createdAt、expectsReply 和 replyWithinMs 知道请求语义。
+任何方向的消息都可设置 `expectsReply=true`，此时 `replyWithinMs`（1min–24h，缺省 20min）创建一个按 `messageId` 维护的独立 Watchdog。首次 `replyDueAt = createdAt + replyWithinMs`，从发送时刻起算、排队等待计入。进度消息不带 `replyToMessageId`，不会解除请求；最终报告带上请求 ID，才会写入 `doneAt` 并 disarm 对应 Watchdog。接收方通过来信的 messageId、createdAt、expectsReply 和 replyWithinMs 知道请求语义。
 
 - **回复**：`replyToMessageId` 指向本请求、且 `readAt ≤ 回复 createdAt` → `doneAt` + disarm；未读消息不被回复解除，若回复先入库，read 落库时反向补判。
 - **终态**：消息进入 `failed`/`dropped`（发送被拒，或接收方退出丢弃未读入站），由投递状态通道负责，不再计时；`unknown` 保留计时（投递未决，到期仍告警）。

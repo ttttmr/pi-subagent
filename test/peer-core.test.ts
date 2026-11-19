@@ -221,9 +221,9 @@ test("m1: a wire-valid repeat is idempotent, and a changed claimed name or cwd i
   // expectsReply without a budget is valid on the wire; the stored record carries the default budget.
   const frame = inbound({ expectsReply: true });
   const first = state.acceptPeerInbound(frame);
-  assert.equal(first.message.replyWithinMs, 1_800_000);
+  assert.equal(first.message.replyWithinMs, 1_200_000);
   assert.equal(state.acceptPeerInbound(frame).duplicate, true, "an identical retry is not a conflict");
-  assert.equal(state.acceptPeerInbound(inbound({ expectsReply: true, replyWithinMs: 1_800_000 })).duplicate, true, "the explicit default is the same input");
+  assert.equal(state.acceptPeerInbound(inbound({ expectsReply: true, replyWithinMs: 1_200_000 })).duplicate, true, "the explicit default is the same input");
   assert.throws(() => state.acceptPeerInbound(inbound({ expectsReply: true, replyWithinMs: 120_000 })), /PEER_MESSAGE_ID_CONFLICT/);
   assert.throws(() => state.acceptPeerInbound(inbound({ expectsReply: true, fromName: "Someone else" })), /PEER_MESSAGE_ID_CONFLICT/);
   assert.throws(() => state.acceptPeerInbound(inbound({ expectsReply: true, fromCwd: "/elsewhere" })), /PEER_MESSAGE_ID_CONFLICT/);

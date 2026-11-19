@@ -72,8 +72,8 @@ export const READ_CONFIRM_TIMEOUT_MS = 5_000;
  * policy and the system never guesses from Agent activity. */
 export const REPLY_WITHIN_MIN_MS = 60_000;
 export const REPLY_WITHIN_MAX_MS = 86_400_000;
-/** A requested reply defaults to 30 minutes when no timeout is supplied. */
-export const DEFAULT_REPLY_WITHIN_MS = 1_800_000;
+/** A requested reply defaults to 20 minutes when no timeout is supplied. */
+export const DEFAULT_REPLY_WITHIN_MS = 1_200_000;
 
 /** Interrupt waits for the child to become idle, which includes draining its queue. */
 export const ABORT_TIMEOUT_MS = 120_000;

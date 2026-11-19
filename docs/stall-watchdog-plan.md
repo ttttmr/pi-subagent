@@ -11,13 +11,13 @@ agent_send({
   agentId,
   text,
   expectsReply: true,
-  replyWithinMs: 30 * 60 * 1000,
+  replyWithinMs: 20 * 60 * 1000,
   replyToMessageId?: requestId,
 })
 ```
 
 - `expectsReply`：是否要求接收方之后发回关联结果，默认 `false`。
-- `replyWithinMs`：相对回复时长，1 分钟–24 小时；`expectsReply: true` 且省略时默认为 30 分钟。
+- `replyWithinMs`：相对回复时长，1 分钟–24 小时；`expectsReply: true` 且省略时默认为 20 分钟。
 - `replyToMessageId`：最终回复所完成的请求 ID。进度消息不填写它，因此不会解除请求 Watchdog。
 - `replyDueAt`：持久化的绝对应答时间点，首次为 `createdAt + replyWithinMs`；告警后按同一周期自动推进。
 - 每条要求回复的消息按 `messageId` 独立维护 Watchdog；同一方向的新消息不会覆盖旧请求。

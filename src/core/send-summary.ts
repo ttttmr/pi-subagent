@@ -1,4 +1,4 @@
-import type { MessageDelivery, MessageStatus, ReadState, RecipientSnapshot } from "./types.ts";
+import { DEFAULT_REPLY_WITHIN_MS, type MessageDelivery, type MessageStatus, type ReadState, type RecipientSnapshot } from "./types.ts";
 
 /** TUI hint threshold: one tool call lasting this long is shown as possibly stuck. */
 export const SEND_STALL_HINT_MS = 10 * 60_000;
@@ -41,7 +41,7 @@ export function sendResultSummary(input: SendSummaryInput): string {
   else if (input.readState === "queued") outcome = `Not read yet: the recipient is ${doing ?? "busy"}; ${input.delivery === "steer" ? "a steer is read at its next model/tool boundary" : "a followUp is read when its current turn ends"}.`;
   else outcome = `Not read yet: the recipient is ${doing ?? "idle"} and has not consumed it.`;
   const reply = input.expectsReply && input.status !== "failed" && input.status !== "dropped"
-    ? ` Reply expected within ${durationText(input.replyWithinMs ?? 30 * 60_000)}.`
+    ? ` Reply expected within ${durationText(input.replyWithinMs ?? DEFAULT_REPLY_WITHIN_MS)}.`
     : "";
   return outcome + reply;
 }

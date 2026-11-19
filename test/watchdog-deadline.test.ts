@@ -61,10 +61,11 @@ function setup() {
   return { manager, port, runtimes, scheduler, create, send };
 }
 
-test("downward delegations get the default 30-minute bound unless overridden", async () => {
+test("downward delegations get the default 20-minute bound unless overridden", async () => {
   const { manager, create, send } = setup();
   await create("a");
   const message = await send("a", { expectsReply: true });
+  assert.equal(DEFAULT_REPLY_WITHIN_MS, 20 * 60_000);
   assert.equal(message.replyWithinMs, DEFAULT_REPLY_WITHIN_MS);
   const explicit = await send("a", { replyWithinMs: 3_600_000 });
   assert.equal(explicit.replyWithinMs, 3_600_000);

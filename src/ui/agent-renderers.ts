@@ -4,7 +4,7 @@ import { agentContentLines, agentDisplayText, agentLabels, agentStateLabel, with
 import { agentMessageLines, type AgentMessageView } from "./agent-messages.ts";
 import { agentDuration } from "./agent-row.ts";
 import { recipientLooksStalled } from "../core/send-summary.ts";
-import type { RecipientSnapshot } from "../core/types.ts";
+import { DEFAULT_REPLY_WITHIN_MS, type RecipientSnapshot } from "../core/types.ts";
 import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
 
@@ -124,7 +124,7 @@ export function agentToolRenderers(name: string, identity: () => Identity = () =
       if (expanded && value.result) {
         const expects = args.expectsReply === true || data.expectsReply === true;
         const within = typeof args.replyWithinMs === "number" ? args.replyWithinMs : typeof data.replyWithinMs === "number" ? data.replyWithinMs : undefined;
-        lines.push(...agentContentLines(theme.fg("dim", `Reply: ${expects ? `expected within ${agentDuration(within ?? 30 * 60_000)}` : "not requested"}`), width));
+        lines.push(...agentContentLines(theme.fg("dim", `Reply: ${expects ? `expected within ${agentDuration(within ?? DEFAULT_REPLY_WITHIN_MS)}` : "not requested"}`), width));
       }
       if (value.result && !Object.keys(data).length && !value.error) lines.push(...agentContentLines(agentDisplayText(textParts(value.result.content)), width));
       if (expanded && value.result) lines.push(...agentContentLines(theme.fg("dim", `Result snapshot\n${agentDisplayText(data)}`), width));

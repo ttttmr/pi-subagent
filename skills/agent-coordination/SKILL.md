@@ -69,7 +69,7 @@ Inbound messages with the same mode may coalesce into one batch; each keeps its 
 
 Whether a reply is needed is the sender's decision, not a consequence of the parent/child relationship. Set `expectsReply: true` on `agent_send`, or on `agent_create` with an initial message, to create a per-message reply Watchdog in either direction.
 
-- `replyWithinMs` defaults to 30 minutes, range 1 minute–24 hours, starting at acceptance (allow for queue time). It is ignored without `expectsReply: true`.
+- `replyWithinMs` defaults to 20 minutes, range 1 minute–24 hours, starting at acceptance (allow for queue time). It is ignored without `expectsReply: true`.
 - **Set it** when you hand over work (create with a task, or send new work) or ask a question you need answered. For multi-stage work, the child's interim reports and decision requests omit `replyToMessageId`, so the wait stays armed until the correlated reply that ends the whole task.
 - **Omit it** on notifications, progress updates, acknowledgements, replies and result reports: a finished result sent with `expectsReply: true` makes the recipient owe you an answer it has no reason to give. An idle child (created without a message) needs no Watchdog.
 - A conclusive reply sets `replyToMessageId` to the request's ID and clears only that request's Watchdog. Interim updates omit it so the wait stays active. If the original ID is out of context, recover it with `agent_read`.

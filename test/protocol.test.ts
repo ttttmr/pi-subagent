@@ -131,6 +131,8 @@ test("send summary states the outcome without instructions", async () => {
     "Not read yet: the recipient is idle for 5m and has not consumed it.");
   assert.equal(sendResultSummary({ status: "accepted", readState: "queued", expectsReply: true, replyWithinMs: 7_200_000 }),
     "Not read yet: the recipient is busy; a followUp is read when its current turn ends. Reply expected within 2h.");
+  assert.equal(sendResultSummary({ status: "delivered", readState: "read", expectsReply: true }),
+    "Read by the recipient. Reply expected within 20m.");
   assert.equal(sendResultSummary({ status: "failed", expectsReply: true }), "Not delivered.");
   // No imperative advice: no tool names to call, no "do not"/"should".
   for (const text of [sendResultSummary({ status: "accepted", readState: "queued", recipient: { state: "open", activity: "tool", toolName: "bash", activityForMs: 3_600_000 } }), sendResultSummary({ status: "unknown" })])
