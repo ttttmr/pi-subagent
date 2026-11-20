@@ -8,7 +8,7 @@ import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox } from "./core/message-box.ts";
 import { depositMessageBoxHandoff, reconcileMessageBox, registerMessageBoxLifecycle, takeMessageBoxHandoff } from "./core/message-box-lifecycle.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
-import { getProcessIdentity } from "./lifecycle/process-identity.ts";
+import { isProcessGone } from "./lifecycle/process-identity.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS, CHILD_RELOAD_COMMAND, CHILD_RELOAD_FAILED_PREFIX } from "./core/types.ts";
 import type { AgentActivity, AgentState } from "./core/types.ts";
@@ -169,7 +169,7 @@ export default function childExtension(pi: ExtensionAPI): void {
     watchdog.start();
     // An announced parent reload keeps this process: reconnect while the parent process is still alive.
     bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID, {
-      canReconnect: () => !shuttingDown && getProcessIdentity(parentPid) === parentIdentity,
+      canReconnect: () => !shuttingDown && !isProcessGone(parentPid, parentIdentity),
     });
     bridge.onDisconnect(parentLost);
     bridge.onMessage((message) => {

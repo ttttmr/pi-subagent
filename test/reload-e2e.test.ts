@@ -169,7 +169,9 @@ test("back-to-back root reloads hand each child over once per generation and kee
   const { cwd, tmp, marker, root, tool, status, reload, track, stop } = await startRoot();
   try {
     const ids = [(await tool("agent_create", { name: "Twice A" })).agent.agentId as string, (await tool("agent_create", { name: "Twice B" })).agent.agentId as string];
-    const pids = await Promise.all(ids.map(async (id) => track((await status(id)).lastObservation!.pid!)));
+    // One at a time: fixture tool calls share a single result file.
+    const pids: number[] = [];
+    for (const id of ids) pids.push(track((await status(id)).lastObservation!.pid!));
     const fifosBefore = fifosIn(tmp);
     // The second reload starts while the children are still answering the first one's reload request.
     await reload();

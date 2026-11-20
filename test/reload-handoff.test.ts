@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { MessageBox } from "../src/core/message-box.ts";
 import childExtension from "../src/child-extension.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
-import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff } from "../src/native/reload-handoff.ts";
+import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff, terminateHandedOffChildren } from "../src/native/reload-handoff.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
 import { BridgeClient, BridgeServer } from "../src/bridge/server.ts";
 import { childSessionName } from "../src/tool-contract.ts";
@@ -19,6 +19,8 @@ import { NativeProcessRuntime, type AgentRpc } from "../src/rpc/agent-runtime.ts
 import type { RpcEvent, RpcHandoffRecord, RpcResponse } from "../src/rpc/client.ts";
 import type { AgentRecord, AgentRuntime, AgentRuntimeHandoff, RuntimeLifecycleEvent, RuntimeObservation } from "../src/core/types.ts";
 
+/** A real FIFO (0600). */
+const mkfifo = (path: string) => execFileSync("mkfifo", ["-m", "600", path]);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const observation = (): RuntimeObservation => ({ pid: 1, observedAt: new Date().toISOString() });
 const rpcRecord = (pid = 1): RpcHandoffRecord => ({ pid, processIdentity: "id", fifoIn: "/nonexistent/in", fifoOut: "/nonexistent/out", stdoutRemainder: "" });
@@ -47,6 +49,13 @@ function tree() {
   manager.registerRoot({ name: "Root", agentId: "r", cwd: "/tmp", childSessionFile: "r.jsonl" });
   const create = (agentId: string, parentAgentId = "r") => manager.create({ name: agentId, agentId, parentAgentId, cwd: "/tmp", childSessionFile: `${agentId}.jsonl` });
   return { manager, runtimes, port, factory, create };
+}
+
+/** A fallback owner whose close reports `exited` (whether ending the process could be confirmed). */
+function owner(exited: boolean, closes?: { count: number }): AgentRuntime {
+  const runtime = new HandoffRuntime();
+  runtime.close = async () => { if (closes) closes.count++; return { exited, observedAt: "t" }; };
+  return runtime;
 }
 
 test("restore keeps handed-off children open with their unread messages; others are downgraded", async () => {
@@ -99,8 +108,8 @@ test("adopt registers an attached runtime, and a failed attach stops the Agent",
   await manager.handoff("r");
   const adoptedRuntimes = new Map<string, HandoffRuntime>();
   const next = new AgentManager(port, { create(agent) { const runtime = new HandoffRuntime(); adoptedRuntimes.set(agent.agentId, runtime); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
-  await next.adopt("a", async () => observation(), async () => assert.fail("abandon is only for a runtime that could not be created"));
-  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }, async () => true), /CHILD_DISCONNECTED/);
+  await next.adopt("a", async () => observation(), () => assert.fail("the fallback owner is only for a runtime that could not be created"));
+  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }, () => owner(true)), /CHILD_DISCONNECTED/);
   assert.equal(next.state.getAgent("a")!.state, "open");
   assert.equal(next.state.getAgent("b")!.state, "stopped");
   assert.equal(adoptedRuntimes.get("b")!.closes, 1);
@@ -113,7 +122,7 @@ test("an untaken handoff deposit ends its children by identity and removes their
   const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   try {
     const fifoIn = join(dir, "x.rpc-in"), fifoOut = join(dir, "x.rpc-out");
-    writeFileSync(fifoIn, ""); writeFileSync(fifoOut, "");
+    mkfifo(fifoIn); mkfifo(fifoOut);
     const identity = getProcessIdentity(sleeper.pid!)!;
     const exited = new Promise<NodeJS.Signals | null>((resolve) => sleeper.once("exit", (_code, signal) => resolve(signal)));
     depositReloadHandoff({ rootSessionId: "untaken", bridgePath: "/b", agents: [{ agentId: "x", connectionId: "c", secret: "s", rpc: { pid: sleeper.pid!, processIdentity: identity, fifoIn, fifoOut, stdoutRemainder: "" } }] }, 50);
@@ -201,9 +210,12 @@ test("runtime detach and attach carry the connection, unread messages and a spli
 test("stale FIFO cleanup keeps only the handed-over children's FIFOs", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-subagent-fifo-dir-"));
   try {
-    for (const name of ["kept.rpc-in", "kept.rpc-out", "stale.rpc-in", "stale.rpc-out", "other.log"]) writeFileSync(join(dir, name), "");
+    for (const name of ["kept.rpc-in", "kept.rpc-out", "stale.rpc-in", "stale.rpc-out"]) mkfifo(join(dir, name));
+    // Named like a FIFO but a regular file: never deleted by FIFO cleanup.
+    writeFileSync(join(dir, "fake.rpc-in"), "");
+    writeFileSync(join(dir, "other.log"), "");
     removeStaleFifos(dir, [{ agentId: "k", connectionId: "c", secret: "s", rpc: { pid: 1, processIdentity: "i", fifoIn: join(dir, "kept.rpc-in"), fifoOut: join(dir, "kept.rpc-out"), stdoutRemainder: "" } }]);
-    assert.deepEqual(["kept.rpc-in", "kept.rpc-out", "other.log", "stale.rpc-in", "stale.rpc-out"].filter((name) => existsSync(join(dir, name))), ["kept.rpc-in", "kept.rpc-out", "other.log"]);
+    assert.deepEqual(["fake.rpc-in", "kept.rpc-in", "kept.rpc-out", "other.log", "stale.rpc-in", "stale.rpc-out"].filter((name) => existsSync(join(dir, name))), ["fake.rpc-in", "kept.rpc-in", "kept.rpc-out", "other.log"]);
     removeStaleFifos(join(dir, "missing"), []);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -240,16 +252,16 @@ test("a child mid-adoption is not handed over again, and an unconfirmed close af
   } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
   let release!: () => void;
   const attached = new Promise<void>((resolve) => { release = resolve; });
-  const adopting = next.adopt("a", async () => { await attached; return observation(); }, async () => true);
+  const adopting = next.adopt("a", async () => { await attached; return observation(); }, () => owner(true));
   await sleep(10);
   await assert.rejects(next.handoff("r"), /HANDOFF_UNAVAILABLE: a is changing state/);
   release();
   await adopting;
   // First failed attach: close confirmed -> stopped. Second: close unconfirmed -> unknown, never restartable.
-  await assert.rejects(next.adopt("b", async () => { throw new Error("attach failed"); }, async () => true));
+  await assert.rejects(next.adopt("b", async () => { throw new Error("attach failed"); }, () => owner(true)));
   assert.equal(next.state.getAgent("b")!.state, "stopped");
   const third = new AgentManager(port, { create() { const runtime = new HandoffRuntime(); runtime.close = async () => ({ exited: false, observedAt: "t" }); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
-  await assert.rejects(third.adopt("a", async () => { throw new Error("attach failed"); }, async () => true));
+  await assert.rejects(third.adopt("a", async () => { throw new Error("attach failed"); }, () => owner(true)));
   assert.equal(third.state.getAgent("a")!.state, "unknown");
 });
 
@@ -362,7 +374,7 @@ test("a close queued behind a failed adoption never reports a live process close
   const next = new AgentManager(port, { create() { const runtime = new HandoffRuntime(); runtime.close = async () => { closes++; return { exited: false, observedAt: "t" }; }; return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
   let fail!: () => void;
   const gate = new Promise<void>((resolve) => { fail = resolve; });
-  const adopting = next.adopt("a", async () => { await gate; throw new Error("attach failed"); }, async () => true);
+  const adopting = next.adopt("a", async () => { await gate; throw new Error("attach failed"); }, () => owner(true));
   await sleep(5);
   const closing = next.close("a");
   fail();
@@ -378,8 +390,8 @@ test("a runtime that cannot be built ends the handed process; an unconfirmed end
   await create("a"); await create("b");
   await manager.handoff("r");
   const next = new AgentManager(port, { create() { throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE"); } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
-  await assert.rejects(next.adopt("a", async () => observation(), async () => true), /PARENT_UNAVAILABLE/);
-  await assert.rejects(next.adopt("b", async () => observation(), async () => false), /PARENT_UNAVAILABLE/);
+  await assert.rejects(next.adopt("a", async () => observation(), () => owner(true)), /PARENT_UNAVAILABLE/);
+  await assert.rejects(next.adopt("b", async () => observation(), () => owner(false)), /PARENT_UNAVAILABLE/);
   assert.equal(next.state.getAgent("a")!.state, "stopped");
   assert.equal(next.state.getAgent("b")!.state, "unknown");
 });
@@ -425,4 +437,95 @@ test("process exit is confirmed only on evidence, never by a failed identity loo
     await new Promise((resolve) => sleeper.once("exit", resolve));
     assert.equal(isProcessGone(sleeper.pid!, identity), true, "a missing PID is evidence");
   } finally { if (sleeper.exitCode === null) sleeper.kill("SIGKILL"); }
+});
+
+test("ending a handed child never deletes through a directory that is no longer private", async () => {
+  const { chmodSync } = await import("node:fs");
+  const dir = await mkdtemp(join(tmpdir(), "pi-subagent-unsafe-fifo-"));
+  try {
+    const fifoIn = join(dir, "y.rpc-in"), fifoOut = join(dir, "y.rpc-out");
+    mkfifo(fifoIn); mkfifo(fifoOut);
+    chmodSync(dir, 0o755); // replaced or loosened since the FIFOs were made
+    terminateHandedOffChildren([{ agentId: "y", connectionId: "c", secret: "s", rpc: { pid: 2 ** 22 + 12_345, processIdentity: "gone", fifoIn, fifoOut, stdoutRemainder: "" } }]);
+    assert.equal(existsSync(fifoIn), true);
+    assert.equal(existsSync(fifoOut), true);
+    chmodSync(dir, 0o700);
+    terminateHandedOffChildren([{ agentId: "y", connectionId: "c", secret: "s", rpc: { pid: 2 ** 22 + 12_345, processIdentity: "gone", fifoIn, fifoOut, stdoutRemainder: "" } }]);
+    assert.equal(existsSync(fifoIn), false, "a private directory and a real FIFO: removed");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("no runtime could be built, ending it is unconfirmed, and a close arrives meanwhile: the Agent stays unknown", async () => {
+  const { manager, port, create } = tree();
+  await create("a");
+  await manager.handoff("r");
+  const next = new AgentManager(port, { create() { throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE"); } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
+  let closes = 0;
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  const fallback = new HandoffRuntime();
+  fallback.close = async () => { closes++; if (closes === 1) await slow; return { exited: false, observedAt: "t" }; };
+  const adopting = next.adopt("a", async () => observation(), () => fallback);
+  await sleep(5);
+  const closing = next.close("a");
+  release();
+  await assert.rejects(adopting, /PARENT_UNAVAILABLE/);
+  await assert.rejects(closing, /CLOSE_NOT_CONFIRMED/);
+  assert.equal(next.state.getAgent("a")!.state, "unknown");
+  assert.equal(closes, 2, "the queued close retried through the retained fallback owner");
+});
+
+test("a child that can only be ended stays open until that is confirmed: stopped on evidence, unknown otherwise", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  await manager.handoff("r");
+  const next = new AgentManager(port, { create: () => assert.fail("no transport runtime for a child that can only be ended") }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
+  assert.equal(next.state.getAgent("a")!.state, "open", "not wakeable as stopped while the old process may still run");
+  const results = await next.adoptTree([{ agentId: "a", fallback: () => owner(true) }, { agentId: "b", fallback: () => owner(false) }]);
+  assert.ok(results.every((result) => result.runtime === undefined && result.error));
+  assert.equal(next.state.getAgent("a")!.state, "stopped");
+  assert.equal(next.state.getAgent("b")!.state, "unknown");
+  await assert.rejects(next.resume("b"));
+});
+
+test("adoption registers every runtime before any attach, so a child's replayed event reaches a parent listed later", async () => {
+  const { manager, port, create } = tree();
+  await create("parent"); await create("kid", "parent");
+  const handoffs = await manager.handoff("r");
+  assert.deepEqual(handoffs.map((item) => item.agentId), ["kid", "parent"], "the old generation releases deepest first");
+  const delivered: string[] = [];
+  const listeners = new Map<string, (event: RuntimeLifecycleEvent) => void>();
+  const next = new AgentManager(port, { create(agent) {
+    const runtime = new HandoffRuntime();
+    runtime.onLifecycleEvent = (listener) => { listeners.set(agent.agentId, listener); return () => {}; };
+    Object.assign(runtime, { deliverTurnError: (receipt: { childAgentId: string }) => delivered.push(`${agent.agentId}<-${receipt.childAgentId}`) });
+    return runtime;
+  } }, undefined, undefined, undefined, { live: { agentIds: new Set(["kid", "parent"]) } });
+  await next.adoptTree(handoffs.map((item) => ({
+    agentId: item.agentId,
+    // The kid's FIFO replays a settled turn that ended in a model error while it attaches.
+    attach: async () => { if (item.agentId === "kid") listeners.get("kid")!({ type: "turn_error", error: "replayed model error", observation: observation() }); return observation(); },
+    fallback: () => owner(true),
+  })));
+  assert.deepEqual(delivered, ["parent<-kid"]);
+});
+
+test("a handoff that fails halfway takes the released children back, so the ordinary stop owns every process", async () => {
+  const { manager, runtimes, create } = tree();
+  await create("parent"); await create("kid", "parent");
+  Object.defineProperty(runtimes.get("parent")!, "detach", { get: () => async () => { throw new Error("RPC_DETACH_FLUSH_FAILED"); } });
+  const reclaimed: string[] = [];
+  const kidCloses = { count: 0 };
+  await assert.rejects(manager.handoff("r", (item) => ({
+    agentId: item.agentId,
+    attach: async () => { reclaimed.push(item.agentId); return observation(); },
+    fallback: () => owner(false, kidCloses),
+  })), /HANDOFF_FAILED/);
+  assert.deepEqual(reclaimed, ["kid"]);
+  // The reclaimed runtime is the factory's (closes are counted on it); suspend closes it and confirms.
+  const kidRuntime = runtimes.get("kid")!;
+  kidRuntime.close = async () => { kidCloses.count++; return { exited: false, observedAt: "t" }; };
+  await manager.suspend("r").catch(() => {});
+  assert.equal(kidCloses.count, 1, "the released child was closed by its owner, not signalled blind");
+  assert.equal(manager.state.getAgent("kid")!.state, "unknown", "an unconfirmed exit is never recorded as stopped");
 });

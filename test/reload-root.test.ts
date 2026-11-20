@@ -146,3 +146,32 @@ test("an unsafe shared bridge directory fails closed instead of binding there", 
   assert.equal(existsSync(join(dir, "pi-subagent", `${sessionId}.sock`)), false);
   await root.stop().catch(() => {});
 }));
+
+test("without a usable FIFO directory, handed children stay accountable until their exit is confirmed", { timeout: 30_000 }, async () => withTmp(async (dir) => {
+  const { chmodSync, mkdirSync } = await import("node:fs");
+  const sessionId = `acct-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  mkdirSync(join(dir, "pi-subagent"), { mode: 0o700 });
+  mkdirSync(join(dir, "pi-subagent", `${sessionId}.fifo`));
+  chmodSync(join(dir, "pi-subagent", `${sessionId}.fifo`), 0o755);
+  const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+  const now = new Date().toISOString();
+  const record = (agentId: string, parentAgentId: string | null) => ({ agentId, name: agentId, parentAgentId, rootSessionId: sessionId, childSessionFile: join(dir, `${agentId}.jsonl`), cwd: dir, state: "open", activity: "idle", createdAt: now, updatedAt: now });
+  port.append("agent", record(sessionId, null), 1);
+  port.append("agent", record("polite", sessionId), 2);
+  port.append("agent", record("stubborn", sessionId), 3);
+  const polite = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const stubborn = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await sleep(150); // let the stubborn child install its handler
+  const handed = (agentId: string, pid: number) => ({ agentId, connectionId: `${agentId}-c`, secret: "s", rpc: { pid, processIdentity: getProcessIdentity(pid)!, fifoIn: join(dir, `${agentId}.in`), fifoOut: join(dir, `${agentId}.out`), stdoutRemainder: "" } });
+  depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [handed("polite", polite.pid!), handed("stubborn", stubborn.pid!)] }, 60_000);
+  const root = generation(dir, sessionId, port);
+  const state = (agentId: string) => port.readEntries().flatMap((entry) => { const env = entry.data as { recordType?: string; data?: { agentId?: string; state?: string } }; return env?.recordType === "agent" && env.data?.agentId === agentId ? [env.data.state] : []; }).at(-1);
+  try {
+    await root.start("reload");
+    assert.equal(polite.exitCode !== null || polite.signalCode !== null, true, "ended and confirmed");
+    assert.equal(state("polite"), "stopped");
+    assert.equal(stubborn.exitCode === null && stubborn.signalCode === null, true, "still running");
+    assert.equal(state("stubborn"), "unknown", "never wakeable while the old process may still run");
+  } finally { await root.stop().catch(() => {}); for (const child of [polite, stubborn]) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
+}));

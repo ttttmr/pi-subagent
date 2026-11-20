@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync, rmSync } from "node:fs";
+import { dirname } from "node:path";
 
 export type PrivateDirectoryCheck = { safe: true } | { safe: false; reason: string };
 
@@ -20,4 +21,17 @@ export function checkPrivateDirectory(directory: string, uid: number | undefined
 export function ensurePrivateDirectory(directory: string): PrivateDirectoryCheck {
   try { mkdirSync(directory, { recursive: true, mode: 0o700 }); } catch (error) { return { safe: false, reason: `cannot create directory: ${(error as NodeJS.ErrnoException).code ?? "error"}` }; }
   return checkPrivateDirectory(directory);
+}
+
+/**
+ * Remove a FIFO only while its directory still passes the private check and the entry is a FIFO this user
+ * owns. Anything else (a replaced directory, a regular file, a link) is left alone: a stale FIFO is
+ * harmless, deleting through an untrusted path is not.
+ */
+export function removeOwnFifo(path: string, uid: number | undefined = process.getuid?.()): boolean {
+  if (!checkPrivateDirectory(dirname(path), uid).safe) return false;
+  let stat;
+  try { stat = lstatSync(path); } catch { return false; }
+  if (!stat.isFIFO() || (uid !== undefined && stat.uid !== uid)) return false;
+  try { rmSync(path, { force: true }); return true; } catch { return false; }
 }

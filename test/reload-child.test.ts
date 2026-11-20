@@ -133,3 +133,20 @@ test("a read confirmed while both sides reload reaches the next root generation"
     assert.deepEqual(deliveredOld, [], "queued while the root was reloading");
   } finally { releaseIdle(); await (second ?? first).fire("session_shutdown", { reason: "quit" }, ctx).catch(() => {}); await newServer.close(); await fx.cleanup(); }
 });
+
+test("a child whose retried first connect lands on a reloading parent still releases its restored inbox", async () => {
+  const fx = await childFixture("late");
+  const { ctx } = baseCtx(fx.dir);
+  const gen = fx.generation();
+  try {
+    depositMessageBoxHandoff("late", { items: [{ message: { customType: "pi-subagent-message", content: "KEPT", display: false, details: { messageId: "kept" } }, deliverAs: "followUp" }], paused: false });
+    fx.server.restoreAgentConnection("late", fx.connectionId, fx.secret);
+    const starting = gen.fire("session_start", { reason: "reload" }, ctx); // nothing listens yet: ENOENT, retry
+    await sleep(80);
+    await fx.server.announceParentReload(10);
+    await fx.server.listen();
+    await starting;
+    await eventually(() => gen.sent.length === 1);
+    assert.match(gen.sent[0]!.content, /KEPT/);
+  } finally { await gen.fire("session_shutdown", { reason: "quit" }, ctx).catch(() => {}); await fx.cleanup(); }
+});

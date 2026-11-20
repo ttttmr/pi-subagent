@@ -1,4 +1,4 @@
-import { getProcessIdentity } from "./process-identity.ts";
+import { isProcessGone } from "./process-identity.ts";
 
 export type AliveCheck = (pid: number, expectedIdentity?: string) => boolean;
 
@@ -20,7 +20,9 @@ export class ParentWatchdog {
 
   start(): void {
     if (this.timer || this.stopped) return;
-    const check = this.options.isAlive ?? ((pid: number, identity?: string) => getProcessIdentity(pid) === identity);
+    // Only evidence of exit counts: a failed identity lookup (ps unavailable for a moment) is not a parent
+    // death. A parent that really died also drops the bridge socket, the second detector.
+    const check = this.options.isAlive ?? ((pid: number, identity?: string) => identity !== undefined && !isProcessGone(pid, identity));
     this.timer = setInterval(() => {
       if (this.stopped || this.fired) return;
       if (!check(this.options.parentPid, this.options.expectedIdentity)) {

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { removeOwnFifo } from "../lifecycle/private-dir.ts";
 import { terminateAndConfirm } from "../native/reload-handoff.ts";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
@@ -262,7 +263,10 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.submitted.clear();
       if (!this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "Agent bridge connection closed before the runtime confirmed shutdown", observedAt: new Date().toISOString() });
     });
-    this.unsubscribeBridge = () => { unsubscribeMessages(); unsubscribeDisconnect(); };
+    const unsubscribeStall = this.options.bridge.onAgentReloadStalled(agent.agentId, connectionId, () => {
+      this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RELOAD_STALLED", phase: "transport", message: "The child's own reload did not finish within the grace period; new messages are refused until it reconnects or cancels", observedAt: new Date().toISOString() });
+    });
+    this.unsubscribeBridge = () => { unsubscribeMessages(); unsubscribeDisconnect(); unsubscribeStall(); };
   }
 
   private bindRpc(agent: AgentRecord): void {
@@ -449,7 +453,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       this.unsubscribeBridge?.(); this.unsubscribeBridge = undefined;
       const exited = await terminateAndConfirm(record, this.options.controlTimeoutMs ?? 5_000);
       // Keep the record until the exit is confirmed, so a later close can try again.
-      if (exited) { this.unattached = undefined; for (const path of [record.fifoIn, record.fifoOut]) rmSync(path, { force: true }); }
+      if (exited) { this.unattached = undefined; for (const path of [record.fifoIn, record.fifoOut]) removeOwnFifo(path); }
       return { exited, observedAt: new Date().toISOString() };
     }
     if (!this.rpc) {

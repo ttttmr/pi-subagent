@@ -5,7 +5,7 @@ import { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { getProcessIdentity, isProcessGone } from "../lifecycle/process-identity.ts";
-import { ensurePrivateDirectory } from "../lifecycle/private-dir.ts";
+import { ensurePrivateDirectory, removeOwnFifo } from "../lifecycle/private-dir.ts";
 import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
 
 export interface RpcCommand {
@@ -404,7 +404,7 @@ export class RpcClient {
       this.decoder.end();
       this.stdin?.destroy();
       stdout?.destroy();
-      if (this.fifo) for (const path of [this.fifo.in, this.fifo.out]) rmSync(path, { force: true });
+      if (this.fifo) for (const path of [this.fifo.in, this.fifo.out]) removeOwnFifo(path);
       this.publishExit();
     };
     const arm = () => { clearTimeout(quiet); quiet = setTimeout(finish, FIFO_EXIT_QUIET_MS); };

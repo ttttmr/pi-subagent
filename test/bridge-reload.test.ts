@@ -379,3 +379,71 @@ test("a frozen generation refuses a new connection retryably; the child reaches 
     assert.equal(newServer.isAgentConnected("a", "a-1"), true);
   } finally { client.close(); await newServer.close(); }
 }));
+
+test("a retried first connect that lands on a reloading parent is a success", async () => withDir(async (dir) => {
+  const path = join(dir, "b.sock");
+  const server = new BridgeServer({ path });
+  const secret = server.authorizeAgentConnection("a", "a-1");
+  const client = new BridgeClient(path, "a", secret, "a-1", { canReconnect: () => true, initialDelayMs: 10 });
+  try {
+    const connecting = client.connect(500, { retry: true }); // ENOENT first: nothing listens yet
+    await sleep(60);
+    await server.announceParentReload(10); // the parent is already reloading when the child gets through
+    await server.listen();
+    await connecting;
+    assert.equal(server.isAgentConnected("a", "a-1"), true);
+  } finally { client.close(); await server.close(); }
+}));
+
+test("frames carried over from a previous generation go out before replies to frames replayed in the same read", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock") });
+  const secret = server.authorizeAgentConnection("a", "a-1");
+  const seen: string[] = [];
+  server.onMessage((message) => { if (message.type === "delivered") seen.push(message.messageId); });
+  // Held for the reconnect: replayed right after hello_ack, in the same read.
+  server.restoreAgentConnection("a", "a-1", secret, [receipt(1)]);
+  const client = new BridgeClient(server.path, "a", secret, "a-1");
+  client.preloadOutbound([childMessage(1)]);
+  client.onMessage((message) => { if (message.type === "turn_error") client.send(childMessage(2)); });
+  try {
+    await server.listen(); await client.connect();
+    await eventually(() => seen.length === 2);
+    assert.deepEqual(seen, ["m1", "m2"]);
+  } finally { client.close(); await server.close(); }
+}));
+
+test("while the parent reloads, a reply to its own request goes out at once; reads and requests wait", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock") });
+  const client = new BridgeClient(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1", { canReconnect: () => true });
+  const seen: string[] = [];
+  server.onMessage((message) => { if (message.type === "inbound_result" || message.type === "delivered") seen.push(message.type); });
+  try {
+    await server.listen(); await client.connect();
+    assert.equal(await server.announceParentReload(500), true);
+    client.send(childMessage(1));
+    client.send({ type: "inbound_result", messageId: "first", accepted: true });
+    await eventually(() => seen.length === 1);
+    await sleep(30);
+    assert.deepEqual(seen, ["inbound_result"], "the old generation's in-flight create completes; the read waits for the next one");
+  } finally { client.close(); await server.close(); }
+}));
+
+test("a child reload that stalls with its link open is reported once and refuses new frames, keeping what it holds", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock"), reconnectGraceMs: 60 });
+  await server.listen();
+  const raw = await rawChild(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1");
+  let stalls = 0;
+  server.onAgentReloadStalled("a", "a-1", () => stalls++);
+  try {
+    raw.send({ type: "reloading" });
+    await eventually(() => raw.frames.some((frame) => frame.type === "reloading_ack"));
+    assert.equal(server.sendToAgent("a", receipt(1)), true);
+    await eventually(() => stalls === 1);
+    assert.equal(server.sendToAgent("a", receipt(2)), false, "refused once stalled");
+    raw.send({ type: "reload_cancelled" });
+    await eventually(() => raw.frames.some((frame) => frame.type === "turn_error"));
+    assert.deepEqual(raw.frames.filter((frame) => frame.type === "turn_error").map((frame) => frame.error), ["e1"]);
+    assert.equal(server.sendToAgent("a", receipt(3)), true, "a cancel ends the stall");
+    assert.equal(stalls, 1);
+  } finally { raw.socket.destroy(); await server.close(); }
+}));

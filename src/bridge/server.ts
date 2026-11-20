@@ -46,7 +46,8 @@ export class BridgeServer {
    * Agents whose frames are queued because they are reloading (announced with `reloading`) or, after a root
    * reload, have not reconnected yet. The grace timer starts once no socket remains.
    */
-  private readonly reconnecting = new Map<string, { queue: BridgeMessage[]; timer?: ReturnType<typeof setTimeout> }>();
+  private readonly reconnecting = new Map<string, { queue: BridgeMessage[]; timer?: ReturnType<typeof setTimeout>; stalled?: boolean }>();
+  private readonly stallHandlers = new Set<(agentId: string, connectionId: string) => void>();
   private readonly parentReloadAcks = new Map<Socket, () => void>();
   /** Set by the first announceParentReload: every connection authenticated later is told at once. */
   private reloadAnnounced = false;
@@ -116,6 +117,22 @@ export class BridgeServer {
     this.armReconnectGrace(agentId);
   }
 
+  /** A child's own reload outlived the grace period while its link stayed open (see armReconnectGrace). */
+  onAgentReloadStalled(agentId: string, connectionId: string, handler: () => void): () => void {
+    const wrapped = (stalledAgentId: string, stalledConnectionId: string) => { if (stalledAgentId === agentId && stalledConnectionId === connectionId) handler(); };
+    this.stallHandlers.add(wrapped);
+    return () => this.stallHandlers.delete(wrapped);
+  }
+
+  /** A failed root handoff takes a child back: frames taken for the next generation go back ahead of newer ones. */
+  returnQueuedFrames(agentId: string, frames: readonly BridgeMessage[]): void {
+    if (!frames.length) return;
+    const pending = this.reconnecting.get(agentId);
+    if (pending) { pending.queue.unshift(...frames); return; }
+    const socket = this.activeConnections.get(agentId);
+    if (socket) for (const frame of frames) this.send(socket, frame);
+  }
+
   /** Root reload: hand the frames held for a reloading child to the next generation as plain data. */
   takeQueuedFrames(agentId: string): BridgeMessage[] {
     const pending = this.reconnecting.get(agentId);
@@ -168,8 +185,14 @@ export class BridgeServer {
       if (this.reconnecting.get(agentId) !== pending) return;
       // Still connected: a child that took its inbox for a reload cannot accept frames on this link, so
       // only its cancel or its reconnect releases them. The queue stays bounded; its close reports the loss.
+      // It is reported as stalled and refuses new frames; what is held stays for that cancel or reconnect.
       const socket = this.activeConnections.get(agentId);
-      if (socket && !socket.destroyed) return;
+      if (socket && !socket.destroyed) {
+        pending.stalled = true;
+        const connectionId = this.socketGenerations.get(socket);
+        if (connectionId) for (const handler of this.stallHandlers) handler(agentId, connectionId);
+        return;
+      }
       this.reconnecting.delete(agentId);
       const connectionId = this.expectedConnections.get(agentId)?.connectionId;
       if (connectionId) for (const handler of this.disconnectHandlers) handler(agentId, connectionId);
@@ -228,7 +251,7 @@ export class BridgeServer {
   sendToAgent(agentId: string, message: BridgeMessage): boolean {
     const pending = this.reconnecting.get(agentId);
     if (pending) {
-      if (pending.queue.length >= BRIDGE_RECONNECT_QUEUE_MAX) return false;
+      if (pending.stalled || pending.queue.length >= BRIDGE_RECONNECT_QUEUE_MAX) return false;
       pending.queue.push(message);
       return true;
     }
@@ -265,6 +288,7 @@ export class BridgeServer {
     this.sockets.clear();
     this.activeConnections.clear();
     this.disconnectHandlers.clear();
+    this.stallHandlers.clear();
     for (const pending of this.reconnecting.values()) clearTimeout(pending.timer);
     this.reconnecting.clear();
     if (!this.listening) return;
@@ -390,6 +414,9 @@ export class BridgeServer {
   }
 }
 
+/** Child replies to the parent's own requests; see BridgeClient.send. */
+const REPLY_FRAMES = new Set(["inbound_result"]);
+
 /** Refused credentials or protocol do not get better by retrying; a parent mid-reload does. */
 function isFinalBridgeError(error: unknown): boolean {
   return error instanceof Error && /BRIDGE_(AUTH_FAILED|PROTOCOL_MISMATCH|GENERATION_MISMATCH)/.test(error.message);
@@ -438,17 +465,16 @@ export class BridgeClient {
   async connect(timeoutMs = 5_000, options: { retry?: boolean } = {}): Promise<void> {
     if (this.socket || this.state === "closed") return;
     try {
+      // The hello_ack handler entered "connected" and sent the queued frames, or "parentReloading" follows.
       await this.open(timeoutMs);
-      // The hello_ack handler already entered "connected" (or "parentReloading", when the announcement
-      // arrived in the same read); frames queued before connecting go out only when connected.
-      if (this.state === "connected") this.flushOutbound();
       return;
     } catch (error) {
       if (!options.retry || !this.reconnect || isFinalBridgeError(error) || !this.reconnect.canReconnect()) { this.finalDisconnect(); throw error; }
     }
     this.state = "reconnecting";
     await this.reconnectLoop();
-    if ((this.state as string) !== "connected") throw new Error("BRIDGE_DISCONNECTED: parent bridge did not come back");
+    // Authenticated is success: a parent that is reloading again announces it right after hello_ack.
+    if (!this.authenticated) throw new Error("BRIDGE_DISCONNECTED: parent bridge did not come back");
   }
 
   private async open(timeoutMs: number): Promise<void> {
@@ -459,7 +485,9 @@ export class BridgeClient {
       if (message.type === "hello_ack") {
         if (message.connectionId !== this.connectionId) { this.failHello(new Error("BRIDGE_GENERATION_MISMATCH")); socket.destroy(); return; }
         // Enter the connected state here, synchronously: a parent_reloading in the same read must find it.
-        if (this.state !== "closed") this.state = "connected";
+        // Frames carried over (a previous generation's, or queued while reconnecting) go out now, before
+        // anything this read still holds can make a handler write a newer frame directly.
+        if (this.state !== "closed") { this.state = "connected"; this.flushOutbound(); }
         const finish = this.pendingHello.get("hello");
         if (finish) { this.pendingHello.delete("hello"); finish(); }
       }
@@ -517,8 +545,6 @@ export class BridgeClient {
         delay = Math.min(500, delay * 2);
         continue;
       }
-      // A parent that is reloading again announced it in the hello reply: keep queueing.
-      if ((this.state as string) === "connected") this.flushOutbound();
       return;
     }
     if (this.state === "reconnecting") this.finalDisconnect();
@@ -552,7 +578,17 @@ export class BridgeClient {
     this.outbound.unshift(...frames);
   }
 
+  /** Connected, or connected to a parent that announced its reload. */
+  private get authenticated(): boolean { return this.state === "connected" || this.state === "parentReloading"; }
+
   send(message: BridgeMessage): void {
+    // A reply completes a request the current parent generation is still waiting on, and that generation's
+    // quiesce waits for it: it goes out while the link is open. Frames that start work or report a read
+    // wait for the next generation.
+    if (this.state === "parentReloading" && REPLY_FRAMES.has(message.type) && this.socket && !this.socket.destroyed) {
+      this.socket.write(encodeBridgeMessage(message));
+      return;
+    }
     if (this.state === "parentReloading" || this.state === "reconnecting" || (this.state === "idle" && this.outbound.length)) {
       if (this.outbound.length >= BRIDGE_RECONNECT_QUEUE_MAX) throw new Error("BRIDGE_RECONNECT_QUEUE_FULL: parent is reloading");
       this.outbound.push(message);

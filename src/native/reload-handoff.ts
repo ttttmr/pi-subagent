@@ -1,6 +1,7 @@
-import { readdirSync, rmSync } from "node:fs";
+import { readdirSync } from "node:fs";
+import { removeOwnFifo } from "../lifecycle/private-dir.ts";
 import { join } from "node:path";
-import type { AgentRuntimeHandoff } from "../core/types.ts";
+import type { AgentRecord, AgentRuntime, AgentRuntimeHandoff, RuntimeAbortResult, RuntimeLifecycleEvent, RuntimeObservation } from "../core/types.ts";
 import type { BoxHandoff } from "../core/message-box.ts";
 import type { RpcHandoffRecord } from "../rpc/client.ts";
 import { getProcessIdentity, isProcessGone } from "../lifecycle/process-identity.ts";
@@ -68,7 +69,7 @@ export function takeReloadHandoff(rootSessionId: string): RootReloadHandoff | un
 export function terminateHandedOffChildren(agents: readonly AgentRuntimeHandoff[]): void {
   for (const agent of agents) {
     try { signalByIdentity(agent.rpc, "SIGTERM"); } catch { /* reported by the child's own exit path */ }
-    for (const path of [agent.rpc.fifoIn, agent.rpc.fifoOut]) { try { rmSync(path, { force: true }); } catch { /* keep going */ } }
+    for (const path of [agent.rpc.fifoIn, agent.rpc.fifoOut]) removeOwnFifo(path);
   }
 }
 
@@ -96,6 +97,26 @@ export function removeStaleFifos(dir: string, keep: readonly AgentRuntimeHandoff
   try { names = readdirSync(dir); } catch { return; }
   for (const name of names) {
     const path = join(dir, name);
-    if ((name.endsWith(".rpc-in") || name.endsWith(".rpc-out")) && !kept.has(path)) { try { rmSync(path, { force: true }); } catch { /* keep going */ } }
+    if ((name.endsWith(".rpc-in") || name.endsWith(".rpc-out")) && !kept.has(path)) removeOwnFifo(path);
+  }
+}
+
+/**
+ * Owner of a handed-over process this generation cannot drive (no runtime could be built for it, or no
+ * usable FIFO directory). It keeps the process accountable: close revokes the credentials this generation
+ * registered, ends the process by identity and reports an exit only on evidence. While unconfirmed it stays
+ * registered, so the Agent is unknown with an owner a later close can retry.
+ */
+export class HandedProcessOwner implements AgentRuntime {
+  constructor(private readonly handoff: AgentRuntimeHandoff, private readonly revoke: () => void, private readonly timeoutMs = 5_000) {}
+  async start(): Promise<RuntimeObservation> { throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: a process that could not be reattached is only ended"); }
+  async send() { return { delivered: false, error: "PI_SUBAGENT_CHILD_DISCONNECTED" }; }
+  async abort(): Promise<RuntimeAbortResult> { return { accepted: false, observedAt: new Date().toISOString(), error: "PI_SUBAGENT_ABORT_DISCONNECTED" }; }
+  onLifecycleEvent(_listener: (event: RuntimeLifecycleEvent) => void): () => void { return () => {}; }
+  async close(_agent: AgentRecord): Promise<{ exited: boolean; observedAt: string }> {
+    try { this.revoke(); } catch { /* revocation is best effort; the exit is what is confirmed */ }
+    const exited = await terminateAndConfirm(this.handoff.rpc, this.timeoutMs);
+    if (exited) for (const path of [this.handoff.rpc.fifoIn, this.handoff.rpc.fifoOut]) removeOwnFifo(path);
+    return { exited, observedAt: new Date().toISOString() };
   }
 }

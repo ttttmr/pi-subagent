@@ -1,6 +1,6 @@
 # Reload：纯数据交接，保留子 Agent 并向整棵树传播
 
-状态：**已实施**，并按两轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
+状态：**已实施**，并按三轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
 
 ## 目标与结果
 
@@ -129,6 +129,29 @@ reviewer 对 `f158d78..562d648` 复审，单项场景都已改善，但报告了
 | 9 | FIFO 目录不安全时根收件箱也丢；共享目录不安全时仍在其中 bind | 收件箱与子进程接管解耦；共享目录不安全则拒绝启动 | `reload-root`: unsafe FIFO directory / unsafe shared directory |
 | 10 | 先交出父 Agent，仍在运行的后代的通知无处投递 | 后代先于祖先交出 | `reload-handoff`: descendants before their parents |
 
-另外：连续 reload 的 e2e 改为按代断言（每个子 Agent 的最后一次 reload 晚于最后一次根 reload，允许合并多个请求），去掉固定等待；libuv 句柄上改挂内置 `Function.prototype`。已知边界：启动时未接管、又忽略 SIGTERM 的子进程，记录会被恢复为 stopped，进程最多再活一个重连宽限期（30 秒）后自行退出，期间若被唤醒可能短暂与新进程并存；ParentWatchdog 在 `ps` 失败时仍按父进程丢失处理（改动前的行为，方向是让子进程退出）。
+另外：连续 reload 的 e2e 改为按代断言（每个子 Agent 的最后一次 reload 晚于最后一次根 reload，允许合并多个请求），去掉固定等待；libuv 句柄上改挂内置 `Function.prototype`。当时记为已知边界的两条（未接管且忽略 SIGTERM 的子进程被恢复为 stopped；ParentWatchdog 把 `ps` 失败当作父进程丢失）已在第三轮修复，见下。
 
 全量测试 541 个，540 通过（同一个改动前就失败的 profile 测试）；reload 相关 58 个测试连跑三遍全部通过，没有残留 FIFO。
+
+## 第三轮 review 修订（2026-11-20）
+
+reviewer 对 `562d648..92f985c` 复审：上一轮 10 个原始复现都已关闭，又报告 7 项组合问题和 1 项 minor；连同上一轮记为已知边界的两条一起修复。每项回归测试都做了反向验证（单独撤掉该修复，测试失败）：
+
+| # | 问题 | 修复 | 回归测试 |
+|---|---|---|---|
+| 1 | 建不出 runtime、结束未确认、并发 close 把活进程标成 closed | 所有失败路径都注册一个所有者：建不出传输 runtime 时用 `HandedProcessOwner`（吊销凭证、按身份结束并确认），未确认就保留 | `reload-handoff`: no runtime could be built |
+| 2 | 首次连接重试连上正在 reload 的根被当作失败，收件箱一直不注入 | 认证成功（connected 或 parentReloading）即连接成功 | `bridge-reload`: lands on a reloading parent；`reload-child`: still releases |
+| 3 | 交接来的待发帧被同一次读到的回放所产生的新帧超车 | 在 `hello_ack` 处理里切换状态的同时同步发出待发帧 | `bridge-reload`: carried over from a previous generation |
+| 4 | 新一代按“后代先”的顺序接管，子 Agent 回放的通知找不到父 Agent | `adoptTree` 两阶段：先同步为整棵树注册 runtime（含 agent operation），再逐个 attach | `reload-handoff`: registers every runtime before any attach |
+| 5 | 晚入网、带首消息的 `child_create`：子 Agent 把首消息的 ack 自己排队，静默等不到，整棵树被停 | 根 reload 期间，对父 Agent 请求的回应（`inbound_result`）照常直发；`delivered`、新请求仍排队 | `bridge-reload`: reply to its own request |
+| 6 | 交接中途失败：已交出的子进程只收到一次 SIGTERM，状态却是 stopped | 回滚：本代用交接记录把已交出的子进程重新 attach（排队帧还给 bridge），再走正常 suspend，确认不了就是 unknown | `reload-handoff`: fails halfway takes the released children back |
+| 7 | 拒绝不安全目录时仍按记录路径删除文件 | `removeOwnFifo`：目录仍通过私有校验、条目是本用户的 FIFO 才删，否则留着 | `reload-handoff`: no longer private / stale FIFO cleanup |
+| minor | 子 Agent 自身 reload 卡死、连接还在：超时后没有任何状态变化 | 超时报一次 `PI_SUBAGENT_RELOAD_STALLED` runtime fault，之后新帧拒收；已排队的保留给取消或重连 | `bridge-reload`: stalls with its link open |
+| 原边界 1 | FIFO 目录不安全时，交接来的子进程被恢复为可唤醒的 stopped，忽略 SIGTERM 的进程可能与新进程并存 | 这些子进程保持 open，经 fallback 所有者结束：确认退出才 stopped，否则 unknown | `reload-root`: stay accountable |
+| 原边界 2 | ParentWatchdog 与子 Agent 重连判断把 `ps` 失败当作父进程退出 | 改用 `isProcessGone`，只认 ESRCH 或可读且不同的启动身份；父进程真死时 bridge 断开仍会立即触发 | `watchdog-evidence` |
+
+另：连续 reload 的 e2e 在全量负载下偶发失败，原因是测试用 `Promise.all` 并发调用共享同一个结果文件的 fixture 命令，读到了对方的 PID；改为顺序调用。
+
+剩余边界：会话不是可写的根（子会话被直接打开、只读 fork、没有 session 文件）时，交接来的子进程只能尽力 SIGTERM，没有可写的状态来记录未确认的退出；没人取走交接记录（reload 在 shutdown 之后失败）时同理。这些路径上忽略 SIGTERM 的子进程最多再活一个重连宽限期（约 30 秒，靠它自己的事件循环和 watchdog，不是操作系统保证的上限）。
+
+全量测试 553 个，552 通过（同一个改动前就失败的 profile 测试），连跑三遍；reload 相关 70 个测试连跑三遍全部通过，没有残留 FIFO。

@@ -7,6 +7,15 @@ import type {
 } from "./types.ts";
 import { BUSY_ACTIVITIES, READ_CONFIRM_TIMEOUT_MS, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
 import type { AgentActivity, AgentRuntimeHandoff, MessagePeer } from "./types.ts";
+
+/** One child to take over; see AgentManager.adoptTree. */
+export interface AdoptionEntry {
+  agentId: string;
+  /** Reattach the transport runtime; omitted when the process can only be ended. */
+  attach?: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>;
+  /** Owner registered when no transport runtime can be used; its close ends the process and confirms it. */
+  fallback: () => AgentRuntime;
+}
 import { PeerTransportError } from "../peer/protocol.ts";
 import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerRequestFrame, PeerResumedFrame } from "../peer/protocol.ts";
 import { PEER_RECEIPT_RETRY_MS, type PeerEndpoint } from "../peer/endpoint.ts";
@@ -771,7 +780,7 @@ export class AgentManager {
    * leaving the processes and native state untouched. All or nothing — refuses (and changes nothing) when
    * any descendant is mid-transition or not detachable; the caller then falls back to `suspend`.
    */
-  async handoff(rootId: string): Promise<AgentRuntimeHandoff[]> {
+  async handoff(rootId: string, reclaim?: (handoff: AgentRuntimeHandoff) => AdoptionEntry): Promise<AgentRuntimeHandoff[]> {
     this.assertHealthy();
     const descendants = this.descendantsOf(rootId);
     const open: Array<{ agent: AgentRecord; runtime: AgentRuntime }> = [];
@@ -793,44 +802,60 @@ export class AgentManager {
         this.runtimes.delete(agent.agentId);
       }
     } catch (error) {
-      // Detached children have no owner left in this generation; report them so the caller ends them.
+      // Roll back: this generation takes back what it already released, so the caller's ordinary stop
+      // confirms each exit (or leaves the Agent unknown) instead of signalling a process nobody owns.
+      // Without a reclaim the released children are reported for the caller to end.
+      if (reclaim && handoffs.length) { await this.adoptTree(handoffs.map(reclaim)); handoffs.length = 0; }
       throw Object.assign(new StateError("HANDOFF_FAILED", error instanceof Error ? error.message : String(error)), { detached: handoffs });
     }
     return handoffs;
   }
 
   /**
-   * Re-register a child adopted from the previous code generation; its record is already open. Runs as an
-   * agent operation, so a reload or close that starts meanwhile sees the Agent as changing state (handoff
-   * refuses, close waits) and two generations never own the process at once. `attach` must subscribe
-   * synchronously; it runs within the same microtask turn as this call. When attaching fails the runtime
-   * closes the process. Only a confirmed exit releases the runtime: the Agent is stopped (it restarts with
-   * new code on its next wake), or a close queued meanwhile finds it gone. Otherwise the runtime stays, so
-   * the Agent is unknown with an owner a later close can retry, never "exited" for lack of a runtime.
-   * `abandon` ends the process when no runtime could even be created and resolves whether it confirmed that.
+   * Re-register children adopted from the previous code generation (or taken back after a failed handoff);
+   * their records are already open. Two phases:
+   * 1. Synchronously, before any attach, every entry gets a registered runtime — the transport runtime, or
+   *    the entry's fallback owner when none can be built or the process can only be ended. An event a child
+   *    replays while attaching (a turn error for its parent, a receipt for a sibling) therefore always finds
+   *    its recipient, whatever order the entries come in.
+   * 2. One agent operation per entry, registered in the same synchronous step, so a reload or close that
+   *    starts meanwhile sees the Agent as changing state (handoff refuses, close waits) and two generations
+   *    never own the process at once. `attach` must subscribe synchronously.
+   * A failed entry is closed through its registered runtime. Only a confirmed exit releases it: the Agent is
+   * stopped (it restarts with new code on its next wake), or a close queued meanwhile finds it gone. Otherwise
+   * the runtime stays, so the Agent is unknown with an owner a later close can retry — never "exited" for
+   * lack of a runtime. Entries for Agents without a record are the caller's to end.
    */
-  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>, abandon: () => Promise<boolean>): Promise<AgentRuntime> {
-    return this.withAgentOperation(agentId, async () => {
-      let runtime: AgentRuntime;
-      try {
-        const agent = this.requireAgent(agentId);
-        if (agent.state !== "open") throw new StateError("HANDOFF_UNAVAILABLE", `${agentId} is not open`);
-        runtime = this.runtimeFactory.create(agent);
-        this.setRuntime(agentId, runtime);
-      } catch (error) {
-        const exited = await abandon().catch(() => false);
-        this.recordAdoptFailure(agentId, exited);
-        throw error;
-      }
-      try { await attach(runtime, this.requireAgent(agentId)); return runtime; }
-      catch (error) {
-        let exited = false;
-        try { exited = (await runtime.close(this.requireAgent(agentId))).exited; } catch { /* unconfirmed */ }
-        if (exited && this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
-        this.recordAdoptFailure(agentId, exited);
-        throw error;
-      }
+  async adoptTree(entries: readonly AdoptionEntry[]): Promise<Array<{ runtime?: AgentRuntime; error?: unknown }>> {
+    const prepared = entries.map((entry) => {
+      const agent = this.requireAgent(entry.agentId);
+      let runtime: AgentRuntime | undefined;
+      let error: unknown;
+      if (agent.state !== "open") error = new StateError("HANDOFF_UNAVAILABLE", `${entry.agentId} is not open`);
+      else if (!entry.attach) error = new StateError("HANDOFF_UNAVAILABLE", `${entry.agentId} can only be ended`);
+      else { try { runtime = this.runtimeFactory.create(agent); } catch (caught) { error = caught; } }
+      runtime ??= entry.fallback();
+      this.setRuntime(entry.agentId, runtime);
+      return { entry, runtime, error };
     });
+    return Promise.all(prepared.map((item) => this.withAgentOperation(item.entry.agentId, async () => {
+      if (item.error === undefined) {
+        try { await item.entry.attach!(item.runtime, this.requireAgent(item.entry.agentId)); return { runtime: item.runtime }; }
+        catch (error) { item.error = error; }
+      }
+      let exited = false;
+      try { exited = (await item.runtime.close(this.requireAgent(item.entry.agentId))).exited; } catch { /* unconfirmed */ }
+      if (exited && this.runtimes.get(item.entry.agentId) === item.runtime) this.runtimes.delete(item.entry.agentId);
+      this.recordAdoptFailure(item.entry.agentId, exited);
+      return { error: item.error };
+    })));
+  }
+
+  /** One-entry adoptTree that rejects with the entry's failure. */
+  async adopt(agentId: string, attach: AdoptionEntry["attach"], fallback: AdoptionEntry["fallback"]): Promise<AgentRuntime> {
+    const [result] = await this.adoptTree([{ agentId, ...(attach ? { attach } : {}), fallback }]);
+    if (!result!.runtime) throw result!.error;
+    return result!.runtime;
   }
 
   private recordAdoptFailure(agentId: string, exited: boolean): void {
