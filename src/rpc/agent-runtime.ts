@@ -147,7 +147,10 @@ export class NativeProcessRuntime implements AgentRuntime {
         PI_SUBAGENT_PARENT_PID: String(this.options.parentPid), PI_SUBAGENT_PARENT_IDENTITY: this.options.parentIdentity,
         PI_SUBAGENT_BRIDGE_PATH: this.options.bridge.path, PI_SUBAGENT_BRIDGE_SECRET: secret,
         PI_SUBAGENT_CHILD_SESSION: agent.childSessionFile, PI_SUBAGENT_CONNECTION_ID: this.connectionId,
-      }, timeoutMs: this.options.controlTimeoutMs ?? 30_000 });
+      }, timeoutMs: this.options.controlTimeoutMs ?? 30_000,
+      // FIFO stdio lives beside the bridge socket (a private directory) and is reachable by path,
+      // so the process does not depend on this generation's objects to keep running.
+      ...(process.platform === "win32" ? {} : { fifo: { dir: dirname(this.options.bridge.path), name: this.connectionId, stderrPath: `${agent.childSessionFile}.stderr.log` } }) });
       this.rpc.onEvent((event) => {
         if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
         if (event.type === "rpc_parse_error" && !this.expectedClose) {
@@ -330,7 +333,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     }
     this.expectedClose = true;
     // The graceful shutdown request travels over the data plane; a wedged child
-    // still falls through to the stdin EOF fallback inside rpc.close.
+    // still falls through to the signal fallback inside rpc.close.
     try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* EOF fallback handles it */ }
     for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
     this.inboundWaiting.clear();

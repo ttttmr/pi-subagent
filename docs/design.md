@@ -10,12 +10,13 @@
 - `core/manager.ts`：异步投递、逐层唤醒、代次隔离、interrupt/close/resume/退出清理。
 - `native/state-store.ts`：仅经 `pi.appendEntry` 写注册表、完整 `getEntries` 恢复；不使用 active branch 回滚外部事实。
 - `native/agent-history.ts`：root 注册表 + child 原生物理历史的有界投影。
+- `rpc/client.ts`：Pi RPC 客户端。子 Agent 的 stdio 是 bridge 目录下的两个 FIFO（`<connectionId>.rpc-in/.rpc-out`），子进程同时持有两端，所以 stdin 不会 EOF、无人读时 stdout 只阻塞；`detach()` 释放本代的读写端并返回纯数据交接记录，`RpcClient.attach()` 按路径重新接入（为 reload 交接准备，见 [reload 计划](reload-plan.md)）。退出码只有启动它的那一代能拿到；接入的一代靠 signal-0 轮询加启动身份发现退出。测试与脚本驱动根进程时仍用匿名管道。
 - `rpc/agent-runtime.ts`：RPC 进程拥有者、实际 model/name 验证、open Agent 的 model/thinking 配置回读、队列控制、事件观察与退出确认。thinking 按 Pi 模型能力规范化，实际值回写注册表。stdin RPC 承载 Pi 原生控制动词（`get_state`/`set_model`/`set_thinking_level`/`abort`）。
 - `bridge/`、`child-extension.ts`：每树一个 UDS，单 Agent/代次认证，AbortSignal 感知请求；直接父身份 watchdog 只关闭自己。父→子的会话投递（`inbound_message`、通知、`close_request`）全部走这条数据面，不再使用扩展命令。
 - `tool-contract.ts`、`skills/agent-coordination/`：共享十工具合同与轻量工作流说明；root 另有 `agent_peers`（child 不注册）。
 - `peer/`：同机 root 互通。复用每个 root 的 bridge socket，按**第一帧**分流：`hello` 走 child 认证，`peer_*` 走无 Agent 身份的单请求连接；发现靠扫目录加 `peer_info` 探测；两端镜像记录、自动已读回执、回复即已读兜底、仅发送方计时。设计与评审结论见 [peer-plan](peer-plan.md)。
 
-root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
+root 原生 custom entries 是注册表唯一事实来源，child 原生 session 是其对话来源。child session 由 Pi 原生 `SessionManager` 分配 id 与文件名（`<timestamp>_<sessionId>.jsonl`），与 root 同目录；child `agentId` 就是它的 Pi session id，header 的 `parentSession` 指向直接父 Agent 的 session 文件，因此 `/resume` 里子会话缩进挂在父会话下。启动时注入的 `<child>.system.md` 与子进程 stderr 日志 `<child>.stderr.log` 与之同级；owner 标记在 root session 文件旁。owner 标记只做独占，不是第二份注册表。root 首个真实 assistant 前不能确认原生持久化前提时，拒绝产生外部副作用；不伪造 session 刷盘。子会话可被 `pi -c`/`/resume` 直接打开：入口检测到 header 的 `parentSession` 时只读、不接管成新树，避免与真 root 同时写同一文件；若子会话文件被删除后由裸 append 重建（无 header），启动以 `PI_SUBAGENT_CHILD_SESSION_INVALID` 拒绝复用。这个 id 对齐只作用于新会话：改动前写入的 child 记录仍指向旧 `pi-subagent/<parentAgentId>-<uuid>.jsonl`，其 header id 是当时 Pi 自己的 session id，与 `agentId` 不等；`childSessionFile` 路径始终是权威，恢复只校验首行是合法 header，不因 id 不同而拒绝。该 guard 也会命中原生 fork/clone 血统但仍带 `parentSession` 且无本插件注册表的 session（空 fork、跨项目 `forkFrom` 等）：此时按只读处理，这是有意的保守取舍，避免误判为 root 后与真 root 双写。
 
 ## 交互与消息流
 
@@ -28,10 +29,10 @@ root 原生 custom entries 是注册表唯一事实来源，child 原生 session
 │ RootRuntime：root 自己的会话（MessageBox → pi.sendMessage）   │
 │ BridgeServer：每树一个 UDS（tmp/pi-subagent/<rootSid>.sock）  │
 └───────┬───────────────────────────────────────┬─────────────┘
-        │ stdio JSONL RPC（控制面）              │ UDS bridge（数据面，hello 认证）
+        │ FIFO stdio JSONL RPC（控制面）         │ UDS bridge（数据面，hello 认证）
         │ 下发：get_state / set_model /          │ 父→子：inbound_message、close_request、
         │   set_thinking_level / abort；         │   delivery_receipt、turn_error、
-        │ 兜底：stdin EOF                        │   runtime_fault、watchdog_alert
+        │ 兜底：校验身份后 SIGTERM               │   runtime_fault、watchdog_alert
         │ 事件：agent_start、tool_*、            │ 子→父：message、child_create、child_action、
         │   compaction/retry、agent_end、        │   inbound_result（入队 ack）、
         │   agent_settled、rpc_*                 │   delivered（已读确认）、close
@@ -110,9 +111,10 @@ arm（send 时；仅 expectsReply=true，按 messageId 独立）
 close：manager 标整树 closing → runtime.close
   → bridge close_request → child：停 ParentWatchdog、dispose box、
     回 close 帧、ctx.shutdown → rpc_exit 确认 → closed
-  wedged 时 stdin EOF 兜底；退出无法证明 → unknown
+  wedged 时校验进程身份后 SIGTERM 兜底（FIFO 无法产生 stdin EOF）；退出无法证明 → unknown
 
 父死：child 的 ParentWatchdog 每 100ms 校验 parentPid 启动身份，或 bridge 断开
+  （stdin 是 FIFO，父死不会让子进程收到 EOF；这两条路径是唯一的父死检测）
   → parentLost：在飞请求全部失败返回、ctx.abort + shutdown、1s force-exit 兜底
   只结束自己进程；root 侧收到 exit 事件后 stopDescendants 级联停止其后代
 ```

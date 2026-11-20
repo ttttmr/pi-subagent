@@ -1,5 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { closeSync, constants as fsConstants, mkdirSync, openSync, rmSync } from "node:fs";
+import { Socket } from "node:net";
+import { dirname, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { getProcessIdentity } from "../lifecycle/process-identity.ts";
 import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
 
 export interface RpcCommand {
@@ -22,13 +26,48 @@ export interface RpcEvent {
   [key: string]: unknown;
 }
 
+/**
+ * FIFO-backed stdio. The child holds both ends of both FIFOs, so its stdin never reaches EOF
+ * and its stdout never breaks while no reader is attached; a later code generation in the same
+ * OS process reattaches by path from a plain-data handoff record.
+ */
+export interface RpcFifoOptions {
+  /** Private (0700) directory for the FIFOs, normally the bridge socket directory. */
+  dir: string;
+  /** Unique per spawn; the FIFOs are `<name>.rpc-in` and `<name>.rpc-out`. */
+  name: string;
+  /** Child stderr goes to this file (truncated at spawn) instead of a pipe owned by this generation. */
+  stderrPath: string;
+}
+
 export interface RpcSpawnOptions {
   command: string;
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /** Omit for anonymous pipes: stdin EOF stops the child and stderr arrives as `rpc_stderr` events. */
+  fifo?: RpcFifoOptions;
 }
+
+/** Plain data that lets another code generation in the same OS process reattach to a FIFO child. */
+export interface RpcHandoffRecord {
+  pid: number;
+  /** Process start identity, so a reused PID is never attached or signalled. */
+  processIdentity: string;
+  fifoIn: string;
+  fifoOut: string;
+  /** Base64 stdout bytes after the last complete line the previous generation read. */
+  stdoutRemainder: string;
+}
+
+export interface RpcAttachOptions {
+  timeoutMs?: number;
+  /** Liveness poll for a child this generation did not spawn; defaults to 200 ms. */
+  exitPollMs?: number;
+}
+
+export type RpcExitResult = { code: number | null; signal: NodeJS.Signals | null };
 
 interface Pending {
   resolve: (response: RpcResponse) => void;
@@ -38,54 +77,81 @@ interface Pending {
 
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 const RPC_PARSE_LINE_HEAD_LIMIT = 200;
+/** After a FIFO child exits, stdout gets no reliable EOF on macOS; stop reading once it stays quiet this long. */
+const FIFO_EXIT_QUIET_MS = 50;
+const FIFO_EXIT_DRAIN_CAP_MS = 1_000;
+/** A FIFO close first waits for the bridge close_request to take effect, then sends SIGTERM. */
+const FIFO_CLOSE_GRACE_MAX_MS = 2_000;
+/** Attached liveness uses a cheap signal-0 probe and re-checks the start identity every N polls. */
+const ATTACHED_IDENTITY_EVERY_POLLS = 25;
+
+function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+function isAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
 
 export class RpcClient {
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Set<(event: RpcEvent) => void>();
   private readonly decoder: StrictJsonlDecoder<RpcResponse | RpcEvent>;
-  private readonly process: ChildProcessWithoutNullStreams;
+  private readonly exitWaiters = new Set<() => void>();
   private nextRequest = 0;
-  private exitResult?: { code: number | null; signal: NodeJS.Signals | null };
+  private exitResult?: RpcExitResult;
+  private exitPublished = false;
+  /** Present only in the generation that spawned the process. */
+  private child?: ChildProcess;
+  private stdin?: Writable;
+  private stdout?: Readable;
+  private fifo?: { in: string; out: string; pid?: number; identity?: string };
+  /** FIFO mode: stdout bytes after the last newline, handed to the next generation on detach. */
+  private stdoutTail: Buffer = Buffer.alloc(0);
+  private detached = false;
+  private exitPoll?: ReturnType<typeof setInterval>;
 
-  private constructor(private readonly options: RpcSpawnOptions) {
-    this.process = spawn(options.command, options.args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+  private constructor(private readonly timeoutMs: number) {
     this.decoder = new StrictJsonlDecoder(
       (value) => this.receive(value),
       (line, error) => this.emit({ type: "rpc_parse_error", lineHead: line.slice(0, RPC_PARSE_LINE_HEAD_LIMIT), lineObservedBytes: Buffer.byteLength(line, "utf8"), error: error.message }),
       { maxLineBytes: MAX_RPC_LINE_BYTES },
     );
-    this.process.stdout.on("data", (chunk: Buffer) => this.decoder.push(chunk));
-    this.process.stdout.on("end", () => this.decoder.end());
-    this.process.stderr.on("data", (chunk: Buffer) => this.emit({ type: "rpc_stderr", text: chunk.toString("utf8") }));
-    this.process.on("exit", (code, signal) => {
-      this.exitResult = { code, signal };
-      const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}`);
-      for (const pending of this.pending.values()) {
-        clearTimeout(pending.timer);
-        pending.reject(error);
-      }
-      this.pending.clear();
-    });
-    // Publish exit only after stdout/stderr have closed, so consumers receive
-    // the final process outcome after all stdio data has been delivered.
-    this.process.on("close", (code, signal) => {
-      const result = this.exitResult ?? { code, signal };
-      this.exitResult ??= result;
-      this.emit({ type: "rpc_exit", code: result.code, signal: result.signal });
-    });
-    this.process.on("error", (error) => this.emit({ type: "rpc_process_error", error: error.message }));
   }
 
   static spawn(options: RpcSpawnOptions): RpcClient {
-    return new RpcClient(options);
+    const client = new RpcClient(options.timeoutMs ?? 30_000);
+    if (options.fifo) client.spawnFifo(options, options.fifo);
+    else client.spawnPipes(options);
+    return client;
+  }
+
+  /**
+   * Reattach to a FIFO child from a handoff record. Throws when the process is gone or its
+   * start identity no longer matches, so a dead or reused PID is never adopted.
+   */
+  static attach(record: RpcHandoffRecord, options: RpcAttachOptions = {}): RpcClient {
+    if (getProcessIdentity(record.pid) !== record.processIdentity) throw new Error(`RPC_ATTACH_PROCESS_GONE: pid ${record.pid}`);
+    const client = new RpcClient(options.timeoutMs ?? 30_000);
+    client.fifo = { in: record.fifoIn, out: record.fifoOut, pid: record.pid, identity: record.processIdentity };
+    const remainder = Buffer.from(record.stdoutRemainder, "base64");
+    // The writer opens only while the child still holds the read end of its stdin FIFO.
+    const writer = openSync(record.fifoIn, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+    let reader: number;
+    try { reader = openSync(record.fifoOut, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK); }
+    catch (error) { closeSync(writer); throw error; }
+    if (remainder.length) client.pushStdout(remainder);
+    client.attachFifoStreams(reader, writer);
+    const pollMs = options.exitPollMs ?? 200;
+    let polls = 0;
+    client.exitPoll = setInterval(() => {
+      polls++;
+      if (!isAlive(record.pid) || (polls % ATTACHED_IDENTITY_EVERY_POLLS === 0 && getProcessIdentity(record.pid) !== record.processIdentity)) client.onProcessExit(null, null);
+    }, pollMs);
+    client.exitPoll.unref?.();
+    return client;
   }
 
   get pid(): number | undefined {
-    return this.process.pid;
+    return this.child?.pid ?? this.fifo?.pid;
   }
 
   get exited(): boolean {
@@ -97,8 +163,8 @@ export class RpcClient {
     return () => this.listeners.delete(listener);
   }
 
-  request(command: RpcCommand, timeoutMs = this.options.timeoutMs ?? 30_000): Promise<RpcResponse> {
-    if (this.exited || this.process.stdin.destroyed) return Promise.reject(new Error("Pi RPC is not connected"));
+  request(command: RpcCommand, timeoutMs = this.timeoutMs): Promise<RpcResponse> {
+    if (this.exited || this.detached || !this.stdin || this.stdin.destroyed) return Promise.reject(new Error("Pi RPC is not connected"));
     const id = command.id ?? `rpc_${++this.nextRequest}`;
     const wire = { ...command, id };
     return new Promise<RpcResponse>((resolve, reject) => {
@@ -108,7 +174,7 @@ export class RpcClient {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.process.stdin.write(encodeJsonl(wire, { maxLineBytes: MAX_RPC_LINE_BYTES }));
+        this.stdin!.write(encodeJsonl(wire, { maxLineBytes: MAX_RPC_LINE_BYTES }));
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -117,19 +183,187 @@ export class RpcClient {
     });
   }
 
-  /** The graceful close signal travels over the bridge; stdin EOF remains the fallback. */
-  async close(timeoutMs = 5_000): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  /**
+   * Pipes: stdin EOF is the fallback close signal. FIFOs cannot deliver EOF (the child holds the
+   * write end), so after a grace period for the bridge close_request the identity-checked
+   * process receives SIGTERM.
+   */
+  async close(timeoutMs = 5_000): Promise<RpcExitResult> {
     if (this.exited) return this.exitResult!;
-    this.process.stdin.end();
-    if (this.exited) return this.exitResult!;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
-      this.process.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    if (this.detached) throw new Error("RPC_DETACHED: this client handed its process off");
+    const exited = new Promise<void>((resolve) => this.exitWaiters.add(resolve));
+    const wait = (ms: number) => Promise.race([exited, sleep(ms)]);
+    if (!this.fifo) {
+      this.stdin?.end();
+      await wait(timeoutMs);
+      return this.exitResult ?? { code: null, signal: null };
+    }
+    const grace = Math.min(FIFO_CLOSE_GRACE_MAX_MS, Math.floor(timeoutMs / 2));
+    await wait(grace);
+    if (!this.exited) this.signal("SIGTERM");
+    await wait(timeoutMs - grace);
     return this.exitResult ?? { code: null, signal: null };
+  }
+
+  /**
+   * Release this generation's ends of the FIFOs without affecting the child, returning the data
+   * another generation needs to attach. Pending requests are rejected; flushed writes are kept.
+   */
+  async detach(flushTimeoutMs = 1_000): Promise<RpcHandoffRecord> {
+    if (!this.fifo) throw new Error("RPC_DETACH_UNSUPPORTED: only FIFO-backed clients can be handed off");
+    if (this.exited || this.detached) throw new Error("RPC_DETACH_UNAVAILABLE: process exited or already handed off");
+    const pid = this.pid;
+    const identity = this.fifo.identity ?? (pid ? getProcessIdentity(pid) : undefined);
+    if (!pid || !identity) throw new Error("RPC_DETACH_UNAVAILABLE: process identity is unavailable");
+    this.detached = true;
+    if (this.exitPoll) clearInterval(this.exitPoll);
+    this.exitPoll = undefined;
+    // The ChildProcess handle stays with libuv, which still reaps the process on exit.
+    this.child?.removeAllListeners("exit");
+    this.child?.removeAllListeners("close");
+    this.child?.removeAllListeners("error");
+    this.child?.on("error", () => { /* detached: nothing listens for this process any more */ });
+    const error = new Error("Pi RPC detached");
+    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
+    this.pending.clear();
+    const stdin = this.stdin;
+    if (stdin && !stdin.destroyed) {
+      await Promise.race([new Promise<void>((resolve) => { stdin.once("finish", () => resolve()); stdin.once("error", () => resolve()); stdin.end(); }), sleep(flushTimeoutMs)]);
+      stdin.destroy();
+    }
+    this.stdout?.removeAllListeners("data");
+    this.stdout?.destroy();
+    return { pid, processIdentity: identity, fifoIn: this.fifo.in, fifoOut: this.fifo.out, stdoutRemainder: this.stdoutTail.toString("base64") };
+  }
+
+  private spawnPipes(options: RpcSpawnOptions): void {
+    const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = child;
+    this.stdin = child.stdin!;
+    this.stdout = child.stdout!;
+    child.stdin!.on("error", () => { /* exit reports the failure */ });
+    child.stdout!.on("data", (chunk: Buffer) => this.decoder.push(chunk));
+    child.stdout!.on("end", () => this.decoder.end());
+    child.stderr!.on("data", (chunk: Buffer) => this.emit({ type: "rpc_stderr", text: chunk.toString("utf8") }));
+    child.on("exit", (code, signal) => this.recordExit(code, signal));
+    // Publish exit only after stdout/stderr have closed, so consumers receive
+    // the final process outcome after all stdio data has been delivered.
+    child.on("close", (code, signal) => {
+      this.recordExit(code, signal);
+      this.publishExit();
+    });
+    child.on("error", (error) => this.emit({ type: "rpc_process_error", error: error.message }));
+  }
+
+  private spawnFifo(options: RpcSpawnOptions, fifo: RpcFifoOptions): void {
+    mkdirSync(fifo.dir, { recursive: true, mode: 0o700 });
+    const fifoIn = join(fifo.dir, `${fifo.name}.rpc-in`), fifoOut = join(fifo.dir, `${fifo.name}.rpc-out`);
+    const opened: number[] = [];
+    try {
+      for (const path of [fifoIn, fifoOut]) { rmSync(path, { force: true }); execFileSync("mkfifo", ["-m", "600", path]); }
+      mkdirSync(dirname(fifo.stderrPath), { recursive: true });
+      // O_RDWR on a FIFO never blocks. Opening this generation's ends before spawning keeps the
+      // writer open even when exec fails and the child never holds the read end.
+      const childIn = openSync(fifoIn, fsConstants.O_RDWR); opened.push(childIn);
+      const childOut = openSync(fifoOut, fsConstants.O_RDWR); opened.push(childOut);
+      const stderr = openSync(fifo.stderrPath, "w"); opened.push(stderr);
+      const reader = openSync(fifoOut, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK); opened.push(reader);
+      const writer = openSync(fifoIn, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK); opened.push(writer);
+      this.fifo = { in: fifoIn, out: fifoOut };
+      const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env ?? process.env, stdio: [childIn, childOut, stderr] });
+      this.child = child;
+      // The child now holds its own copies; only this generation's reader and writer stay here.
+      for (const fd of [childIn, childOut, stderr]) closeSync(fd);
+      opened.length = 0;
+      this.attachFifoStreams(reader, writer);
+      child.on("exit", (code, signal) => this.onProcessExit(code, signal));
+      // A spawn failure emits error and close without exit.
+      child.on("close", (code, signal) => this.onProcessExit(code, signal));
+      child.on("error", (error) => this.emit({ type: "rpc_process_error", error: error.message }));
+    } catch (error) {
+      for (const fd of opened) try { closeSync(fd); } catch { /* already closed */ }
+      for (const path of [fifoIn, fifoOut]) rmSync(path, { force: true });
+      throw error;
+    }
+  }
+
+  private attachFifoStreams(readerFd: number, writerFd: number): void {
+    const stdout = new Socket({ fd: readerFd, readable: true, writable: false });
+    const stdin = new Socket({ fd: writerFd, readable: false, writable: true });
+    this.stdout = stdout;
+    this.stdin = stdin;
+    stdout.on("data", (chunk: Buffer) => this.pushStdout(chunk));
+    stdout.on("error", () => { /* exit detection reports the outcome */ });
+    stdin.on("error", () => {
+      // EPIPE means nobody reads the child's stdin any more: the child has gone.
+      const pid = this.pid;
+      if (!this.child && pid && !isAlive(pid)) this.onProcessExit(null, null);
+    });
+  }
+
+  private pushStdout(chunk: Buffer): void {
+    const newline = chunk.lastIndexOf(0x0a);
+    if (newline >= 0) this.stdoutTail = Buffer.from(chunk.subarray(newline + 1));
+    else {
+      this.stdoutTail = Buffer.concat([this.stdoutTail, chunk]);
+      // The decoder drops an oversized line; there is nothing worth handing off either.
+      if (this.stdoutTail.length > MAX_RPC_LINE_BYTES) this.stdoutTail = Buffer.alloc(0);
+    }
+    this.decoder.push(chunk);
+  }
+
+  private recordExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exitResult) return;
+    this.exitResult = { code, signal };
+    const error = new Error(`Pi RPC exited code=${code ?? "null"} signal=${signal ?? "null"}`);
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+    for (const resolve of this.exitWaiters) resolve();
+    this.exitWaiters.clear();
+  }
+
+  /** FIFO exit: read what the child flushed before exiting, then release the FIFOs and publish. */
+  private onProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
+    if (this.exitResult || this.detached) return;
+    this.recordExit(code, signal);
+    if (this.exitPoll) clearInterval(this.exitPoll);
+    this.exitPoll = undefined;
+    const stdout = this.stdout;
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let cap: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      clearTimeout(quiet); clearTimeout(cap);
+      stdout?.off("data", arm);
+      this.decoder.end();
+      this.stdin?.destroy();
+      stdout?.destroy();
+      if (this.fifo) for (const path of [this.fifo.in, this.fifo.out]) rmSync(path, { force: true });
+      this.publishExit();
+    };
+    const arm = () => { clearTimeout(quiet); quiet = setTimeout(finish, FIFO_EXIT_QUIET_MS); };
+    if (!stdout || stdout.destroyed) { finish(); return; }
+    cap = setTimeout(finish, FIFO_EXIT_DRAIN_CAP_MS);
+    stdout.on("data", arm);
+    stdout.once("end", finish);
+    arm();
+  }
+
+  private publishExit(): void {
+    if (this.exitPublished || !this.exitResult) return;
+    this.exitPublished = true;
+    this.emit({ type: "rpc_exit", code: this.exitResult.code, signal: this.exitResult.signal });
+  }
+
+  /** Signal only the process this client owns: through libuv when spawned here, else after an identity check. */
+  private signal(signal: NodeJS.Signals): void {
+    if (this.child && !this.detached) { try { this.child.kill(signal); } catch { /* already gone */ } return; }
+    const pid = this.fifo?.pid;
+    if (pid && this.fifo?.identity && getProcessIdentity(pid) === this.fifo.identity) {
+      try { process.kill(pid, signal); } catch { /* already gone */ }
+    }
   }
 
   private receive(value: RpcResponse | RpcEvent): void {
@@ -149,7 +383,7 @@ export class RpcClient {
       const request = value as RpcEvent & { id?: unknown; method?: unknown };
       if (typeof request.id === "string" && typeof request.method === "string" && DIALOG_METHODS.has(request.method)) {
         try {
-          this.process.stdin.write(encodeJsonl({ type: "extension_ui_response", id: request.id, cancelled: true }, { maxLineBytes: MAX_RPC_LINE_BYTES }));
+          this.stdin?.write(encodeJsonl({ type: "extension_ui_response", id: request.id, cancelled: true }, { maxLineBytes: MAX_RPC_LINE_BYTES }));
         } catch {
           // The process may already be gone; the exit path reports the failure.
         }

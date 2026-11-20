@@ -1,0 +1,40 @@
+// Minimal stand-in for `pi --mode rpc` used by FIFO transport tests.
+// Commands arrive as JSONL on stdin; every command except `partial` gets a response line.
+const write = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const respond = (command, data) => write({ type: "response", command: command.type, success: true, id: command.id, data });
+let buffer = "";
+const dialogs = new Map();
+
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString("utf8");
+  let newline;
+  while ((newline = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, newline);
+    buffer = buffer.slice(newline + 1);
+    if (line) handle(JSON.parse(line));
+  }
+});
+// Pi RPC exits on stdin EOF; a FIFO-backed child must never see it.
+process.stdin.on("end", () => { process.stderr.write("stdin EOF\n"); process.exit(3); });
+
+function handle(command) {
+  switch (command.type) {
+    case "echo": respond(command, { length: typeof command.text === "string" ? command.text.length : 0, pid: process.pid }); break;
+    // Events produced later, possibly while no generation is reading stdout.
+    case "ticks": {
+      respond(command);
+      let n = 0;
+      const timer = setInterval(() => { write({ type: "tick", n: n++ }); if (n === command.count) clearInterval(timer); }, command.everyMs);
+      break;
+    }
+    // Leave half a frame on stdout, finished by `rest`.
+    case "partial": process.stdout.write(`{"type":"split","text":"${command.head}`); break;
+    case "rest": process.stdout.write(`${command.tail}"}\n`); respond(command); break;
+    case "dialog": dialogs.set(command.dialogId, command); write({ type: "extension_ui_request", id: command.dialogId, method: "select", title: "pick", options: ["a"] }); break;
+    case "extension_ui_response": { const origin = dialogs.get(command.id); if (origin) respond(origin, { cancelled: command.cancelled === true }); break; }
+    case "exit": write({ type: "last_words" }); process.stdout.write("", () => process.exit(command.code ?? 0)); break;
+    case "ignore_sigterm": process.on("SIGTERM", () => { write({ type: "sigterm_ignored" }); }); respond(command); break;
+    default: write({ type: "response", command: command.type, success: false, id: command.id, error: "unknown command" });
+  }
+}
+setInterval(() => {}, 1_000);
