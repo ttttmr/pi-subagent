@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { terminateAndConfirm } from "../native/reload-handoff.ts";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,8 +30,8 @@ export interface NativeProcessRuntimeOptions {
   /** Read-receipt hook: fired only for reads that arrive after the send settled
    * as queued-unread; in-window confirmations resolve the send directly. */
   readConfirmTimeoutMs?: number;
-  /** Private directory for this tree's child FIFOs; defaults to the bridge socket directory. */
-  fifoDir?: string;
+  /** Private directory for this tree's child FIFOs; defaults to the bridge socket directory. `null` uses anonymous pipes. */
+  fifoDir?: string | null;
   /** Test seam: replace the spawned RPC client; defaults to `RpcClient.spawn`. */
   spawnRpc?: (options: RpcSpawnOptions) => AgentRpc;
   /** Test seam: replace the reattached RPC client; defaults to `RpcClient.attach`. */
@@ -87,6 +88,9 @@ export class NativeProcessRuntime implements AgentRuntime {
   private unsubscribeRpc?: () => void;
   /** Handed off to the next code generation; this object no longer owns the process. */
   private detached = false;
+  private detaching = false;
+  /** A handed-off process this runtime failed to reattach; close() must still end it. */
+  private unattached?: RpcHandoffRecord;
   /** The settled run's model error, held from agent_end until agent_settled (and across a handoff). */
   private pendingTurnError?: { error: string };
   private connectionId?: string;
@@ -141,7 +145,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       }, timeoutMs: this.options.controlTimeoutMs ?? 30_000,
       // FIFO stdio lives beside the bridge socket (a private directory) and is reachable by path,
       // so the process does not depend on this generation's objects to keep running.
-      ...(process.platform === "win32" ? {} : { fifo: { dir: this.options.fifoDir ?? dirname(this.options.bridge.path), name: this.connectionId, stderrPath: `${agent.childSessionFile}.stderr.log` } }) });
+      ...(process.platform === "win32" || this.options.fifoDir === null ? {} : { fifo: { dir: this.options.fifoDir ?? dirname(this.options.bridge.path), name: this.connectionId, stderrPath: `${agent.childSessionFile}.stderr.log` } }) });
       this.bindRpc(agent);
     }
     const observation = await this.readObservation(agent);
@@ -155,24 +159,32 @@ export class NativeProcessRuntime implements AgentRuntime {
    */
   /** Checked for every child before any is released, so a handoff is all or nothing. */
   canDetach(agent: AgentRecord): boolean {
-    return !this.detached && !this.expectedClose && !!this.rpc && !this.rpc.exited && !!this.rpc.detach && this.rpc.detachable !== false
+    return !this.detached && !this.detaching && !this.expectedClose && !!this.rpc && !this.rpc.exited && !!this.rpc.detach && this.rpc.detachable !== false
       && !!this.connectionId && this.options.bridge.getAgentCredentials(agent.agentId)?.connectionId === this.connectionId;
   }
 
   async detach(agent: AgentRecord): Promise<AgentRuntimeHandoff> {
-    if (this.detached) throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: runtime already handed off");
+    if (this.detached || this.detaching) throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: runtime already handed off");
     if (!this.rpc || this.rpc.exited || !this.rpc.detach || !this.connectionId || this.expectedClose) throw new Error(`PI_SUBAGENT_HANDOFF_UNAVAILABLE: ${agent.agentId} has no detachable process`);
     const credentials = this.options.bridge.getAgentCredentials(agent.agentId);
     if (credentials?.connectionId !== this.connectionId) throw new Error(`PI_SUBAGENT_HANDOFF_UNAVAILABLE: ${agent.agentId} has no bridge credentials`);
+    // Stay subscribed while the RPC client flushes: events it decodes meanwhile still belong to this
+    // generation. Once detach resolves the client has stopped reading and every undecoded byte is in the
+    // record. A failed flush leaves this runtime fully in charge.
+    this.detaching = true;
+    let rpc: RpcHandoffRecord;
+    try { rpc = await this.rpc.detach(); }
+    finally { this.detaching = false; }
     this.detached = true;
     this.unsubscribeBridge?.(); this.unsubscribeBridge = undefined;
     this.unsubscribeRpc?.(); this.unsubscribeRpc = undefined;
-    const rpc = await this.rpc.detach();
     for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
     this.inboundWaiting.clear();
     for (const resolve of this.waiting.values()) resolve(undefined);
     this.waiting.clear();
-    return { agentId: agent.agentId, connectionId: credentials.connectionId, secret: credentials.secret, rpc, ...(this.pendingTurnError ? { pendingTurnError: this.pendingTurnError.error } : {}) };
+    // Frames held for a child that is mid-way through its own reload travel with it.
+    const queuedFrames = this.options.bridge.takeQueuedFrames(agent.agentId);
+    return { agentId: agent.agentId, connectionId: credentials.connectionId, secret: credentials.secret, rpc, ...(this.pendingTurnError ? { pendingTurnError: this.pendingTurnError.error } : {}), ...(queuedFrames.length ? { queuedFrames } : {}) };
   }
 
   /**
@@ -186,7 +198,12 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.pendingTurnError = handoff.pendingTurnError === undefined ? undefined : { error: handoff.pendingTurnError };
     for (const messageId of awaitingRead) this.submitted.add(messageId);
     this.bindBridge(agent);
-    this.rpc = attachRpc(handoff.rpc);
+    try { this.rpc = attachRpc(handoff.rpc); }
+    catch (error) {
+      // Not reattached, but the process may still be alive: close() ends it by identity.
+      this.unattached = handoff.rpc;
+      throw error;
+    }
     this.bindRpc(agent);
     try {
       const observation = await this.readObservation(agent);
@@ -213,6 +230,8 @@ export class NativeProcessRuntime implements AgentRuntime {
       const disposition = (response.data as { disposition?: unknown } | undefined)?.disposition;
       if (!response.success || disposition !== "handled") throw new Error(`PI_SUBAGENT_RELOAD_FAILED: reload command was not handled (${boundedText(response.error ?? disposition, 200, "no disposition")})`);
     } catch (error) {
+      // Handed to a newer generation meanwhile: not a failure, that generation asks again.
+      if (this.detaching || this.detached) throw error;
       const message = boundedText(error instanceof Error ? error.message : error, RUNTIME_FAULT_MESSAGE_MAX, "reload request failed");
       this.emitRuntimeFault(agent, { code: message.startsWith("PI_SUBAGENT_RELOAD_UNSUPPORTED") ? "PI_SUBAGENT_RELOAD_UNSUPPORTED" : "PI_SUBAGENT_RELOAD_FAILED", phase: "control", message, observedAt: new Date().toISOString() });
       throw error;
@@ -424,10 +443,19 @@ export class NativeProcessRuntime implements AgentRuntime {
   async close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
     // A handed-off process belongs to the next generation; this object must not touch it.
     if (this.detached) return { exited: true, observedAt: new Date().toISOString() };
-    // A runtime that failed before authenticating still holds a bridge launch reservation
-    // and listener subscriptions; release them even when no RPC process was ever assigned.
-    this.cancelPendingConnection(agent);
+    if (!this.rpc && this.unattached) {
+      const record = this.unattached;
+      this.unattached = undefined;
+      this.cancelPendingConnection(agent);
+      this.unsubscribeBridge?.(); this.unsubscribeBridge = undefined;
+      const exited = await terminateAndConfirm(record, this.options.controlTimeoutMs ?? 5_000);
+      if (exited) for (const path of [record.fifoIn, record.fifoOut]) rmSync(path, { force: true });
+      return { exited, observedAt: new Date().toISOString() };
+    }
     if (!this.rpc) {
+      // A runtime that failed before authenticating still holds a bridge launch reservation
+      // and listener subscriptions; release them even when no RPC process was ever assigned.
+      this.cancelPendingConnection(agent);
       this.unsubscribeBridge?.();
       this.unsubscribeBridge = undefined;
       return { exited: true, observedAt: new Date().toISOString() };
@@ -435,7 +463,10 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.expectedClose = true;
     // The graceful shutdown request travels over the data plane; a wedged child
     // still falls through to the signal fallback inside rpc.close.
-    try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* EOF fallback handles it */ }
+    try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* signal fallback handles it */ }
+    // Then revoke: the connection keeps nothing but the close_request already written to it, so a child
+    // that ignores it can no longer act through the bridge while the signal fallback runs.
+    this.cancelPendingConnection(agent);
     for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
     this.inboundWaiting.clear();
     try {

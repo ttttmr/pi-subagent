@@ -6,6 +6,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AgentManager } from "../src/core/manager.ts";
+import { MessageBox } from "../src/core/message-box.ts";
+import childExtension from "../src/child-extension.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
 import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff } from "../src/native/reload-handoff.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
@@ -52,7 +55,7 @@ test("restore keeps handed-off children open with their unread messages; others 
   manager.state.acceptMessage({ fromAgentId: "r", toAgentId: "a", text: "for a" });
   manager.state.acceptMessage({ fromAgentId: "r", toAgentId: "b", text: "for b" });
   manager.state.markActivity("a", "tool", undefined, "bash");
-  const next = new AgentManager(port, { create: () => new HandoffRuntime() }, undefined, undefined, undefined, { liveAgentIds: new Set(["a", "c", "r"]) });
+  const next = new AgentManager(port, { create: () => new HandoffRuntime() }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "c", "r"]) } });
   assert.equal(next.state.getAgent("a")!.state, "open");
   assert.equal(next.state.getAgent("a")!.activity, "tool", "activity survives; FIFO replay updates it");
   assert.equal(next.state.getAgent("c")!.state, "open");
@@ -95,9 +98,9 @@ test("adopt registers an attached runtime, and a failed attach stops the Agent",
   await create("a"); await create("b");
   await manager.handoff("r");
   const adoptedRuntimes = new Map<string, HandoffRuntime>();
-  const next = new AgentManager(port, { create(agent) { const runtime = new HandoffRuntime(); adoptedRuntimes.set(agent.agentId, runtime); return runtime; } }, undefined, undefined, undefined, { liveAgentIds: new Set(["a", "b"]) });
-  await next.adopt("a", async () => observation());
-  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }), /CHILD_DISCONNECTED/);
+  const next = new AgentManager(port, { create(agent) { const runtime = new HandoffRuntime(); adoptedRuntimes.set(agent.agentId, runtime); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
+  await next.adopt("a", async () => observation(), () => assert.fail("abandon is only for a runtime that could not be created"));
+  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }, () => {}), /CHILD_DISCONNECTED/);
   assert.equal(next.state.getAgent("a")!.state, "open");
   assert.equal(next.state.getAgent("b")!.state, "stopped");
   assert.equal(adoptedRuntimes.get("b")!.closes, 1);
@@ -223,4 +226,130 @@ test("a child's failed reload and a child without the reload command become runt
     await assert.rejects(runtime.requestReload(agent), /PI_SUBAGENT_RELOAD_UNSUPPORTED/);
     assert.deepEqual(faults, ["PI_SUBAGENT_RELOAD_FAILED", "PI_SUBAGENT_RELOAD_UNSUPPORTED"]);
   } finally { await bridge.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a child mid-adoption is not handed over again, and an unconfirmed close after a failed attach leaves it unknown", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  await manager.handoff("r");
+  const closes: Array<{ exited: boolean }> = [];
+  const next = new AgentManager(port, { create() {
+    const runtime = new HandoffRuntime();
+    runtime.close = async () => { const result = { exited: closes.length === 0 ? true : false, observedAt: "t" }; closes.push(result); return result; };
+    return runtime;
+  } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
+  let release!: () => void;
+  const attached = new Promise<void>((resolve) => { release = resolve; });
+  const adopting = next.adopt("a", async () => { await attached; return observation(); }, () => {});
+  await sleep(10);
+  await assert.rejects(next.handoff("r"), /HANDOFF_UNAVAILABLE: a is changing state/);
+  release();
+  await adopting;
+  // First failed attach: close confirmed -> stopped. Second: close unconfirmed -> unknown, never restartable.
+  await assert.rejects(next.adopt("b", async () => { throw new Error("attach failed"); }, () => {}));
+  assert.equal(next.state.getAgent("b")!.state, "stopped");
+  const third = new AgentManager(port, { create() { const runtime = new HandoffRuntime(); runtime.close = async () => ({ exited: false, observedAt: "t" }); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
+  await assert.rejects(third.adopt("a", async () => { throw new Error("attach failed"); }, () => {}));
+  assert.equal(third.state.getAgent("a")!.state, "unknown");
+});
+
+test("restore keeps messages of a handed-over inbox accepted", async () => {
+  const { manager, port, create } = tree();
+  await create("a");
+  const toRoot = manager.state.acceptMessage({ fromAgentId: "a", toAgentId: "r", text: "for root" });
+  const other = manager.state.acceptMessage({ fromAgentId: "a", toAgentId: "r", text: "lost" });
+  const next = new AgentManager(port, { create: () => new HandoffRuntime() }, undefined, undefined, undefined, { live: { messageIds: new Set([toRoot.messageId]) } });
+  assert.equal(next.state.getMessages().find((message) => message.messageId === toRoot.messageId)!.status, "accepted");
+  assert.equal(next.state.getMessages().find((message) => message.messageId === other.messageId)!.status, "unknown");
+});
+
+test("a message box hands over pending, paused and unconfirmed items, and a paused inbox stays paused", async () => {
+  const injected: Array<{ details?: unknown }> = [];
+  let idle = true;
+  const box = new MessageBox((message) => { injected.push(message); }, { isIdle: () => idle, windowMs: 1_000 });
+  const item = (id: string) => ({ message: { customType: "pi-subagent-message", content: id, display: false, details: { messageId: id } }, deliverAs: "followUp" as const });
+  box.enqueue(item("m1"));
+  box.flush(); // submitted, not yet confirmed
+  idle = false;
+  box.enqueue(item("m2"));
+  box.pause();
+  const handoff = box.takeForHandoff();
+  assert.equal(box.sealed, true);
+  assert.deepEqual(handoff.items.map((entry) => entry.message.content), ["m1", "m2"]);
+  assert.equal(handoff.paused, true);
+  idle = true;
+  const next = new MessageBox((message) => { injected.push(message); }, { isIdle: () => idle });
+  next.restore(JSON.parse(JSON.stringify(handoff)));
+  await sleep(20);
+  assert.equal(injected.length, 1, "nothing delivered while the inbox stays paused");
+  next.beginRun();
+  next.flush();
+  assert.equal(injected.length, 2);
+  const unpaused = new MessageBox((message) => { injected.push(message); }, { isIdle: () => true });
+  unpaused.restore({ items: [item("m3")], paused: false });
+  await sleep(20);
+  assert.equal(injected.length, 3, "an inbox that was not paused is delivered right away");
+});
+
+test("a child's self-reload carries an accepted-but-unflushed inbound message to its next generation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-subagent-child-inbox-"));
+  const server = new BridgeServer({ path: join(dir, "bridge.sock") });
+  const env = {
+    PI_SUBAGENT_AGENT_ID: "kid", PI_SUBAGENT_PARENT_AGENT_ID: "r", PI_SUBAGENT_AGENT_NAME: "kid", PI_SUBAGENT_PARENT_PID: String(process.pid),
+    PI_SUBAGENT_PARENT_IDENTITY: getProcessIdentity(process.pid)!, PI_SUBAGENT_BRIDGE_PATH: server.path, PI_SUBAGENT_CONNECTION_ID: "kid-1",
+    PI_SUBAGENT_BRIDGE_SECRET: server.authorizeAgentConnection("kid", "kid-1"),
+  };
+  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  type Handler = (event: unknown, ctx: unknown) => unknown;
+  const generation = () => {
+    const handlers = new Map<string, Handler[]>();
+    const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+    const sent: Array<{ content: string; details?: Record<string, unknown> }> = [];
+    childExtension({
+      on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+      registerTool() {}, registerMessageRenderer() {},
+      registerCommand(name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) { commands.set(name, command); },
+      getSessionName: () => "subagent: kid", setSessionName() {},
+      sendMessage(message: { content: string; details?: Record<string, unknown> }) { sent.push(message); },
+    } as unknown as ExtensionAPI);
+    const fire = async (name: string, event: unknown, ctx: unknown) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); };
+    return { commands, sent, fire };
+  };
+  const notices: string[] = [];
+  const first = generation();
+  let second: ReturnType<typeof generation> | undefined;
+  const ctx = {
+    isIdle: () => true, waitForIdle: async () => {}, abort() {}, shutdown() {},
+    ui: { notify: (text: string) => notices.push(text), setStatus() {}, setWidget() {} },
+    sessionManager: { getBranch: () => [], getSessionFile: () => join(dir, "kid.jsonl") },
+    reload: async () => {
+      await first.fire("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx);
+      second = generation();
+      await second.fire("session_start", { type: "session_start", reason: "reload" }, ctx);
+    },
+  };
+  const delivered: string[] = [];
+  server.onMessage((message) => { if (message.type === "delivered") delivered.push(message.messageId); });
+  try {
+    await server.listen();
+    await first.fire("session_start", { type: "session_start", reason: "startup" }, ctx);
+    const acked = new Promise<boolean>((resolve) => server.onMessage((message) => { if (message.type === "inbound_result") resolve(message.accepted); }));
+    server.sendToAgent("kid", { type: "inbound_message", messageId: "m-1", fromAgentId: "r", toAgentId: "kid", text: "do it", delivery: "followUp", createdAt: new Date().toISOString(), expectsReply: false });
+    assert.equal(await acked, true, "accepted into the 200 ms coalescing window");
+    await first.commands.get(CHILD_RELOAD_COMMAND)!.handler("", ctx);
+    for (let attempt = 0; attempt < 100 && !second?.sent.length; attempt++) await sleep(10);
+    assert.deepEqual(notices, []);
+    assert.equal(first.sent.length, 0);
+    assert.equal(second?.sent.length, 1, "the next generation injected the message");
+    assert.match(second!.sent[0]!.content, /do it/);
+    // Pi committing it confirms the read through the next generation's link.
+    await second!.fire("message_end", { type: "message_end", message: { role: "custom", ...second!.sent[0] } }, ctx);
+    for (let attempt = 0; attempt < 100 && !delivered.length; attempt++) await sleep(10);
+    assert.deepEqual(delivered, ["m-1"]);
+  } finally {
+    await (second ?? first).fire("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await server.close(); await rm(dir, { recursive: true, force: true });
+  }
 });

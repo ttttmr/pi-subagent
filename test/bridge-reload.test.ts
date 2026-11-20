@@ -171,3 +171,147 @@ test("parent reload with a dead parent, or an unannounced close, is a final disc
     assert.throws(() => client.send(childMessage(1)), /BRIDGE_DISCONNECTED/);
   }
 }));
+
+/** A hand-driven authenticated child connection, for behaviour the real client would never show. */
+async function rawChild(path: string, agentId: string, secret: string, connectionId: string) {
+  const socket = connect(path);
+  const frames: any[] = [];
+  let buffer = "";
+  socket.on("data", (chunk) => {
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) { frames.push(JSON.parse(buffer.slice(0, newline))); buffer = buffer.slice(newline + 1); }
+  });
+  const send = (frame: unknown) => socket.write(`${JSON.stringify(frame)}\n`);
+  send({ type: "hello", agentId, token: secret, connectionId, protocol: 1 });
+  await eventually(() => frames.some((frame) => frame.type === "hello_ack"));
+  return { socket, frames, send };
+}
+
+test("a child reload without a timely ack sends a cancel, so the parent never keeps holding", async () => withDir(async (dir) => {
+  const { createServer } = await import("node:net");
+  const received: string[] = [];
+  // A parent that authenticates but never acknowledges the reload request.
+  const parent = createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      let newline;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const frame = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1);
+        received.push(frame.type);
+        if (frame.type === "hello") socket.write(`${JSON.stringify({ type: "hello_ack", connectionId: frame.connectionId })}\n`);
+      }
+    });
+  });
+  const path = join(dir, "raw.sock");
+  await new Promise<void>((resolve) => parent.listen(path, resolve));
+  const client = new BridgeClient(path, "a", "secret", "a-1");
+  try {
+    await client.connect();
+    assert.equal(await client.beginSelfReload(100), false);
+    await eventually(() => received.includes("reload_cancelled"));
+    assert.deepEqual(received, ["hello", "reloading", "reload_cancelled"]);
+  } finally { client.close(); await new Promise((resolve) => parent.close(resolve)); }
+}));
+
+test("a hold on a connected child that never reconnects nor cancels is released to its socket", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock"), reconnectGraceMs: 60 });
+  await server.listen();
+  const raw = await rawChild(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1");
+  let disconnects = 0;
+  server.onAgentDisconnect("a", "a-1", () => disconnects++);
+  try {
+    raw.send({ type: "reloading" });
+    await eventually(() => raw.frames.some((frame) => frame.type === "reloading_ack"));
+    assert.equal(server.sendToAgent("a", receipt(1)), true);
+    await sleep(20);
+    assert.equal(raw.frames.some((frame) => frame.type === "turn_error"), false, "held while the reload is in progress");
+    await eventually(() => raw.frames.some((frame) => frame.type === "turn_error" && frame.error === "e1"));
+    assert.equal(disconnects, 0);
+  } finally { raw.socket.destroy(); await server.close(); }
+}));
+
+test("announceParentReload reports a connection that does not acknowledge, and asks late joiners", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock") });
+  const secretB = server.authorizeAgentConnection("b", "b-1");
+  const a = new BridgeClient(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1", { canReconnect: () => true });
+  try {
+    await server.listen(); await a.connect();
+    const raw = await rawChild(server.path, "b", secretB, "b-1");
+    assert.equal(await server.announceParentReload(100), false, "b never acknowledged");
+    raw.send({ type: "parent_reloading_ack" });
+    await sleep(20);
+    assert.equal(await server.announceParentReload(100), true);
+    assert.equal(raw.frames.filter((frame) => frame.type === "parent_reloading").length, 1, "an acknowledged connection is not asked again");
+    const c = new BridgeClient(server.path, "c", server.authorizeAgentConnection("c", "c-1"), "c-1", { canReconnect: () => true });
+    await c.connect();
+    assert.equal(await server.announceParentReload(500), true, "a child that connected later is asked too");
+    c.close(); raw.socket.destroy();
+  } finally { a.close(); await server.close(); }
+}));
+
+test("frames held for a reloading child move to the next root generation ahead of newer ones", async () => withDir(async (dir) => {
+  const path = join(dir, "b.sock");
+  const oldServer = new BridgeServer({ path });
+  const secret = oldServer.authorizeAgentConnection("a", "a-1");
+  const client = new BridgeClient(path, "a", secret, "a-1");
+  const seen: string[] = [];
+  const fresh = new BridgeClient(path, "a", secret, "a-1");
+  fresh.onMessage((message) => { if (message.type === "turn_error") seen.push(message.error); });
+  const newServer = new BridgeServer({ path });
+  try {
+    await oldServer.listen(); await client.connect();
+    assert.equal(await client.beginSelfReload(), true);
+    oldServer.sendToAgent("a", receipt(1));
+    client.close();
+    const queued = oldServer.takeQueuedFrames("a");
+    assert.deepEqual(JSON.parse(JSON.stringify(queued)), queued);
+    await oldServer.close();
+    newServer.restoreAgentConnection("a", "a-1", secret, queued);
+    newServer.sendToAgent("a", receipt(2));
+    await newServer.listen(); await fresh.connect();
+    await eventually(() => seen.length === 2);
+    assert.deepEqual(seen, ["e1", "e2"]);
+  } finally { client.close(); fresh.close(); await oldServer.close(); await newServer.close(); }
+}));
+
+test("revoking credentials ends the live connection after what was already written and ignores later frames", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock") });
+  const raw = await (async () => { await server.listen(); return rawChild(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1"); })();
+  const routed: string[] = [];
+  server.onMessage((message) => { if (message.type === "delivered") routed.push(message.messageId); });
+  try {
+    server.sendToAgent("a", { type: "close_request" });
+    server.cancelAgentConnection("a", "a-1");
+    raw.send({ type: "delivered", messageId: "late", agentId: "a", observedAt: "t" });
+    const ended = await new Promise<boolean>((resolve) => { raw.socket.once("end", () => resolve(true)); setTimeout(() => resolve(false), 1_000); });
+    assert.equal(ended, true);
+    assert.ok(raw.frames.some((frame) => frame.type === "close_request"), "the close_request still arrived");
+    await sleep(30);
+    assert.deepEqual(routed, []);
+    assert.equal(server.isAgentConnected("a", "a-1"), false);
+  } finally { raw.socket.destroy(); await server.close(); }
+}));
+
+test("a retrying first connect waits for a reloading parent, and fails over to parent loss otherwise", async () => withDir(async (dir) => {
+  const path = join(dir, "b.sock");
+  const server = new BridgeServer({ path });
+  const secret = server.authorizeAgentConnection("a", "a-1");
+  const patient = new BridgeClient(path, "a", secret, "a-1", { canReconnect: () => true, initialDelayMs: 10 });
+  const connecting = patient.connect(500, { retry: true });
+  await sleep(150);
+  await server.listen();
+  await connecting;
+  assert.equal(server.isAgentConnected("a", "a-1"), true);
+  patient.close();
+  await server.close();
+
+  for (const options of [{ retry: true, canReconnect: false }, { retry: false, canReconnect: true }]) {
+    let lost = 0;
+    const client = new BridgeClient(path, "a", secret, "a-1", { canReconnect: () => options.canReconnect, initialDelayMs: 10 });
+    client.onDisconnect(() => lost++);
+    await assert.rejects(client.connect(200, { retry: options.retry }));
+    assert.equal(lost, 1, `final failure fires parent loss (${JSON.stringify(options)})`);
+  }
+}));

@@ -1,4 +1,5 @@
 import type { RpcHandoffRecord } from "../rpc/client.ts";
+import type { BridgeMessage } from "../bridge/protocol.ts";
 export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
 export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
 export const AGENT_ACTIVITIES: readonly string[] = ["idle", "generating", "tool", "compacting", "retrying", "unknown"];
@@ -356,6 +357,8 @@ export interface AgentRuntimeHandoff {
   rpc: RpcHandoffRecord;
   /** A model error seen on agent_end whose agent_settled had not arrived yet. */
   pendingTurnError?: string;
+  /** Root-to-child frames the bridge was holding because the child was mid-way through its own reload. */
+  queuedFrames?: BridgeMessage[];
 }
 
 export interface AgentRuntime {

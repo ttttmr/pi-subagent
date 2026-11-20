@@ -162,3 +162,62 @@ test("pipe-backed clients cannot be handed off", async () => withDir(async (dir)
   try { await assert.rejects(client.detach(), /RPC_DETACH_UNSUPPORTED/); }
   finally { await client.close(2_000); }
 }));
+
+test("a response to the previous generation's request never resolves a request of the next one", async () => withDir(async (dir) => {
+  const first = spawnFake(dir);
+  const pid = first.pid!;
+  let second: RpcClient | undefined;
+  try {
+    const old = first.request({ type: "delayed", ms: 200 });
+    await sleep(20);
+    const record = await first.detach();
+    await assert.rejects(old, /detached/);
+    second = RpcClient.attach(record, { timeoutMs: 5_000 });
+    const events = collect(second);
+    // Same counter position as the old request; only the per-generation namespace tells them apart.
+    const fresh = await second.request({ type: "delayed", ms: 400 });
+    assert.deepEqual(fresh.data, { delayed: true });
+    assert.equal(fresh.command, "delayed");
+    const stray = events.filter((event) => event.type === "response");
+    assert.equal(stray.length, 1, "the old response surfaces as an unclaimed event");
+    assert.notEqual(stray[0]!.id, (fresh as { id?: string }).id);
+  } finally { if (second) await second.close(2_000); else if (alive(pid)) process.kill(pid, "SIGKILL"); }
+}));
+
+test("detach refuses while a command is only partly written, and the client stays in charge", async () => withDir(async (dir) => {
+  const client = spawnFake(dir);
+  try {
+    await client.request({ type: "stall_stdin", ms: 600 });
+    const big = client.request({ type: "echo", text: "y".repeat(2_000_000) });
+    await sleep(20);
+    await assert.rejects(client.detach(100), /RPC_DETACH_FLUSH_FAILED/);
+    assert.equal(((await big).data as { length: number }).length, 2_000_000, "the command arrived whole once the child read again");
+    const record = await client.detach();
+    const next = RpcClient.attach(record, { timeoutMs: 5_000 });
+    assert.equal((await next.request({ type: "echo", text: "after" })).success, true, "the next generation's first frame is intact");
+    await next.close(2_000);
+  } finally { if (!client.exited && client.detachable) await client.close(2_000); }
+}));
+
+test("events decoded while detach flushes stay with the old generation; the rest reach the new one, each once", async () => withDir(async (dir) => {
+  const first = spawnFake(dir);
+  const pid = first.pid!;
+  const before = collect(first);
+  let second: RpcClient | undefined;
+  try {
+    await first.request({ type: "stall_stdin", ms: 300, ticks: 40, everyMs: 10 });
+    void first.request({ type: "echo", text: "z".repeat(2_000_000) }).catch(() => {});
+    const record = await first.detach(5_000);
+    second = RpcClient.attach(record, { timeoutMs: 5_000 });
+    const after = collect(second);
+    await waitFor(after, (event) => event.type === "tick" && event.n === 39);
+    const ticks = [...before, ...after].filter((event) => event.type === "tick").map((event) => event.n as number);
+    assert.deepEqual(ticks, [...Array(40).keys()]);
+  } finally { if (second) await second.close(2_000); else if (alive(pid)) process.kill(pid, "SIGKILL"); }
+}));
+
+test("a detached client is garbage-collectable while its process keeps running", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const output = execFileSync(process.execPath, ["--expose-gc", "--experimental-transform-types", "--no-warnings", join(process.cwd(), "test/fixtures/detach-gc-probe.ts")], { encoding: "utf8", timeout: 30_000 });
+  assert.deepEqual(JSON.parse(output.trim().split("\n").at(-1)!), { collected: true, childAlive: true }, "nothing in the process keeps the old generation's client alive");
+});

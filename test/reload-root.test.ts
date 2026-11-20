@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import rootExtension from "../src/extension.ts";
+import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+import { STATE_CUSTOM_TYPE } from "../src/native/state-store.ts";
+import { depositReloadHandoff } from "../src/native/reload-handoff.ts";
+import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
+
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** One real root extension generation over a scripted Pi API; generations of one session share the port. */
+function generation(dir: string, sessionId: string, port: FakeNativeStatePort, header: Record<string, unknown> | null = null) {
+  const handlers = new Map<string, Handler[]>();
+  const tools = new Map<string, { execute: (id: string, params: unknown, signal: undefined, update: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }>();
+  const sent: Array<{ customType: string; content: string; details?: Record<string, unknown> }> = [];
+  const pi = {
+    on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
+    registerTool(tool: never) { tools.set((tool as { name: string }).name, tool); },
+    registerCommand() {}, registerMessageRenderer() {}, registerShortcut() {}, registerFlag() {},
+    getSessionName: () => "Root", setSessionName() {},
+    appendEntry: (customType: string, data: unknown) => { if (customType === STATE_CUSTOM_TYPE) { const envelope = data as { recordType: never; data: unknown; sequence: number }; port.append(envelope.recordType, envelope.data, envelope.sequence); } },
+    sendMessage(message: (typeof sent)[number]) { sent.push(message); },
+  } as unknown as ExtensionAPI;
+  const ctx = {
+    cwd: dir, model: { provider: "p", id: "m" }, thinkingLevel: "high", isIdle: () => true,
+    ui: { notify() {}, setWidget() {}, setStatus() {}, custom: async () => undefined, theme: {} },
+    abort() {}, shutdown() {},
+    sessionManager: {
+      getSessionId: () => sessionId, getSessionFile: () => join(dir, `${sessionId}.jsonl`), getSessionDir: () => dir, getHeader: () => header,
+      getEntries: () => port.readEntries(), getBranch: () => [],
+    },
+  } as unknown as ExtensionContext;
+  rootExtension(pi);
+  const fire = async (event: string, payload: unknown) => { for (const handler of handlers.get(event) ?? []) await handler(payload, ctx); };
+  return {
+    sent, fire,
+    start: (reason = "startup") => fire("session_start", { type: "session_start", reason }),
+    stop: (reason = "quit") => fire("session_shutdown", { type: "session_shutdown", reason }),
+    call: async (tool: string, params: Record<string, unknown>) => (await tools.get(tool)!.execute("t", params, undefined, undefined, ctx)).details as Record<string, unknown>,
+  };
+}
+
+/** Each test gets its own private TMPDIR, so the shared pi-subagent directory starts out missing. */
+function withTmp<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  // Short: a Unix socket path must stay under 104 bytes on macOS.
+  const root = realpathSync(mkdtempSync("/tmp/psr-"));
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = root;
+  return run(root).finally(() => { if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous; rmSync(root, { recursive: true, force: true }); });
+}
+
+test("the first root on a fresh temp directory can use peers", async () => withTmp(async (dir) => {
+  const sessionId = `fresh-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  const root = generation(dir, sessionId, new FakeNativeStatePort({ rootSessionId: sessionId }));
+  await root.start();
+  try {
+    const peers = await root.call("agent_peers", {}) as { peers: unknown[] };
+    assert.deepEqual(peers.peers, []);
+  } finally { await root.stop(); }
+}));
+
+test("a message in the root's coalescing window survives the root's reload, stays accepted and is read once", async () => withTmp(async (dir) => {
+  const sessionA = `inbox-a-${Math.random().toString(36).slice(2, 10)}`, sessionB = `inbox-b-${Math.random().toString(36).slice(2, 10)}`;
+  for (const id of [sessionA, sessionB]) writeFileSync(join(dir, `${id}.jsonl`), "");
+  const portA = new FakeNativeStatePort({ rootSessionId: sessionA });
+  const oldA = generation(dir, sessionA, portA);
+  const b = generation(dir, sessionB, new FakeNativeStatePort({ rootSessionId: sessionB }));
+  await oldA.start(); await b.start();
+  let newA: ReturnType<typeof generation> | undefined;
+  try {
+    const sending = b.call("agent_send", { agentId: sessionA, text: "hello across the reload" });
+    const inbound = () => portA.readEntries().flatMap((entry) => { const env = entry.data as { recordType?: string; data?: { status?: string; text?: string; messageId?: string } }; return env?.recordType === "message" && env.data?.text === "hello across the reload" ? [env.data] : []; }).at(-1);
+    for (let attempt = 0; attempt < 100 && !inbound(); attempt++) await sleep(5);
+    assert.equal(inbound()?.status, "accepted");
+    assert.equal(oldA.sent.length, 0, "still inside the 200 ms window");
+    await oldA.stop("reload");
+    newA = generation(dir, sessionA, portA);
+    await newA.start("reload");
+    for (let attempt = 0; attempt < 100 && !newA.sent.length; attempt++) await sleep(10);
+    assert.equal(oldA.sent.length, 0);
+    assert.equal(newA.sent.length, 1);
+    assert.match(newA.sent[0]!.content, /hello across the reload/);
+    assert.equal(inbound()?.status, "accepted", "not downgraded to unknown by the restore");
+    await newA.fire("message_end", { type: "message_end", message: { role: "custom", ...newA.sent[0] } });
+    for (let attempt = 0; attempt < 100 && inbound()?.status !== "delivered"; attempt++) await sleep(10);
+    assert.equal(inbound()?.status, "delivered");
+    await sending;
+  } finally { await (newA ?? oldA).stop().catch(() => {}); await b.stop().catch(() => {}); }
+}));
+
+test("startup paths that do not adopt handed-over children end them by identity", async () => withTmp(async (dir) => {
+  for (const variant of ["child session opened directly", "session start throws"] as const) {
+    const sessionId = `abandon-${Math.random().toString(36).slice(2, 10)}`;
+    writeFileSync(join(dir, `${sessionId}.jsonl`), variant === "session start throws" ? "{not json\n" : "");
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const exited = new Promise<NodeJS.Signals | null>((resolve) => sleeper.once("exit", (_code, signal) => resolve(signal)));
+    const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+    if (variant === "session start throws") port.readEntries = () => { throw new Error("STATE_CORRUPT: injected"); };
+    depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [{ agentId: "x", connectionId: "c", secret: "s", rpc: { pid: sleeper.pid!, processIdentity: getProcessIdentity(sleeper.pid!)!, fifoIn: join(dir, "x.in"), fifoOut: join(dir, "x.out"), stdoutRemainder: "" } }] }, 60_000);
+    const root = generation(dir, sessionId, port, variant === "child session opened directly" ? { parentSession: "/elsewhere.jsonl" } : null);
+    await root.start("reload").catch(() => {});
+    assert.equal(await Promise.race([exited, sleep(2_000).then(() => "still running")]), "SIGTERM", variant);
+    await root.stop().catch(() => {});
+  }
+}));

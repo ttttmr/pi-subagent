@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import { agentBatchPayload, type AgentMessagePayload } from "./message-batch.ts";
 import { MESSAGE_BOX_CAPACITY, MESSAGE_BOX_WINDOW_MS } from "./types.ts";
 
+/** A box's uncommitted items as plain data, for the same session's next code generation. */
+export interface BoxHandoff { items: BoxedMessage[]; paused: boolean }
+
 /** One inbound injection: the pi.sendMessage message plus its delivery mode. */
 export interface BoxedMessage {
   message: AgentMessagePayload;
@@ -141,6 +144,26 @@ export class MessageBox {
 
   private clearTimer(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+  }
+
+  /**
+   * Reload: seal the box and return, oldest first, every item not proven committed — unconfirmed
+   * handoffs (reconcile against the active branch first) and pending or paused arrivals — as plain
+   * data for the next generation's box. The ids of those messages travel inside the payloads.
+   */
+  takeForHandoff(): BoxHandoff {
+    const items = [...[...this.submitted.values()].flatMap((envelope) => envelope.items), ...this.pending];
+    const paused = this.paused;
+    this.dispose();
+    return { items, paused };
+  }
+
+  /** Take back a previous generation's items, keeping a paused inbox paused until a run or new arrival. */
+  restore(handoff: BoxHandoff): void {
+    if (this.disposed || !handoff.items.length) return;
+    this.pending.push(...handoff.items);
+    if (handoff.paused) { this.paused = true; return; }
+    this.timer ??= setTimeout(() => { this.timer = undefined; this.flush(); }, 0);
   }
 
   /** Drop pending and unconfirmed items and refuse new arrivals during shutdown. */

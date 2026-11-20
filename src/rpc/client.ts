@@ -1,9 +1,11 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, constants as fsConstants, mkdirSync, openSync, rmSync } from "node:fs";
 import { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { getProcessIdentity } from "../lifecycle/process-identity.ts";
+import { ensurePrivateDirectory } from "../lifecycle/private-dir.ts";
 import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
 
 export interface RpcCommand {
@@ -70,6 +72,7 @@ export interface RpcAttachOptions {
 export type RpcExitResult = { code: number | null; signal: NodeJS.Signals | null };
 
 interface Pending {
+  command: string;
   resolve: (response: RpcResponse) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -87,6 +90,12 @@ const ATTACHED_IDENTITY_EVERY_POLLS = 25;
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+/**
+ * Module-level and context-free: a detached ChildProcess stays referenced by libuv until the process
+ * exits, so any listener left on it must not capture the client (or this generation's module state).
+ */
+function ignoreDetachedChildError(): void { /* the next generation owns this process */ }
+
 function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
@@ -97,6 +106,15 @@ export class RpcClient {
   private readonly decoder: StrictJsonlDecoder<RpcResponse | RpcEvent>;
   private readonly exitWaiters = new Set<() => void>();
   private nextRequest = 0;
+  /**
+   * Request ids carry this per-client namespace: a response to a request the previous generation sent
+   * may still be in the FIFO, and must never resolve a request of this generation.
+   */
+  private readonly requestNamespace = randomUUID().slice(0, 8);
+  /** Attached clients hold events until the first listener, so replayed stdout is not emitted unobserved. */
+  private heldEvents?: RpcEvent[];
+  /** Set while detach waits for queued writes; new requests are refused meanwhile. */
+  private detaching = false;
   private exitResult?: RpcExitResult;
   private exitPublished = false;
   /** Present only in the generation that spawned the process. */
@@ -138,6 +156,7 @@ export class RpcClient {
     let reader: number;
     try { reader = openSync(record.fifoOut, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK); }
     catch (error) { closeSync(writer); throw error; }
+    client.heldEvents = [];
     if (remainder.length) client.pushStdout(remainder);
     client.attachFifoStreams(reader, writer);
     const pollMs = options.exitPollMs ?? 200;
@@ -165,19 +184,21 @@ export class RpcClient {
 
   onEvent(listener: (event: RpcEvent) => void): () => void {
     this.listeners.add(listener);
+    const held = this.heldEvents;
+    if (held) { this.heldEvents = undefined; for (const event of held) this.emit(event); }
     return () => this.listeners.delete(listener);
   }
 
   request(command: RpcCommand, timeoutMs = this.timeoutMs): Promise<RpcResponse> {
-    if (this.exited || this.detached || !this.stdin || this.stdin.destroyed) return Promise.reject(new Error("Pi RPC is not connected"));
-    const id = command.id ?? `rpc_${++this.nextRequest}`;
+    if (this.exited || this.detached || this.detaching || !this.stdin || this.stdin.destroyed) return Promise.reject(new Error("Pi RPC is not connected"));
+    const id = command.id ?? `rpc_${this.requestNamespace}_${++this.nextRequest}`;
     const wire = { ...command, id };
     return new Promise<RpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`RPC request timeout: ${command.type}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { command: command.type, resolve, reject, timer });
       try {
         this.stdin!.write(encodeJsonl(wire, { maxLineBytes: MAX_RPC_LINE_BYTES }));
       } catch (error) {
@@ -212,33 +233,68 @@ export class RpcClient {
 
   /**
    * Release this generation's ends of the FIFOs without affecting the child, returning the data
-   * another generation needs to attach. Pending requests are rejected; flushed writes are kept.
+   * another generation needs to attach. Refuses, leaving this client in charge, when queued writes
+   * cannot be flushed in time: a partly written command would corrupt the next generation's first frame.
+   * Reading stops synchronously before anything else, so every stdout byte this client has not decoded
+   * (the partial tail and anything buffered) travels in the record; nothing is decoded and then dropped.
+   * Pending requests are rejected; their responses are left for nobody to claim.
    */
   async detach(flushTimeoutMs = 1_000): Promise<RpcHandoffRecord> {
     if (!this.fifo) throw new Error("RPC_DETACH_UNSUPPORTED: only FIFO-backed clients can be handed off");
-    if (this.exited || this.detached) throw new Error("RPC_DETACH_UNAVAILABLE: process exited or already handed off");
+    if (this.exited || this.detached || this.detaching) throw new Error("RPC_DETACH_UNAVAILABLE: process exited or already handed off");
     const pid = this.pid;
     const identity = this.fifo.identity ?? (pid ? getProcessIdentity(pid) : undefined);
     if (!pid || !identity) throw new Error("RPC_DETACH_UNAVAILABLE: process identity is unavailable");
+    const stdin = this.stdin;
+    this.detaching = true;
+    try {
+      if (stdin && !stdin.destroyed && stdin.writableLength > 0) {
+        const flushed = await new Promise<boolean>((resolve) => {
+          const done = (ok: boolean) => { clearTimeout(timer); stdin.off("drain", onDrain); stdin.off("error", onError); resolve(ok); };
+          const onDrain = () => done(true);
+          const onError = () => done(false);
+          const timer = setTimeout(() => done(false), flushTimeoutMs);
+          stdin.once("drain", onDrain);
+          stdin.once("error", onError);
+        });
+        if (!flushed || stdin.writableLength > 0) throw new Error("RPC_DETACH_FLUSH_FAILED: queued commands did not reach the child in time");
+      }
+      if (this.exited) throw new Error("RPC_DETACH_UNAVAILABLE: process exited");
+    } finally { this.detaching = false; }
+    // From here on everything is synchronous: no stdout callback can run in between.
     this.detached = true;
+    const stdout = this.stdout;
+    let unread: Buffer = Buffer.alloc(0);
+    if (stdout) {
+      stdout.removeAllListeners("data");
+      stdout.pause();
+      const chunks: Buffer[] = [];
+      for (let chunk = stdout.read() as Buffer | null; chunk !== null; chunk = stdout.read() as Buffer | null) chunks.push(chunk);
+      unread = Buffer.concat(chunks);
+      stdout.destroy();
+    }
+    stdin?.destroy();
     if (this.exitPoll) clearInterval(this.exitPoll);
     this.exitPoll = undefined;
-    // The ChildProcess handle stays with libuv, which still reaps the process on exit.
-    this.child?.removeAllListeners("exit");
-    this.child?.removeAllListeners("close");
-    this.child?.removeAllListeners("error");
-    this.child?.on("error", () => { /* detached: nothing listens for this process any more */ });
+    const child = this.child;
+    this.child = undefined;
+    if (child) {
+      // libuv keeps the handle until the process exits; leave it nothing that refers back to this client.
+      child.removeAllListeners();
+      child.on("error", ignoreDetachedChildError);
+      child.unref();
+    }
+    this.stdin = undefined;
+    this.stdout = undefined;
     const error = new Error("Pi RPC detached");
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
     this.pending.clear();
-    const stdin = this.stdin;
-    if (stdin && !stdin.destroyed) {
-      await Promise.race([new Promise<void>((resolve) => { stdin.once("finish", () => resolve()); stdin.once("error", () => resolve()); stdin.end(); }), sleep(flushTimeoutMs)]);
-      stdin.destroy();
-    }
-    this.stdout?.removeAllListeners("data");
-    this.stdout?.destroy();
-    return { pid, processIdentity: identity, fifoIn: this.fifo.in, fifoOut: this.fifo.out, stdoutRemainder: this.stdoutTail.toString("base64") };
+    for (const resolve of this.exitWaiters) resolve();
+    this.exitWaiters.clear();
+    const remainder = Buffer.concat([this.stdoutTail, unread]);
+    this.stdoutTail = Buffer.alloc(0);
+    this.listeners.clear();
+    return { pid, processIdentity: identity, fifoIn: this.fifo.in, fifoOut: this.fifo.out, stdoutRemainder: remainder.toString("base64") };
   }
 
   private spawnPipes(options: RpcSpawnOptions): void {
@@ -261,7 +317,8 @@ export class RpcClient {
   }
 
   private spawnFifo(options: RpcSpawnOptions, fifo: RpcFifoOptions): void {
-    mkdirSync(fifo.dir, { recursive: true, mode: 0o700 });
+    const dirCheck = ensurePrivateDirectory(fifo.dir);
+    if (!dirCheck.safe) throw new Error(`RPC_FIFO_DIRECTORY_UNSAFE: ${fifo.dir}: ${dirCheck.reason}`);
     const fifoIn = join(fifo.dir, `${fifo.name}.rpc-in`), fifoOut = join(fifo.dir, `${fifo.name}.rpc-out`);
     const opened: number[] = [];
     try {
@@ -277,6 +334,7 @@ export class RpcClient {
       this.fifo = { in: fifoIn, out: fifoOut };
       const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env ?? process.env, stdio: [childIn, childOut, stderr] });
       this.child = child;
+      this.fifo.pid = child.pid;
       // The child now holds its own copies; only this generation's reader and writer stay here.
       for (const fd of [childIn, childOut, stderr]) closeSync(fd);
       opened.length = 0;
@@ -374,8 +432,9 @@ export class RpcClient {
   private receive(value: RpcResponse | RpcEvent): void {
     if (value.type === "response") {
       const response = value as RpcResponse;
-      if (response.id && this.pending.has(response.id)) {
-        const pending = this.pending.get(response.id)!;
+      const match = response.id ? this.pending.get(response.id) : undefined;
+      if (response.id && match && match.command === response.command) {
+        const pending = match;
         clearTimeout(pending.timer);
         this.pending.delete(response.id);
         pending.resolve(response);
@@ -398,6 +457,7 @@ export class RpcClient {
   }
 
   private emit(event: RpcEvent): void {
+    if (this.heldEvents) { this.heldEvents.push(event); return; }
     for (const listener of this.listeners) listener(event);
   }
 }

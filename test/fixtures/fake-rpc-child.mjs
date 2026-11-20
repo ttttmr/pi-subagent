@@ -33,6 +33,17 @@ function handle(command) {
     case "dialog": dialogs.set(command.dialogId, command); write({ type: "extension_ui_request", id: command.dialogId, method: "select", title: "pick", options: ["a"] }); break;
     case "extension_ui_response": { const origin = dialogs.get(command.id); if (origin) respond(origin, { cancelled: command.cancelled === true }); break; }
     case "exit": write({ type: "last_words" }); process.stdout.write("", () => process.exit(command.code ?? 0)); break;
+    // Answers after a delay, so the response can outlive the generation that sent the request.
+    case "delayed": setTimeout(() => respond(command, { delayed: true }), command.ms); break;
+    // Stop reading stdin for a while (a busy child), optionally emitting ticks meanwhile.
+    case "stall_stdin": {
+      respond(command);
+      process.stdin.pause();
+      let n = 0;
+      const timer = command.ticks ? setInterval(() => { write({ type: "tick", n: n++ }); if (n === command.ticks) clearInterval(timer); }, command.everyMs ?? 10) : undefined;
+      setTimeout(() => process.stdin.resume(), command.ms);
+      break;
+    }
     case "ignore_sigterm": process.on("SIGTERM", () => { write({ type: "sigterm_ignored" }); }); respond(command); break;
     default: write({ type: "response", command: command.type, success: false, id: command.id, error: "unknown command" });
   }

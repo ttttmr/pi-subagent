@@ -1,6 +1,8 @@
 import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentRuntimeHandoff } from "../core/types.ts";
+import type { BoxHandoff } from "../core/message-box.ts";
+import type { RpcHandoffRecord } from "../rpc/client.ts";
 import { getProcessIdentity } from "../lifecycle/process-identity.ts";
 
 /**
@@ -18,6 +20,8 @@ export interface RootReloadHandoff {
   bridgePath: string;
   createdAt: string;
   agents: AgentRuntimeHandoff[];
+  /** The root session's own inbox items not yet committed to its session (pending, paused or unconfirmed). */
+  rootInbox?: BoxHandoff;
   /** Primitive timer id of the fallback, so a later generation can cancel it without old objects. */
   fallbackTimer?: number;
 }
@@ -55,12 +59,32 @@ export function takeReloadHandoff(rootSessionId: string): RootReloadHandoff | un
   return entry;
 }
 
-/** End children nobody will adopt: SIGTERM only the process whose start identity still matches. */
+/**
+ * End children nobody will adopt: SIGTERM only the process whose start identity still matches, then
+ * remove its FIFOs. Each child is handled on its own, so one failure cannot stop the rest. A child that
+ * ignores SIGTERM still exits on its own: with no parent generation listening, its bridge reconnect
+ * grace runs out and it treats the parent as lost.
+ */
 export function terminateHandedOffChildren(agents: readonly AgentRuntimeHandoff[]): void {
   for (const agent of agents) {
-    const { pid, processIdentity, fifoIn, fifoOut } = agent.rpc;
-    if (getProcessIdentity(pid) === processIdentity) { try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ } }
-    for (const path of [fifoIn, fifoOut]) rmSync(path, { force: true });
+    try { signalByIdentity(agent.rpc, "SIGTERM"); } catch { /* reported by the child's own exit path */ }
+    for (const path of [agent.rpc.fifoIn, agent.rpc.fifoOut]) { try { rmSync(path, { force: true }); } catch { /* keep going */ } }
+  }
+}
+
+function signalByIdentity(record: Pick<RpcHandoffRecord, "pid" | "processIdentity">, signal: NodeJS.Signals): boolean {
+  if (getProcessIdentity(record.pid) !== record.processIdentity) return false;
+  try { process.kill(record.pid, signal); return true; } catch { return false; }
+}
+
+/** SIGTERM by identity and wait for the exit; resolves true only when that process is confirmed gone. */
+export async function terminateAndConfirm(record: Pick<RpcHandoffRecord, "pid" | "processIdentity">, timeoutMs: number): Promise<boolean> {
+  signalByIdentity(record, "SIGTERM");
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (getProcessIdentity(record.pid) !== record.processIdentity) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
 
@@ -71,6 +95,6 @@ export function removeStaleFifos(dir: string, keep: readonly AgentRuntimeHandoff
   try { names = readdirSync(dir); } catch { return; }
   for (const name of names) {
     const path = join(dir, name);
-    if ((name.endsWith(".rpc-in") || name.endsWith(".rpc-out")) && !kept.has(path)) rmSync(path, { force: true });
+    if ((name.endsWith(".rpc-in") || name.endsWith(".rpc-out")) && !kept.has(path)) { try { rmSync(path, { force: true }); } catch { /* keep going */ } }
   }
 }

@@ -13,6 +13,9 @@ export class StateError extends Error {
   }
 }
 
+/** What a reload of the same root carried over alive; see the StateCore constructor. */
+export interface LiveRestore { agentIds?: ReadonlySet<string>; messageIds?: ReadonlySet<string> }
+
 export interface QueryOptions { limit?: number; page?: number; order?: "newest" | "oldest" }
 export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
 
@@ -223,14 +226,16 @@ export class StateCore {
   private diagnostics: RestoreDiagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
 
   /**
-   * `liveAgentIds` names children whose processes were handed over by a reload of this same root: they
-   * keep their open state and activity, and messages awaiting their read stay accepted.
+   * `live` comes from a reload of this same root: `agentIds` are children whose processes were handed over
+   * (they keep their open state and activity, and messages awaiting their read stay accepted);
+   * `messageIds` are messages still in a handed-over inbox, which stay accepted too.
    */
-  constructor(private readonly port: NativeStatePort, private readonly ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, liveAgentIds?: ReadonlySet<string>) { this.restore(liveAgentIds); }
+  constructor(private readonly port: NativeStatePort, private readonly ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, live?: LiveRestore) { this.restore(live); }
 
   nativeEntries() { return this.port.readEntries(); }
 
-  restore(liveAgentIds?: ReadonlySet<string>): RestoreDiagnostics {
+  restore(live?: LiveRestore): RestoreDiagnostics {
+    const liveAgentIds = live?.agentIds;
     this.agents.clear(); this.messages.clear(); this.publicText.clear(); this.sequence = 0;
     this.diagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
     const seenSequences = new Set<number>();
@@ -285,7 +290,7 @@ export class StateCore {
       agent.activitySince = undefined;
       agent.currentTool = undefined;
     }
-    for (const message of this.messages.values()) if (message.status === "accepted" && !kept.has(message.toAgentId)) message.status = "unknown";
+    for (const message of this.messages.values()) if (message.status === "accepted" && !kept.has(message.toAgentId) && !live?.messageIds?.has(message.messageId)) message.status = "unknown";
     this.notifyObservers();
     return { ...this.diagnostics };
   }

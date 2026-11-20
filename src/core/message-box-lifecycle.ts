@@ -1,17 +1,33 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { MessageBox } from "./message-box.ts";
+import type { BoxHandoff, MessageBox } from "./message-box.ts";
+
+/** Confirm every unconfirmed envelope already on the active branch, the commit oracle. */
+export function reconcileMessageBox(box: MessageBox | undefined, ctx: Pick<ExtensionContext, "sessionManager">): void {
+  if (!box?.hasUnconfirmed) return;
+  // Context-only appends emit public session events, not extension message_end.
+  // The active branch is the commit oracle, including a finally-flush after abort.
+  for (const entry of ctx.sessionManager.getBranch()) {
+    if (entry.type === "custom_message") box.confirmConsumed(entry);
+  }
+}
+
+/** Process-memory handoff of one session's uncommitted inbox across its own reload (plain data). */
+const BOX_HANDOFF_KEY = Symbol.for("pi-subagents.message-box-handoff");
+export function depositMessageBoxHandoff(owner: string, handoff: BoxHandoff): void {
+  if (!handoff.items.length) return;
+  const holder = globalThis as unknown as Record<symbol, Record<string, BoxHandoff> | undefined>;
+  (holder[BOX_HANDOFF_KEY] ??= {})[owner] = JSON.parse(JSON.stringify(handoff)) as BoxHandoff;
+}
+export function takeMessageBoxHandoff(owner: string): BoxHandoff | undefined {
+  const store = (globalThis as unknown as Record<symbol, Record<string, BoxHandoff> | undefined>)[BOX_HANDOFF_KEY];
+  const handoff = store?.[owner];
+  if (store) delete store[owner];
+  return handoff;
+}
 
 /** Bind queue delivery to Pi's safe boundaries; both root and child sessions use this path. */
 export function registerMessageBoxLifecycle(pi: ExtensionAPI, currentBox: () => MessageBox | undefined): void {
-  const reconcile = (ctx: ExtensionContext): void => {
-    const box = currentBox();
-    if (!box?.hasUnconfirmed) return;
-    // Context-only appends emit public session events, not extension message_end.
-    // The active branch is the commit oracle, including a finally-flush after abort.
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type === "custom_message") box.confirmConsumed(entry);
-    }
-  };
+  const reconcile = (ctx: ExtensionContext): void => reconcileMessageBox(currentBox(), ctx);
 
   pi.on("before_agent_start", (event, ctx) => {
     reconcile(ctx);

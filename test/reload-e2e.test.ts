@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { RpcClient } from "../src/rpc/client.ts";
 import { ensureChildSessionFile } from "../src/native/child-session.ts";
+import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
 
 const PI = process.env.PI_SUBAGENT_PI_COMMAND ?? "pi";
 const MODEL = "openai-codex/gpt-5.6-luna";
@@ -25,14 +26,16 @@ async function eventually<T>(read: () => T | undefined, timeoutMs = 15_000): Pro
 /** Marker lines are `pid reason timestamp`; comparisons use `pid reason`. */
 const lines = (file: string) => existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split(" ").slice(0, 2).join(" ")) : [];
 const markerTime = (file: string, entry: string) => Number(readFileSync(file, "utf8").trim().split("\n").find((line) => line.startsWith(`${entry} `))?.split(" ")[2]);
-const bridgeDir = join(tmpdir(), "pi-subagent");
-const fifos = () => existsSync(bridgeDir) ? readdirSync(bridgeDir, { recursive: true }).map(String).filter((name) => name.endsWith(".rpc-in") || name.endsWith(".rpc-out")) : [];
+/** FIFOs under one test's private TMPDIR: nothing another session does can show up here. */
+const fifosIn = (tmp: string) => { const dir = join(tmp, "pi-subagent"); return existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((name) => name.endsWith(".rpc-in") || name.endsWith(".rpc-out")).sort() : []; };
 
 type AgentView = { state: string; activity?: string; thinkingLevel?: string; lastObservation?: { pid?: number }; lastRuntimeFault?: unknown };
 
 /** A real root Pi in RPC mode, driven by test-only commands; children get a marker extension via a pi wrapper. */
 async function startRoot(extraEnv: Record<string, string> = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-subagent-reload-e2e-"));
+  // A private TMPDIR for the root and its children (short: socket paths are limited to 104 bytes on macOS).
+  const tmp = realpathSync(mkdtempSync("/tmp/pse-"));
   const marker = join(cwd, "child-starts.log");
   const wrapper = join(cwd, "pi-child.sh");
   writeFileSync(wrapper, `#!/bin/sh\nexec ${JSON.stringify(PI)} "$@" --extension ${JSON.stringify(new URL("./fixtures/reload-child-marker.ts", import.meta.url).pathname)}\n`);
@@ -43,7 +46,7 @@ async function startRoot(extraEnv: Record<string, string> = {}) {
   const root = RpcClient.spawn({
     command: PI, cwd, timeoutMs: 60_000,
     args: ["--mode", "rpc", "--model", MODEL, "--thinking", "high", "--session", sessionFile, "--no-extensions", "--extension", new URL("./fixtures/reload-root-extension.ts", import.meta.url).pathname],
-    env: { ...process.env, PI_SUBAGENT_PI_COMMAND: wrapper, PI_SUBAGENT_PEERS: "0", RELOAD_TEST_MARKER_FILE: marker, ...extraEnv },
+    env: { ...process.env, TMPDIR: tmp, PI_SUBAGENT_PI_COMMAND: wrapper, PI_SUBAGENT_PEERS: "0", RELOAD_TEST_MARKER_FILE: marker, ...extraEnv },
   });
   const tool = async (name: string, params: unknown = {}) => {
     const response = await root.request({ type: "prompt", message: `/fx_tool ${name} ${JSON.stringify(params)}` });
@@ -58,25 +61,32 @@ async function startRoot(extraEnv: Record<string, string> = {}) {
     assert.equal(response.success, true, JSON.stringify(response));
   };
   assert.equal((await root.request({ type: "get_state" })).success, true);
-  const pids: number[] = [];
+  /** Children with their start identity, so cleanup can never signal a reused PID. */
+  const children: Array<{ pid: number; identity: string }> = [];
+  const track = (pid: number) => { children.push({ pid, identity: getProcessIdentity(pid)! }); return pid; };
   const stop = async () => {
     const exit = await root.close(10_000);
-    assert.equal(exit.code, 0, `root exit ${JSON.stringify(exit)}`);
-    for (const pid of pids) await eventually(() => alive(pid) ? undefined : true, 10_000).catch(() => { process.kill(pid, "SIGKILL"); assert.fail(`child ${pid} outlived the root quit`); });
-    await rm(cwd, { recursive: true, force: true });
+    try {
+      assert.equal(exit.code, 0, `root exit ${JSON.stringify(exit)}`);
+      for (const child of children) {
+        const gone = await eventually(() => getProcessIdentity(child.pid) === child.identity ? undefined : true, 10_000).catch(() => false);
+        if (!gone) { if (getProcessIdentity(child.pid) === child.identity) process.kill(child.pid, "SIGKILL"); assert.fail(`child ${child.pid} outlived the root quit`); }
+      }
+      assert.deepEqual(fifosIn(tmp), [], "no FIFO survives a quit");
+    } finally { await rm(cwd, { recursive: true, force: true }); await rm(tmp, { recursive: true, force: true }); }
   };
-  return { cwd, marker, root, tool, status, reload, pids, stop };
+  return { cwd, tmp, marker, root, tool, status, reload, track, stop };
 }
 
 test("root reload keeps child processes, reattaches them and propagates the reload", { timeout: 120_000 }, async () => {
-  const { cwd, marker, root, tool, status, reload, pids, stop } = await startRoot();
+  const { cwd, tmp, marker, root, tool, status, reload, track, stop } = await startRoot();
   try {
     const a = (await tool("agent_create", { name: "Reload A" })).agent.agentId as string;
     const b = (await tool("agent_create", { name: "Reload B" })).agent.agentId as string;
-    const pidA: number = (await status(a)).lastObservation!.pid!, pidB: number = (await status(b)).lastObservation!.pid!;
-    pids.push(pidA, pidB);
+    const pidA = track((await status(a)).lastObservation!.pid!), pidB = track((await status(b)).lastObservation!.pid!);
     assert.deepEqual(lines(marker).sort(), [`${pidA} startup`, `${pidB} startup`].sort());
-    const fifosBefore = fifos();
+    const fifosBefore = fifosIn(tmp);
+    assert.equal(fifosBefore.length, 4);
 
     await reload();
     assert.deepEqual(lines(join(cwd, "root-starts.log")), [`${root.pid} startup`, `${root.pid} reload`]);
@@ -89,7 +99,7 @@ test("root reload keeps child processes, reattaches them and propagates the relo
       assert.equal(current.lastObservation?.pid, pid, "the same process continues");
       assert.equal(current.lastRuntimeFault, undefined, JSON.stringify(current.lastRuntimeFault));
     }
-    for (const name of fifosBefore) assert.ok(fifos().includes(name), `FIFO ${name} is kept`);
+    assert.deepEqual(fifosIn(tmp), fifosBefore, "the same FIFOs are kept");
     // The new generation controls the child over the reattached FIFO and the reconnected bridge.
     await tool("agent_config", { agentId: a, thinking: "low" });
     assert.equal((await status(a)).thinkingLevel, "low");
@@ -131,11 +141,10 @@ function slowModel(chunkDelayMs: number, chunks: string[]) {
 test("a child mid-turn keeps its turn across the root reload and reloads after it settles", { timeout: 120_000 }, async () => {
   const model = slowModel(300, ["The ", "turn ", "survives ", "the ", "reload."]);
   const url = await model.listen();
-  const { marker, tool, status, reload, pids, stop } = await startRoot({ RELOAD_TEST_LLM_URL: url });
+  const { marker, tool, status, reload, track, stop } = await startRoot({ RELOAD_TEST_LLM_URL: url });
   try {
     const c = (await tool("agent_create", { name: "Busy C", model: "reloadtest/slow" })).agent.agentId as string;
-    const pid: number = (await status(c)).lastObservation!.pid!;
-    pids.push(pid);
+    const pid = track((await status(c)).lastObservation!.pid!);
     await tool("agent_send", { agentId: c, text: "Say something." });
     await eventually(() => model.state.started === 1 ? true : undefined);
     assert.notEqual((await status(c)).activity, "idle");
@@ -154,4 +163,30 @@ test("a child mid-turn keeps its turn across the root reload and reloads after i
     const history = await tool("agent_read", { agentId: c, types: ["assistant"], limit: 5 });
     assert.match(JSON.stringify(history), /The turn survives the reload\./);
   } finally { await stop(); model.server.close(); }
+});
+
+test("back-to-back root reloads hand each child over once per generation and keep it controllable", { timeout: 120_000 }, async () => {
+  const { tmp, marker, root, tool, status, reload, track, stop } = await startRoot();
+  try {
+    const ids = [(await tool("agent_create", { name: "Twice A" })).agent.agentId as string, (await tool("agent_create", { name: "Twice B" })).agent.agentId as string];
+    const pids = await Promise.all(ids.map(async (id) => track((await status(id)).lastObservation!.pid!)));
+    const fifosBefore = fifosIn(tmp);
+    // The second reload starts while the children are still answering the first one's reload request.
+    await reload();
+    await reload();
+    await reload();
+    await eventually(() => pids.every((pid) => lines(marker).includes(`${pid} reload`)) ? true : undefined);
+    await sleep(500); // let any in-flight child reload settle
+    for (const [index, id] of ids.entries()) {
+      const current = await status(id);
+      assert.equal(current.state, "open", id);
+      assert.equal(current.lastObservation?.pid, pids[index], "the same process continues");
+      assert.equal(current.lastRuntimeFault, undefined, JSON.stringify(current.lastRuntimeFault));
+      assert.equal(lines(marker).filter((line) => line === `${pids[index]} startup`).length, 1, "never restarted");
+    }
+    assert.deepEqual(fifosIn(tmp), fifosBefore);
+    await tool("agent_config", { agentId: ids[0], thinking: "low" });
+    assert.equal((await status(ids[0]!)).thinkingLevel, "low");
+    assert.equal(root.exited, false);
+  } finally { await stop(); }
 });

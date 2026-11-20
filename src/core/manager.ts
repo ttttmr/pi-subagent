@@ -1,5 +1,5 @@
 import { randomIds, systemClock } from "./ids.ts";
-import { StateCore, StateError } from "./state.ts";
+import { StateCore, StateError, type LiveRestore } from "./state.ts";
 import { MessageDeadlineWatchdog, systemDeadlineScheduler, type DeadlineScheduler } from "./watchdog.ts";
 import type {
   AgentConfigureInput, AgentCreateInput, AgentRecord, AgentRuntime, Clock, IdFactory, MessageRecord,
@@ -44,8 +44,8 @@ export class AgentManager {
   private recordLifecycleFailure(error: unknown): void {
     this.lifecycleFailure ??= new StateError("LIFECYCLE_PERSISTENCE_FAILED", String(error));
   }
-  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler, options: { liveAgentIds?: ReadonlySet<string> } = {}) {
-    this.state = new StateCore(port, ids, clock, options.liveAgentIds);
+  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler, options: { live?: LiveRestore } = {}) {
+    this.state = new StateCore(port, ids, clock, options.live);
     this.deadlines = new MessageDeadlineWatchdog(scheduler, (messageId) => this.onReplyDue(messageId));
   }
   registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord { return this.state.registerRoot(input); }
@@ -797,21 +797,38 @@ export class AgentManager {
   }
 
   /**
-   * Re-register a child adopted from the previous code generation; its record is already open. When
-   * attaching fails the process is closed and the Agent stopped, so it restarts with new code on its next wake.
+   * Re-register a child adopted from the previous code generation; its record is already open. Runs as an
+   * agent operation, so a reload or close that starts meanwhile sees the Agent as changing state (handoff
+   * refuses, close waits) and two generations never own the process at once. `attach` must subscribe
+   * synchronously; it runs within the same microtask turn as this call. When attaching fails the runtime
+   * closes the process: a confirmed exit stops the Agent (it restarts with new code on its next wake), an
+   * unconfirmed one leaves it unknown. `abandon` ends the process when no runtime could even be created.
    */
-  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>): Promise<AgentRuntime> {
-    const agent = this.requireAgent(agentId);
-    if (agent.state !== "open") throw new StateError("HANDOFF_UNAVAILABLE", `${agentId} is not open`);
-    const runtime = this.runtimeFactory.create(agent);
-    this.setRuntime(agentId, runtime);
-    try { await attach(runtime, agent); return runtime; }
-    catch (error) {
-      try { await runtime.close(this.requireAgent(agentId)); } catch { /* the stop below still records the loss */ }
-      if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
-      if (this.requireAgent(agentId).state === "open") this.stop(agentId, "unknown");
-      throw error;
-    }
+  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>, abandon: () => void): Promise<AgentRuntime> {
+    return this.withAgentOperation(agentId, async () => {
+      let runtime: AgentRuntime;
+      try {
+        const agent = this.requireAgent(agentId);
+        if (agent.state !== "open") throw new StateError("HANDOFF_UNAVAILABLE", `${agentId} is not open`);
+        runtime = this.runtimeFactory.create(agent);
+        this.setRuntime(agentId, runtime);
+      } catch (error) {
+        abandon();
+        if (this.state.getAgent(agentId)?.state === "open") this.stop(agentId, "unknown");
+        throw error;
+      }
+      try { await attach(runtime, this.requireAgent(agentId)); return runtime; }
+      catch (error) {
+        let exited = false;
+        try { exited = (await runtime.close(this.requireAgent(agentId))).exited; } catch { /* unconfirmed */ }
+        if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
+        if (this.requireAgent(agentId).state === "open") {
+          if (exited) this.stop(agentId, "unknown");
+          else this.state.markCloseUnconfirmed(agentId);
+        }
+        throw error;
+      }
+    });
   }
 
   private descendantsOf(agentId: string): AgentRecord[] {

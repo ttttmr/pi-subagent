@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { sendToolResult } from "./core/send-summary.ts";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox } from "./core/message-box.ts";
-import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
+import { depositMessageBoxHandoff, reconcileMessageBox, registerMessageBoxLifecycle, takeMessageBoxHandoff } from "./core/message-box-lifecycle.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
@@ -73,8 +73,10 @@ export default function childExtension(pi: ExtensionAPI): void {
 
   /**
    * Reload requested by the root after its own reload. Waits for this session to go idle, asks the root
-   * to hold frames for this Agent, then reloads; the next generation reconnects with the same credentials.
-   * Failures surface to the root as a prefixed notify, which it records as a runtime fault.
+   * to hold frames for this Agent (after its ack nothing new arrives), waits for idle again, hands the
+   * inbox's uncommitted items to the next generation as plain data, then reloads; the next generation
+   * reconnects with the same credentials and takes the items back. Failures surface to the root as a
+   * prefixed notify, which it records as a runtime fault.
    */
   let reloadInFlight = false;
   const reloadSelf = async (ctx: ExtensionCommandContext): Promise<void> => {
@@ -83,14 +85,28 @@ export default function childExtension(pi: ExtensionAPI): void {
     const fail = (reason: unknown) => ctx.ui.notify(`${CHILD_RELOAD_FAILED_PREFIX} ${reason instanceof Error ? reason.message : String(reason)}`, "error");
     try {
       await ctx.waitForIdle();
+      // The request follows a root reload; the root may even reload again meanwhile. Retry the handshake
+      // while the link is merely reconnecting.
+      let acknowledged = false;
+      for (let attempt = 0; attempt < 5 && !acknowledged && !shuttingDown; attempt++) {
+        if (!(await bridge?.waitUntilConnected())) break;
+        acknowledged = (await bridge?.beginSelfReload()) ?? false;
+      }
       if (shuttingDown) return;
-      // The request follows a root reload, which this child may not have reconnected from yet.
-      if (!(await bridge?.waitUntilConnected()) || !(await bridge?.beginSelfReload())) { fail("parent did not acknowledge the reload"); return; }
+      if (!acknowledged) { fail("parent did not acknowledge the reload"); return; }
       // Frames that arrived before the ack may have started a turn; nothing new arrives after it.
       for (let attempt = 1; ; attempt++) {
         await ctx.waitForIdle();
+        const current = box;
+        reconcileMessageBox(current, ctx);
+        const inbox = current?.takeForHandoff();
+        if (inbox) depositMessageBoxHandoff(agentId, inbox);
         try { await ctx.reload(); return; }
         catch (error) {
+          // Not reloaded: this generation keeps its inbox.
+          const restored = takeMessageBoxHandoff(agentId);
+          box = createBox(ctx);
+          if (restored) box.restore(restored);
           if (attempt < 5 && !shuttingDown && /Wait for/.test(String(error))) continue;
           bridge?.cancelSelfReload();
           fail(error);
@@ -99,13 +115,22 @@ export default function childExtension(pi: ExtensionAPI): void {
       }
     } finally { reloadInFlight = false; }
   };
+  const createBox = (ctx: ExtensionContext): MessageBox => new MessageBox((payload, options) => pi.sendMessage(payload, options), {
+    isIdle: () => ctx.isIdle(),
+    onConsumed: (payload) => {
+      for (const messageId of agentDeliveryMessageIds(payload)) bridge?.send({
+        type: "delivered", messageId, agentId,
+        sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString(),
+      });
+    },
+  });
   pi.registerCommand(CHILD_RELOAD_COMMAND, {
     description: "Reload this subagent's extensions and resources (sent by the parent after it reloads)",
     // The RPC prompt that carries this command returns at once; the reload waits for the turn to end.
     handler: async (_args, ctx) => { void reloadSelf(ctx); },
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     if (pi.getSessionName() !== childSessionName(name)) pi.setSessionName(childSessionName(name));
     const parentLost = () => {
       if (shuttingDown) return;
@@ -119,15 +144,9 @@ export default function childExtension(pi: ExtensionAPI): void {
       ctx.shutdown();
     };
     box?.dispose();
-    box = new MessageBox((payload, options) => pi.sendMessage(payload, options), {
-      isIdle: () => ctx.isIdle(),
-      onConsumed: (payload) => {
-        for (const messageId of agentDeliveryMessageIds(payload)) bridge?.send({
-          type: "delivered", messageId, agentId,
-          sessionFile: ctx.sessionManager.getSessionFile(), observedAt: new Date().toISOString(),
-        });
-      },
-    });
+    box = createBox(ctx);
+    // After this session's own reload: the previous generation's uncommitted inbox, as plain data.
+    const inbox = event.reason === "reload" ? takeMessageBoxHandoff(agentId) : undefined;
     watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
     watchdog.start();
     // An announced parent reload keeps this process: reconnect while the parent process is still alive.
@@ -205,7 +224,10 @@ export default function childExtension(pi: ExtensionAPI): void {
         } catch { /* best-effort */ }
       }
     });
-    await bridge.connect();
+    // After a self-reload the parent may be reloading as well, so a missing socket is retried while it
+    // lives; a final failure fires parentLost, never a child left running without its parent link.
+    await bridge.connect(undefined, { retry: event.reason === "reload" });
+    if (inbox) box.restore(inbox);
   });
 
   pi.registerTool({
