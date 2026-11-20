@@ -21,6 +21,8 @@ function handle(command) {
   switch (command.type) {
     case "echo": respond(command, { length: typeof command.text === "string" ? command.text.length : 0, pid: process.pid }); break;
     // Events produced later, possibly while no generation is reading stdout.
+    // What NativeProcessRuntime checks when it attaches.
+    case "get_state": respond(command, { sessionFile: process.env.FAKE_SESSION_FILE, sessionName: process.env.FAKE_SESSION_NAME }); break;
     case "ticks": {
       respond(command);
       let n = 0;

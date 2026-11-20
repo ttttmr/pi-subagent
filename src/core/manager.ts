@@ -93,8 +93,14 @@ export class AgentManager {
 
   async create(input: AgentCreateInput): Promise<{ agent: AgentRecord; observation: RuntimeObservation }> {
     this.assertHealthy();
+    if (this.shuttingDown) throw new StateError("ROOT_SHUTTING_DOWN", "the tree is stopping");
     const agent = this.state.createAgent(input);
-    await this.wakeChain(agent.agentId);
+    try { await this.wakeChain(agent.agentId); }
+    catch (error) {
+      // A shutdown that began meanwhile stopped an ancestor first: the new child never started.
+      if (this.shuttingDown && this.state.getAgent(agent.agentId)?.state === "starting" && !this.runtimes.has(agent.agentId)) this.state.markStopped(agent.agentId, "parent_exit");
+      throw error;
+    }
     return { agent: this.requireAgent(agent.agentId), observation: this.requireAgent(agent.agentId).lastObservation! };
   }
 
@@ -787,7 +793,9 @@ export class AgentManager {
     this.shuttingDown = true;
     for (let pass = 0; pass < 5; pass++) {
       await this.stopDescendants(rootId);
-      await Promise.allSettled([...this.starts.values()]);
+      // Closes, adoptions and starts already running finish (each is bounded by its runtime's timeouts)
+      // before the walk is judged: a close in progress has not confirmed anything yet.
+      await Promise.allSettled([...this.starts.values(), ...this.agentOperations.values()]);
       const running = this.descendantsOf(rootId).some((agent) => ["open", "starting", "closing"].includes(agent.state) && this.runtimes.has(agent.agentId));
       if (!running) return;
     }
@@ -888,7 +896,23 @@ export class AgentManager {
     const state = this.state.getAgent(agentId)?.state;
     if (!state || state === "closing") return;
     if (exited) { if (state === "open" || state === "unknown" || state === "starting") this.stop(agentId, "unknown"); }
-    else if (state !== "unknown") this.state.markCloseUnconfirmed(agentId);
+    // Written even when already unknown in memory (a ledger restore): the native record must say so too.
+    else this.state.markCloseUnconfirmed(agentId);
+  }
+
+  /**
+   * Processes this generation still owns without proof of exit (unknown Agents with a registered owner), for
+   * the pending-exit ledger the next owner of the tree takes over.
+   */
+  unresolvedExits(rootId: string): Array<{ agentId: string; pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string }> {
+    const result: Array<{ agentId: string; pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string }> = [];
+    for (const agent of this.descendantsOf(rootId)) {
+      // Healthy (open) children are owned and die with this root; only unconfirmed exits are pending.
+      if (agent.state !== "unknown" && agent.state !== "closing") continue;
+      const record = this.runtimes.get(agent.agentId)?.pendingExit?.();
+      if (record) result.push({ agentId: agent.agentId, ...record });
+    }
+    return result;
   }
 
   private descendantsOf(agentId: string): AgentRecord[] {

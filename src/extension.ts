@@ -24,6 +24,8 @@ import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
 import { depositReloadHandoff, HandedProcessOwner, removeStaleFifos, retainReloadHandoff, takeReloadHandoff, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
 import { checkPrivateDirectory, ensurePrivateDirectory } from "./lifecycle/private-dir.ts";
+import { pendingExitPath, readPendingExits, writePendingExits, type PendingExitRecord } from "./native/pending-exit.ts";
+import { isProcessGone } from "./lifecycle/process-identity.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
@@ -36,6 +38,14 @@ import { reconcileMessageBox, registerMessageBoxLifecycle } from "./core/message
 import { piRuntimeActivity } from "./core/runtime-activity.ts";
 import { sendToolResult } from "./core/send-summary.ts";
 import { AgentCreateParameters, AgentPeersParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+
+/** Startup's view of children handed over by this root's previous generation. */
+interface StartupHandoff {
+  value?: RootReloadHandoff;
+  /** Established by an early return: not a writable root, so nothing could record these children. */
+  notWritable?: boolean;
+  ownerLock?: { path: string; connectionId: string };
+}
 
 /** A reload waits this long for in-flight bridge requests (a send may wait for its read confirmation). */
 const RELOAD_DRAIN_TIMEOUT_MS = READ_CONFIRM_TIMEOUT_MS + 3_000;
@@ -207,6 +217,8 @@ export default function rootExtension(pi: ExtensionAPI): void {
   process.on("exit", releaseOwnerOnExit);
   /** This tree's private FIFO directory, removed when the tree shuts down without a reload handoff. */
   let treeFifoDir: string | undefined;
+  /** This tree's pending-exit ledger, set while a writable root owns the tree. */
+  let treeLedgerPath: string | undefined;
   /** Bridge requests still being handled; a reload lets them finish before the bridge closes. */
   const inflightBridge = new Set<Promise<void>>();
   const requireRuntime = (readOnly = false) => {
@@ -237,8 +249,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const known = current.state.getMessages().find((message) => message.peer?.agentId === agentId)?.peer;
     return known ? { agentId: known.agentId, rootSessionId: known.rootSessionId, ...(known.name ? { name: known.name } : {}), ...(known.cwd ? { cwd: known.cwd } : {}) } : undefined;
   }
-  /** `suspend: false` only after a reload handed every live child to the next generation. */
-  const shutdown = async (options: { suspend: boolean } = { suspend: true }) => {
+  /**
+   * `suspend: false` only after a reload handed every live child to the next generation, or when a startup
+   * that failed with children in hand rolls back (then `keepOwner` leaves the marker for the retained deposit).
+   */
+  const shutdown = async (options: { suspend: boolean; keepOwner?: boolean } = { suspend: true }) => {
     process.off("exit", releaseOwnerOnExit);
     agentTui.dispose();
     agentStatus.dispose();
@@ -246,6 +261,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
     // Refuse new peer messages first so nothing is accepted after the unread ones are dropped.
     peerAccepting = false;
     if (options.suspend && !readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.shutdownTree(rootAgentId); } catch (error) { cleanupError = error; }
+    // What this generation still owns without proof of exit goes to the ledger for the tree's next owner.
+    if (options.suspend && !readOnlyFork && manager && treeLedgerPath && rootAgentId) {
+      try { writePendingExits(treeLedgerPath, manager.unresolvedExits(rootAgentId)); } catch (error) { cleanupError ??= error; }
+    }
+    treeLedgerPath = undefined;
     // Exited children already removed their FIFOs; this drops the directory (and any a wedged child left).
     // Only FIFOs this user owns in a directory that is still private; the directory itself only when empty.
     if (options.suspend && treeFifoDir) {
@@ -256,7 +276,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     // Tell peers about messages that will never be read, within a short bound, before the socket closes.
     try { await manager?.flushPeerReceipts(1_000); } catch { /* best-effort */ }
     try { await bridge?.close(); }
-    finally { owner?.release(); manager?.dispose(); bridge = undefined; owner = undefined; manager = undefined; context = undefined; rootRuntime = undefined; profileCatalog = undefined; peerDirectory = undefined; peerResolver = undefined; peerUnavailable = undefined; }
+    finally { if (!options.keepOwner) owner?.release(); manager?.dispose(); bridge = undefined; owner = undefined; manager = undefined; context = undefined; rootRuntime = undefined; profileCatalog = undefined; peerDirectory = undefined; peerResolver = undefined; peerUnavailable = undefined; }
     if (cleanupError) throw cleanupError;
   };
   /** Answers `peer_info` and delegates the rest to the manager. Silent (undefined) when peers are off. */
@@ -368,19 +388,23 @@ export default function rootExtension(pi: ExtensionAPI): void {
     // startup ends — any early return or exception — is ended here, by process identity.
     // A writable root whose startup fails with them in hand keeps them (retained) for its next start, so a
     // live child is never recorded stopped on the strength of one blind SIGTERM.
-    const handed: { value?: RootReloadHandoff; writableRoot?: boolean } = { value: takeReloadHandoff(ctx.sessionManager.getSessionId(), event.reason) };
+    // "Not a writable root" must be established (an early return), never assumed from a failure: a startup
+    // that fails before it can tell keeps the children too.
+    const handed: StartupHandoff = { value: takeReloadHandoff(ctx.sessionManager.getSessionId(), event.reason) };
     let failed = false;
     try { await startSession(event, ctx, handed); }
     catch (error) { failed = true; throw error; }
     finally {
       if (handed.value) {
-        if (failed && handed.writableRoot) retainReloadHandoff(handed.value);
+        let sessionFile: string | undefined;
+        try { sessionFile = ctx.sessionManager.getSessionFile(); } catch { /* treated as not writable */ }
+        if (failed && !handed.notWritable && sessionFile) retainReloadHandoff(handed.value, { ...(handed.ownerLock ? { ownerLock: handed.ownerLock } : {}), pendingPath: pendingExitPath(sessionFile) });
         else terminateHandedOffChildren(handed.value.agents);
         handed.value = undefined;
       }
     }
   });
-  const startSession = async (event: { reason: string }, ctx: ExtensionContext, handed: { value?: RootReloadHandoff; writableRoot?: boolean }): Promise<void> => {
+  const startSession = async (event: { reason: string }, ctx: ExtensionContext, handed: StartupHandoff): Promise<void> => {
     startupError = undefined;
     context = ctx;
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
@@ -393,19 +417,24 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
       startupError = new Error("PI_SUBAGENT_CHILD_SESSION_OPENED: this is a subagent session; resume the root session to coordinate agents");
       ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
-      attachAgentUi(ctx, undefined, "", false); return;
+      handed.notWritable = true; attachAgentUi(ctx, undefined, "", false); return;
     }
     if (readOnlyFork) {
+      handed.notWritable = true;
       manager = new AgentManager(new ExtensionStatePort(pi, sessionView, treeRootSessionId), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       attachAgentUi(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
-    handed.writableRoot = true;
+    if (!rootSessionFile) { handed.notWritable = true; startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
-      owner.acquire();
+      // A retained deposit kept this tree's marker on disk; take it over instead of conflicting with it.
+      const kept = handed.value?.ownerLock;
+      if (!(kept && kept.path === owner.lockPath && owner.adoptExisting(kept.connectionId))) owner.acquire();
+      handed.ownerLock = { path: owner.lockPath, connectionId: owner.heldConnectionId };
+      // Processes an earlier owner of this tree gave up without proof of exit: unknown until confirmed gone.
+      treeLedgerPath = pendingExitPath(rootSessionFile);
       const treeDir = join(tmpdir(), "pi-subagent");
       // Create and verify the shared directory before peers check it and before any FIFO work.
       // Fail closed: children send their reusable bridge credentials to a socket in this directory.
@@ -423,6 +452,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
       // memory and is restored either way.
       const attachable = fifoDir !== null;
       const children = sameTree?.agents ?? [];
+      // Entries proven gone need nothing more than a settled record; the rest are unknown until proven.
+      const ledger = readPendingExits(treeLedgerPath).filter((record) => !children.some((child) => child.agentId === record.agentId));
+      const pending = ledger.filter((record) => !isProcessGone(record.pid, record.processIdentity));
       const rootInbox = sameTree?.rootInbox;
       if (fifoDir) removeStaleFifos(fifoDir, children);
       treeFifoDir = fifoDir ?? undefined;
@@ -443,7 +475,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
         const parentIdentity = parentPid ? getProcessIdentity(parentPid) : undefined;
         if (!parentPid || !parentIdentity) throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE: direct parent must be alive before child startup");
         return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, fifoDir, parentPid, parentIdentity, ...(parent?.childSessionFile ? { parentSessionFile: parent.childSessionFile } : {}) });
-      } }, undefined, undefined, undefined, { live: { agentIds: new Set(children.map((agent) => agent.agentId)), messageIds: inboxMessageIds } });
+      } }, undefined, undefined, undefined, { live: { agentIds: new Set(children.map((agent) => agent.agentId)), messageIds: inboxMessageIds, unconfirmedAgentIds: new Set(pending.map((record) => record.agentId)) } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       // Credentials only for children this tree knows and will take over; any other handed child can never
       // reconnect (it ends on its own) and is ended below.
@@ -461,7 +493,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
       // Adoption subscribes each child's bridge frames and FIFO synchronously (within this microtask turn),
       // before the socket accepts connections, so frames a reconnecting child replays cannot go unobserved.
       let adoption: Promise<void> | undefined;
-      if (sameTree) { handed.value = undefined; adoption = adoptHandedOffChildren(sameTree, activeManager, activeBridge, attachable); }
+      // A live entry is ended and settled by evidence; a gone one still settles an unknown record.
+      const pendingEntries = ledger.filter((record) => { const state = activeManager.state.getAgent(record.agentId)?.state; return state !== undefined && (pending.includes(record) || state === "unknown"); }).map((record) => pendingEntry(record));
+      if (sameTree || pendingEntries.length) { handed.value = undefined; adoption = adoptHandedOffChildren(sameTree, activeManager, activeBridge, attachable, pendingEntries); }
       await bridge.listen();
       // Reattached and verified before startup ends, so the next reload finds every adopted child settled.
       // A child that cannot answer in time stays mid-adoption: a reload meanwhile falls back to stopping
@@ -471,7 +505,15 @@ export default function rootExtension(pi: ExtensionAPI): void {
         await Promise.race([adoption, new Promise((resolve) => { timer = setTimeout(resolve, RELOAD_ADOPT_WAIT_MS); })]);
         clearTimeout(timer);
       }
-    } catch (error) { startupError = error; await shutdown().catch(() => {}); throw error; }
+      // The ledger keeps every entry until its process is proven gone.
+      writePendingExits(treeLedgerPath, [...pending, ...activeManager.unresolvedExits(activeRoot)].filter((record) => !isProcessGone(record.pid, record.processIdentity) && activeManager.state.getAgent(record.agentId)?.state !== "open"));
+    } catch (error) {
+      startupError = error;
+      // Children still in hand were never adopted: roll back only what this startup built. No stop is
+      // recorded for them, their FIFOs stay, and the owner marker stays so they are retained, not lost.
+      await shutdown(handed.value ? { suspend: false, keepOwner: true } : undefined).catch(() => {});
+      throw error;
+    }
   };
   /**
    * How this generation takes one handed-over child: reattach it (`attachable`), or only end it. The fallback
@@ -488,14 +530,20 @@ export default function rootExtension(pi: ExtensionAPI): void {
     } } : {}),
     fallback: () => new HandedProcessOwner(item, () => activeBridge.cancelAgentConnection(item.agentId, item.connectionId)),
   });
+  /** A ledger entry: no transport, no credentials — only ended by identity, its Agent settled on the evidence. */
+  const pendingEntry = (record: PendingExitRecord): AdoptionEntry => ({
+    agentId: record.agentId,
+    fallback: () => new HandedProcessOwner({ agentId: record.agentId, connectionId: "", secret: "", rpc: { pid: record.pid, processIdentity: record.processIdentity, fifoIn: record.fifoIn ?? "", fifoOut: record.fifoOut ?? "", stdoutRemainder: "" } }, () => {}),
+  });
   /** Take over each handed child (ancestors first), then ask the reattached ones to reload once their turn ends. */
-  const adoptHandedOffChildren = async (handed: RootReloadHandoff, current: AgentManager, activeBridge: BridgeServer, attachable: boolean): Promise<void> => {
+  const adoptHandedOffChildren = async (handed: RootReloadHandoff | undefined, current: AgentManager, activeBridge: BridgeServer, attachable: boolean, pendingEntries: AdoptionEntry[] = []): Promise<void> => {
     // A child without a registry record has no Agent state to keep accountable; it is only ended.
-    const known = handed.agents.filter((item) => current.state.getAgent(item.agentId));
-    terminateHandedOffChildren(handed.agents.filter((item) => !current.state.getAgent(item.agentId)));
-    const results = await current.adoptTree(known.map((item) => handedEntry(item, current, activeBridge, { attachable })));
+    const agents = handed?.agents ?? [];
+    const known = agents.filter((item) => current.state.getAgent(item.agentId));
+    terminateHandedOffChildren(agents.filter((item) => !current.state.getAgent(item.agentId)));
+    const results = await current.adoptTree([...known.map((item) => handedEntry(item, current, activeBridge, { attachable })), ...pendingEntries]);
     // Propagation is a request the child carries out after its turn; it is not part of adoption.
-    for (const [index, result] of results.entries()) {
+    for (const [index, result] of results.slice(0, known.length).entries()) {
       const agent = current.state.getAgent(known[index]!.agentId);
       if (result.runtime?.requestReload && agent?.state === "open") void result.runtime.requestReload(agent).catch(() => { /* reported as a runtime fault */ });
     }

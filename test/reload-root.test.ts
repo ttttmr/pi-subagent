@@ -14,7 +14,7 @@ type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One real root extension generation over a scripted Pi API; generations of one session share the port. */
-function generation(dir: string, sessionId: string, port: FakeNativeStatePort, header: Record<string, unknown> | null = null) {
+function generation(dir: string, sessionId: string, port: FakeNativeStatePort, header: Record<string, unknown> | null = null, ui: Record<string, unknown> = {}, model: () => unknown = () => ({ provider: "p", id: "m" })) {
   const handlers = new Map<string, Handler[]>();
   const tools = new Map<string, { execute: (id: string, params: unknown, signal: undefined, update: undefined, ctx: ExtensionContext) => Promise<{ details?: unknown }> }>();
   const sent: Array<{ customType: string; content: string; details?: Record<string, unknown> }> = [];
@@ -27,8 +27,8 @@ function generation(dir: string, sessionId: string, port: FakeNativeStatePort, h
     sendMessage(message: (typeof sent)[number]) { sent.push(message); },
   } as unknown as ExtensionAPI;
   const ctx = {
-    cwd: dir, model: { provider: "p", id: "m" }, thinkingLevel: "high", isIdle: () => true,
-    ui: { notify() {}, setWidget() {}, setStatus() {}, custom: async () => undefined, theme: {} },
+    cwd: dir, get model() { return model(); }, thinkingLevel: "high", isIdle: () => true,
+    ui: { notify() {}, setWidget() {}, setStatus() {}, custom: async () => undefined, theme: {}, ...ui },
     abort() {}, shutdown() {},
     sessionManager: {
       getSessionId: () => sessionId, getSessionFile: () => join(dir, `${sessionId}.jsonl`), getSessionDir: () => dir, getHeader: () => header,
@@ -94,7 +94,7 @@ test("a message in the root's coalescing window survives the root's reload, stay
   } finally { await (newA ?? oldA).stop().catch(() => {}); await b.stop().catch(() => {}); }
 }));
 
-test("startup paths that do not adopt handed-over children end them by identity", async () => withTmp(async (dir) => {
+test("startup paths established not to be a writable root end handed children; an undetermined failure retains them", async () => withTmp(async (dir) => {
   for (const variant of ["child session opened directly", "session start throws"] as const) {
     const sessionId = `abandon-${Math.random().toString(36).slice(2, 10)}`;
     writeFileSync(join(dir, `${sessionId}.jsonl`), variant === "session start throws" ? "{not json\n" : "");
@@ -105,7 +105,16 @@ test("startup paths that do not adopt handed-over children end them by identity"
     depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [{ agentId: "x", connectionId: "c", secret: "s", rpc: { pid: sleeper.pid!, processIdentity: getProcessIdentity(sleeper.pid!)!, fifoIn: join(dir, "x.in"), fifoOut: join(dir, "x.out"), stdoutRemainder: "" } }] }, 60_000);
     const root = generation(dir, sessionId, port, variant === "child session opened directly" ? { parentSession: "/elsewhere.jsonl" } : null);
     await root.start("reload").catch(() => {});
-    assert.equal(await Promise.race([exited, sleep(2_000).then(() => "still running")]), "SIGTERM", variant);
+    if (variant === "child session opened directly") {
+      // Established not to be a writable root: nothing could record the child, so it is ended.
+      assert.equal(await Promise.race([exited, sleep(2_000).then(() => "still running")]), "SIGTERM", variant);
+    } else {
+      // A failure before writability is known is not proof that the child can be ended blind: it is retained.
+      assert.equal(await Promise.race([exited, sleep(300).then(() => "still running")]), "still running", variant);
+      const { takeReloadHandoff } = await import("../src/native/reload-handoff.ts");
+      assert.equal(takeReloadHandoff(sessionId, "startup")?.retained, true);
+      sleeper.kill("SIGKILL");
+    }
     await root.stop().catch(() => {});
   }
 }));
@@ -173,6 +182,12 @@ test("without a usable FIFO directory, handed children stay accountable until th
     assert.equal(state("polite"), "stopped");
     assert.equal(stubborn.exitCode === null && stubborn.signalCode === null, true, "still running");
     assert.equal(state("stubborn"), "unknown", "never wakeable while the old process may still run");
+    // Whatever the generation still owns unconfirmed at shutdown goes to the ledger for the next owner.
+    const { pendingExitPath, readPendingExits } = await import("../src/native/pending-exit.ts");
+    const ledger = pendingExitPath(join(dir, `${sessionId}.jsonl`));
+    rmSync(ledger, { force: true });
+    await root.stop();
+    assert.deepEqual(readPendingExits(ledger).map((record) => record.pid), [stubborn.pid]);
   } finally { await root.stop().catch(() => {}); for (const child of [polite, stubborn]) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
 }));
 
@@ -239,4 +254,107 @@ test("a tree shutdown removes only its own FIFOs and leaves a directory it can n
   assert.equal(existsSync(join(dir, "pi-subagent", `${other}.fifo`)), true);
   await second.stop();
   assert.equal(existsSync(join(dir, "pi-subagent", `${other}.fifo`)), false);
+}));
+
+/** A real FIFO-backed fake Pi child, detached so a test can hand it to a root as a reload would. */
+async function fifoChild(dir: string, sessionId: string, agentId: string) {
+  const { RpcClient } = await import("../src/rpc/client.ts");
+  const { childSessionName } = await import("../src/tool-contract.ts");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(join(dir, "pi-subagent"), { recursive: true, mode: 0o700 });
+  const fifoDir = join(dir, "pi-subagent", `${sessionId}.fifo`);
+  mkdirSync(fifoDir, { recursive: true, mode: 0o700 });
+  const childSessionFile = join(dir, `${agentId}.jsonl`);
+  const client = RpcClient.spawn({ command: process.execPath, args: [new URL("./fixtures/fake-rpc-child.mjs", import.meta.url).pathname], cwd: dir, timeoutMs: 5_000,
+    env: { ...process.env, FAKE_SESSION_FILE: childSessionFile, FAKE_SESSION_NAME: childSessionName(agentId) }, fifo: { dir: fifoDir, name: agentId, stderrPath: join(dir, `${agentId}.stderr.log`) } });
+  await client.request({ type: "echo" });
+  const rpc = await client.detach();
+  return { rpc, childSessionFile, handoff: { agentId, connectionId: `${agentId}-c`, secret: "s", rpc } };
+}
+function openRecords(port: FakeNativeStatePort, dir: string, sessionId: string, agentIds: string[]) {
+  const now = new Date().toISOString();
+  const record = (agentId: string, parentAgentId: string | null) => ({ agentId, name: agentId, parentAgentId, rootSessionId: sessionId, childSessionFile: join(dir, `${agentId}.jsonl`), cwd: dir, state: "open", activity: "idle", createdAt: now, updatedAt: now });
+  port.append("agent", record(sessionId, null), 1);
+  agentIds.forEach((agentId, index) => port.append("agent", record(agentId, sessionId), index + 2));
+}
+const recordedState = (port: FakeNativeStatePort, agentId: string) => port.readEntries().flatMap((entry) => { const env = entry.data as { recordType?: string; data?: { agentId?: string; state?: string } }; return env?.recordType === "agent" && env.data?.agentId === agentId ? [env.data.state] : []; }).at(-1);
+const aliveIdentity = (pid: number, identity: string) => getProcessIdentity(pid) === identity;
+
+test("a reattachable child survives its root's failed startup intact and is reattached, same process", { skip: process.platform === "linux" ? "identity comes from /proc on Linux" : false, timeout: 30_000 }, async () => withTmp(async (dir) => {
+  const { existsSync } = await import("node:fs");
+  const { RootOwnerLock } = await import("../src/native/root-owner.ts");
+  const { readPendingExits, pendingExitPath } = await import("../src/native/pending-exit.ts");
+  const sessionId = `reat-${Math.random().toString(36).slice(2, 10)}`;
+  const sessionFile = join(dir, `${sessionId}.jsonl`);
+  writeFileSync(sessionFile, "");
+  const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+  openRecords(port, dir, sessionId, ["kid"]);
+  const { rpc, handoff } = await fifoChild(dir, sessionId, "kid");
+  depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [handoff] }, 60_000);
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = "/nonexistent";
+    await assert.rejects(generation(dir, sessionId, port).start("reload"), /PARENT_IDENTITY_UNAVAILABLE/);
+    process.env.PATH = path;
+    assert.equal(existsSync(rpc.fifoIn) && existsSync(rpc.fifoOut), true, "its FIFOs were kept");
+    assert.notEqual(recordedState(port, "kid"), "stopped");
+    assert.deepEqual(readPendingExits(pendingExitPath(sessionFile)).map((record) => record.pid), [rpc.pid], "recorded for any next owner");
+    // Another process cannot take the tree meanwhile: the owner marker still names this live process.
+    assert.throws(() => new RootOwnerLock(`${sessionFile}.pi-subagent-owner`, { pid: rpc.pid, rootSessionId: sessionId, connectionId: "other" }).acquire(), /ROOT_OWNER_CONFLICT/);
+    const second = generation(dir, sessionId, port);
+    await second.start("startup");
+    assert.equal(recordedState(port, "kid"), "open");
+    assert.equal(aliveIdentity(rpc.pid, rpc.processIdentity), true, "the same process, reattached");
+    await second.stop();
+  } finally { process.env.PATH = path; if (aliveIdentity(rpc.pid, rpc.processIdentity)) process.kill(rpc.pid, "SIGKILL"); }
+}));
+
+test("a startup that fails after building its manager records no stop for children still in hand", { timeout: 30_000 }, async () => withTmp(async (dir) => {
+  const sessionId = `ui-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+  openRecords(port, dir, sessionId, ["kid"]);
+  const { rpc, handoff } = await fifoChild(dir, sessionId, "kid");
+  depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [handoff] }, 60_000);
+  // Root registration reads the model after the manager exists and before any child is adopted.
+  let failOnce = true;
+  const model = () => { if (failOnce) { failOnce = false; throw new Error("ROOT_INIT_FAILED"); } return { provider: "p", id: "m" }; };
+  try {
+    await assert.rejects(generation(dir, sessionId, port, null, {}, model).start("reload"), /ROOT_INIT_FAILED/);
+    assert.notEqual(recordedState(port, "kid"), "stopped");
+    const second = generation(dir, sessionId, port);
+    await second.start("startup");
+    assert.equal(recordedState(port, "kid"), "open");
+    assert.equal(aliveIdentity(rpc.pid, rpc.processIdentity), true);
+    await second.stop();
+  } finally { if (aliveIdentity(rpc.pid, rpc.processIdentity)) process.kill(rpc.pid, "SIGKILL"); }
+}));
+
+test("the pending-exit ledger keeps an Agent unknown and owned across owners until its process is proven gone", { timeout: 30_000 }, async () => withTmp(async (dir) => {
+  const { writePendingExits, readPendingExits, pendingExitPath } = await import("../src/native/pending-exit.ts");
+  const sessionId = `ledger-${Math.random().toString(36).slice(2, 10)}`;
+  const sessionFile = join(dir, `${sessionId}.jsonl`);
+  writeFileSync(sessionFile, "");
+  const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+  openRecords(port, dir, sessionId, ["kid"]);
+  const kid = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await sleep(150);
+  const identity = getProcessIdentity(kid.pid!)!;
+  // As another process (or an earlier generation) would have left it: no deposit, no secret.
+  writePendingExits(pendingExitPath(sessionFile), [{ agentId: "kid", pid: kid.pid!, processIdentity: identity }]);
+  try {
+    const first = generation(dir, sessionId, port);
+    await first.start("startup");
+    assert.equal(recordedState(port, "kid"), "unknown", "never wakeable while its process lives");
+    await assert.rejects(first.call("agent_resume", { agentId: "kid" }));
+    await first.stop();
+    assert.equal(readPendingExits(pendingExitPath(sessionFile)).length, 1, "still pending for the next owner");
+    kid.kill("SIGKILL");
+    await new Promise((resolve) => kid.once("exit", resolve));
+    const second = generation(dir, sessionId, port);
+    await second.start("startup");
+    assert.equal(recordedState(port, "kid"), "stopped", "settled on evidence");
+    assert.equal(readPendingExits(pendingExitPath(sessionFile)).length, 0);
+    await second.stop();
+  } finally { if (kid.exitCode === null && kid.signalCode === null) kid.kill("SIGKILL"); }
 }));

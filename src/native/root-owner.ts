@@ -22,8 +22,28 @@ function processAlive(pid: number): boolean {
 export class RootOwnerLock {
   private fd?: number;
   private held = false;
+  /** Set when this lock took over a marker it left on disk earlier in this process (see adoptExisting). */
+  private adoptedConnectionId?: string;
 
   constructor(readonly lockPath: string, readonly owner: { pid: number; rootSessionId: string; connectionId: string }) {}
+
+  /** The connection id written in the marker this lock holds. */
+  get heldConnectionId(): string { return this.adoptedConnectionId ?? this.owner.connectionId; }
+
+  /**
+   * Take over a marker this process kept on disk on purpose (a failed startup retained its children): only
+   * when it names this PID and that connection id. Returns false, changing nothing, otherwise.
+   */
+  adoptExisting(connectionId: string): boolean {
+    if (this.held) return true;
+    try {
+      const marker = JSON.parse(readFileSync(this.lockPath, "utf8")) as Partial<OwnerMarker>;
+      if (marker.pid !== this.owner.pid || marker.connectionId !== connectionId) return false;
+    } catch { return false; }
+    this.adoptedConnectionId = connectionId;
+    this.held = true;
+    return true;
+  }
 
   acquire(): void {
     if (this.held) return;
@@ -95,8 +115,16 @@ export class RootOwnerLock {
     // cleanup) belongs to its new owner; remove only this generation's.
     try {
       const record: unknown = JSON.parse(readFileSync(this.lockPath, "utf8"));
-      if (typeof record === "object" && record !== null && (record as Partial<OwnerMarker>).connectionId === this.owner.connectionId) unlinkSync(this.lockPath);
+      if (typeof record === "object" && record !== null && (record as Partial<OwnerMarker>).connectionId === this.heldConnectionId) unlinkSync(this.lockPath);
     } catch { /* keep release idempotent */ }
     this.held = false;
   }
+}
+
+/** Remove a marker by data alone (no lock object): only while it still names this connection id. */
+export function releaseOwnerMarker(lockPath: string, connectionId: string): void {
+  try {
+    const marker = JSON.parse(readFileSync(lockPath, "utf8")) as Partial<OwnerMarker>;
+    if (marker.connectionId === connectionId) unlinkSync(lockPath);
+  } catch { /* gone or replaced: nothing of ours to remove */ }
 }

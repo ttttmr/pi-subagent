@@ -182,6 +182,15 @@ export class RpcClient {
     return this.exitResult !== undefined;
   }
 
+  /** Pid, start identity and FIFO paths of the process, for the pending-exit ledger; undefined if unknown. */
+  get processRecord(): { pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string } | undefined {
+    const pid = this.pid;
+    if (!pid) return undefined;
+    if (this.fifo && !this.fifo.identity) this.fifo.identity = getProcessIdentity(pid);
+    const processIdentity = this.fifo?.identity ?? (this.child ? getProcessIdentity(pid) : undefined);
+    return processIdentity ? { pid, processIdentity, ...(this.fifo ? { fifoIn: this.fifo.in, fifoOut: this.fifo.out } : {}) } : undefined;
+  }
+
   /** Only a live FIFO-backed client can be handed to another generation. */
   get detachable(): boolean {
     return !!this.fifo && !this.exited && !this.detached;

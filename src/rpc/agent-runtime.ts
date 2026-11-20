@@ -48,6 +48,7 @@ export interface AgentRpc {
   close(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   /** Present on FIFO-backed clients: release this generation's ends and return plain handoff data. */
   detach?(): Promise<RpcHandoffRecord>;
+  readonly processRecord?: { pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string };
   /** False for pipe-backed or finished clients, which cannot be handed off. */
   readonly detachable?: boolean;
 }
@@ -158,6 +159,13 @@ export class NativeProcessRuntime implements AgentRuntime {
    * Hand this child to the next code generation as plain data and stop observing it. The process, its
    * FIFOs and its bridge credentials stay valid; afterwards this runtime only reports itself closed.
    */
+  pendingExit(): { pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string } | undefined {
+    if (this.detached) return undefined;
+    if (this.unattached) return { pid: this.unattached.pid, processIdentity: this.unattached.processIdentity, fifoIn: this.unattached.fifoIn, fifoOut: this.unattached.fifoOut };
+    if (!this.rpc || this.rpc.exited) return undefined;
+    return this.rpc.processRecord;
+  }
+
   /** Checked for every child before any is released, so a handoff is all or nothing. */
   canDetach(agent: AgentRecord): boolean {
     return !this.detached && !this.detaching && !this.expectedClose && !!this.rpc && !this.rpc.exited && !!this.rpc.detach && this.rpc.detachable !== false

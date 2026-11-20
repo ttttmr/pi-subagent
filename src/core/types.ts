@@ -370,6 +370,8 @@ export interface AgentRuntime {
   start(agent: AgentRecord): Promise<RuntimeObservation>;
   /** Release a live process to the next code generation as plain data; absent when it cannot be handed off. */
   detach?(agent: AgentRecord): Promise<AgentRuntimeHandoff>;
+  /** The process this runtime owns, for the pending-exit ledger when its exit is not confirmed. */
+  pendingExit?(): { pid: number; processIdentity: string; fifoIn?: string; fifoOut?: string } | undefined;
   /** Whether `detach` can succeed now; checked for every child before any is released. */
   canDetach?(agent: AgentRecord): boolean;
   /** Ask a live child to reload its own extensions after the root reloaded. */

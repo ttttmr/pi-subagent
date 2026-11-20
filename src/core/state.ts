@@ -14,7 +14,12 @@ export class StateError extends Error {
 }
 
 /** What a reload of the same root carried over alive; see the StateCore constructor. */
-export interface LiveRestore { agentIds?: ReadonlySet<string>; messageIds?: ReadonlySet<string> }
+export interface LiveRestore {
+  agentIds?: ReadonlySet<string>;
+  messageIds?: ReadonlySet<string>;
+  /** Agents in the pending-exit ledger: whatever the log says, unknown (never wakeable) until confirmed gone. */
+  unconfirmedAgentIds?: ReadonlySet<string>;
+}
 
 export interface QueryOptions { limit?: number; page?: number; order?: "newest" | "oldest" }
 export interface RestoreDiagnostics { malformed: number; ignoredRoot: number; duplicateSequence: number }
@@ -285,6 +290,7 @@ export class StateCore {
     const kept = new Set<string>();
     for (const agent of this.agents.values()) {
       if (liveAgentIds?.has(agent.agentId) && agent.state === "open" && agent.parentAgentId !== null) { kept.add(agent.agentId); continue; }
+      if (live?.unconfirmedAgentIds?.has(agent.agentId) && agent.parentAgentId !== null) { agent.state = "unknown"; agent.stopReason = "unknown"; }
       if (["starting", "open", "closing"].includes(agent.state)) { agent.state = "stopped"; agent.stopReason = "unknown"; }
       agent.activity = agent.state === "unknown" ? "unknown" : "idle";
       agent.activitySince = undefined;

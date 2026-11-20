@@ -1,6 +1,6 @@
 # Reload：纯数据交接，保留子 Agent 并向整棵树传播
 
-状态：**已实施**，并按四轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
+状态：**已实施**，并按五轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
 
 ## 目标与结果
 
@@ -172,3 +172,23 @@ reviewer 对 `92f985c..a3a2a31` 复审：第三轮的原始复现全部关闭，
 | 窄 2 | 没有记录的交接子进程也被恢复了凭证，可以重新连上 | 只为本树认识、要接管的子进程恢复凭证；其余连不上，宽限期后自行退出 | `reload-root`: only for handed children |
 
 全量测试 561 个，560 通过（同一个改动前就失败的 profile 测试），连跑三遍；reload 相关 78 个测试连跑三遍全部通过，没有残留 FIFO。
+
+## 第五轮 review 修订（2026-11-20）
+
+reviewer 对 `a3a2a31..c42df6c` 复审：消息回执和 close 控制帧的修复有效；新报 3 个 blocker、2 个 major、1 个 minor，集中在“启动失败时谁持有进程”和“关闭过程中何时能释放树的所有权”。为此引入一个统一机制：
+
+**待确认退出清单**（`src/native/pending-exit.ts`，文件在 root session 旁 `<session>.pi-subagent-pending`）。凡是本树放弃驱动、又没有退出证据的进程（启动失败保留的子进程、关闭时未确认的 close、到期未能结束的 fallback 所有者），都记一条 `{ agentId, pid, processIdentity, fifo 路径 }`，不含密钥和消息正文。任何一个之后拿到这棵树的写者——本进程或其他进程——启动时读它：恢复时这些 Agent 一律 unknown（不可唤醒），并注册一个只负责按身份结束进程的所有者；确认退出才变 stopped，条目也只在确认退出后移除。
+
+| # | 问题 | 修复 | 回归测试 |
+|---|---|---|---|
+| 1 | 保留了交接记录，却在启动失败的清理里删掉了它指向的 FIFO；manager 建好、尚未接管时失败会把活进程写成 stopped | 启动失败而子进程还在手里时只回滚本次启动建立的东西：不停树、不删 FIFO、不写 stop | `reload-root`: survives its root's failed startup（真实 FIFO 子进程，重试后接回同一 PID）/ records no stop |
+| 2a | 判定是否为可写根之前的异常（如读 session 条目失败）也会盲目结束子进程 | “不是可写根”必须由明确的提前返回确立；尚未判定的失败一律保留 | `reload-root`: undetermined failure retains |
+| 2b | 保留记录只在本进程内存里，锁却已释放：另一个进程能拿到树并把活进程记成 stopped；quit 后同理 | 保留时不释放 owner 锁文件（其中 pid 是本进程，别的进程会 `ROOT_OWNER_CONFLICT`），并写入待确认清单；本进程下次启动认领这把锁；保留的子进程全部确认退出后自动释放锁、修剪清单。本进程退出后锁按 pid 可回收，清单接管后续 | 同 #1（锁冲突与清单）；`reload-root`: pending-exit ledger |
+| 3 | `shutdownTree` 在已有 close 未确认时返回成功 | 每轮扫描都等待进行中的 agent operation（close、接管、启动，各自有超时）；结束时未确认的写入清单 | `reload-handoff`: waits for a close already in progress |
+| 4 | fallback 所有者在下一次 reload 时消失，留下永远关不掉的 unknown | 关闭时把 `unresolvedExits` 写进清单，下一代据此重新注册所有者，按证据收敛 | `reload-root`: stay accountable / pending-exit ledger |
+| 5 | 同一会话的保留记录与新交接记录冲突：误杀新记录引用的进程，或旧记录覆盖新记录 | 交接记录带递增 claim，较旧的保留永远不覆盖较新的；被替换的一方只结束赢家没有引用的进程，自己独有的未确认进程已在清单里 | `reload-handoff`: late retain never rolls back |
+| minor | 关门期间写下的 `starting` 记录遗留 | create 在关门后直接拒绝；关门前已写下记录、因祖先停止而没启动的，收尾为 stopped | `reload-handoff`: starts no process |
+
+另：未确认退出时总是把 unknown 写进 native 记录，即使内存里已经是 unknown（清单恢复的情况），否则下一次读日志会看到旧的 open。
+
+全量测试 567 个，566 通过（同一个改动前就失败的 profile 测试），连跑三遍；reload 相关 84 个测试连跑三遍全部通过，干净运行后没有残留 FIFO 或进程。

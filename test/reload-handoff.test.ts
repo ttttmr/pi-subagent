@@ -631,5 +631,61 @@ test("a tree shutdown starts no process any more, even one created while it stop
   release();
   await stopping;
   assert.match(await late, /ROOT_SHUTTING_DOWN/);
-  for (const id of ["a", "c", "late"]) assert.notEqual(manager.state.getAgent(id)?.state, "open", id);
+  for (const id of ["a", "c"]) assert.notEqual(manager.state.getAgent(id)?.state, "open", id);
+  assert.ok(["stopped", undefined].includes(manager.state.getAgent("late")?.state), "a child that never started is not left starting");
+});
+
+test("a tree shutdown waits for a close already in progress and reports what it could not confirm", async () => {
+  const { manager, runtimes, create } = tree();
+  await create("kid");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const kid = runtimes.get("kid")!;
+  kid.close = async () => { await gate; return { exited: false, observedAt: "t" }; };
+  Object.assign(kid, { pendingExit: () => ({ pid: 777, processIdentity: "kid-identity" }) });
+  const closing = manager.close("kid").then(() => "closed", (error: Error) => error.message);
+  await sleep(5);
+  let returned = false;
+  const stopping = manager.shutdownTree("r").then(() => { returned = true; });
+  await sleep(30);
+  assert.equal(returned, false, "not done while the close has confirmed nothing");
+  release();
+  await stopping;
+  assert.match(await closing, /CLOSE_NOT_CONFIRMED/);
+  assert.equal(manager.state.getAgent("kid")!.state, "unknown");
+  assert.deepEqual(manager.unresolvedExits("r"), [{ agentId: "kid", pid: 777, processIdentity: "kid-identity" }]);
+});
+
+test("a late retain never rolls back a newer deposit, and a replaced deposit spares processes the winner refers to", async () => {
+  const { retainReloadHandoff } = await import("../src/native/reload-handoff.ts");
+  const shared = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const onlyOld = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const alive = (child: typeof shared) => child.exitCode === null && child.signalCode === null;
+  const item = (agentId: string, child: typeof shared) => ({ agentId, connectionId: "c", secret: "s", rpc: { pid: child.pid!, processIdentity: getProcessIdentity(child.pid!)!, fifoIn: "", fifoOut: "", stdoutRemainder: "" } });
+  const inbox = (text: string) => ({ items: [{ message: { customType: "pi-subagent-message", content: text, display: false, details: {} }, deliverAs: "followUp" as const }], paused: false });
+  try {
+    // Retained A, then a newer deposit B that refers to the same process: that process is B's now.
+    depositReloadHandoff({ rootSessionId: "race-1", bridgePath: "/b", agents: [item("a", shared), item("o", onlyOld)] }, 60_000);
+    const a = takeReloadHandoff("race-1")!;
+    retainReloadHandoff(a);
+    depositReloadHandoff({ rootSessionId: "race-1", bridgePath: "/b", agents: [item("a", shared)], rootInbox: inbox("new") }, 60_000);
+    await sleep(200);
+    assert.equal(alive(shared), true, "the winner's process is spared");
+    assert.equal(alive(onlyOld), false, "only the loser's own process is ended");
+    // A late retain of an older deposit does not replace the newer one.
+    const b = takeReloadHandoff("race-1")!;
+    depositReloadHandoff({ rootSessionId: "race-1", bridgePath: "/b", agents: [item("a", shared)], rootInbox: inbox("newest") }, 60_000);
+    retainReloadHandoff(b);
+    const winner = takeReloadHandoff("race-1", "startup") ?? takeReloadHandoff("race-1");
+    assert.equal(winner?.rootInbox?.items[0]?.message.content, "newest");
+    assert.equal(alive(shared), true);
+  } finally { for (const child of [shared, onlyOld]) if (alive(child)) child.kill("SIGKILL"); }
+});
+
+test("restore keeps an Agent named in the pending-exit ledger unknown from the first moment", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  const next = new AgentManager(port, { create: () => new HandoffRuntime() }, undefined, undefined, undefined, { live: { unconfirmedAgentIds: new Set(["a"]) } });
+  assert.equal(next.state.getAgent("a")!.state, "unknown");
+  assert.equal(next.state.getAgent("b")!.state, "stopped");
 });
