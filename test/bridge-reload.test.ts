@@ -215,7 +215,7 @@ test("a child reload without a timely ack sends a cancel, so the parent never ke
   } finally { client.close(); await new Promise((resolve) => parent.close(resolve)); }
 }));
 
-test("a hold on a connected child that never reconnects nor cancels is released to its socket", async () => withDir(async (dir) => {
+test("a hold on a connected child outlives the grace period; only its cancel or reconnect releases it", async () => withDir(async (dir) => {
   const server = new BridgeServer({ path: join(dir, "b.sock"), reconnectGraceMs: 60 });
   await server.listen();
   const raw = await rawChild(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1");
@@ -225,11 +225,30 @@ test("a hold on a connected child that never reconnects nor cancels is released 
     raw.send({ type: "reloading" });
     await eventually(() => raw.frames.some((frame) => frame.type === "reloading_ack"));
     assert.equal(server.sendToAgent("a", receipt(1)), true);
-    await sleep(20);
-    assert.equal(raw.frames.some((frame) => frame.type === "turn_error"), false, "held while the reload is in progress");
-    await eventually(() => raw.frames.some((frame) => frame.type === "turn_error" && frame.error === "e1"));
+    // The child may have handed its inbox over already: frames on this link would land in a sealed box.
+    await sleep(150);
+    assert.equal(raw.frames.some((frame) => frame.type === "turn_error"), false, "still held after the grace period");
     assert.equal(disconnects, 0);
+    raw.send({ type: "reload_cancelled" });
+    await eventually(() => raw.frames.some((frame) => frame.type === "turn_error" && frame.error === "e1"));
   } finally { raw.socket.destroy(); await server.close(); }
+}));
+
+test("a held child whose link closes after the grace period is reported lost once", async () => withDir(async (dir) => {
+  const server = new BridgeServer({ path: join(dir, "b.sock"), reconnectGraceMs: 60 });
+  await server.listen();
+  const raw = await rawChild(server.path, "a", server.authorizeAgentConnection("a", "a-1"), "a-1");
+  let disconnects = 0;
+  server.onAgentDisconnect("a", "a-1", () => disconnects++);
+  try {
+    raw.send({ type: "reloading" });
+    await eventually(() => raw.frames.some((frame) => frame.type === "reloading_ack"));
+    await sleep(100);
+    raw.socket.destroy();
+    await eventually(() => disconnects === 1);
+    await sleep(100);
+    assert.equal(disconnects, 1);
+  } finally { await server.close(); }
 }));
 
 test("announceParentReload reports a connection that does not acknowledge, and asks late joiners", async () => withDir(async (dir) => {
@@ -314,4 +333,49 @@ test("a retrying first connect waits for a reloading parent, and fails over to p
     await assert.rejects(client.connect(200, { retry: options.retry }));
     assert.equal(lost, 1, `final failure fires parent loss (${JSON.stringify(options)})`);
   }
+}));
+
+test("a child joining after the announcement is told at once, even in the hello reply, and follows to the next root", async () => withDir(async (dir) => {
+  const path = join(dir, "b.sock");
+  const oldServer = new BridgeServer({ path });
+  const secret = oldServer.authorizeAgentConnection("a", "a-1");
+  const newServer = new BridgeServer({ path });
+  const seen: string[] = [];
+  newServer.onMessage((message) => { if (message.type === "delivered") seen.push(message.messageId); });
+  const client = new BridgeClient(path, "a", secret, "a-1", { canReconnect: () => true, initialDelayMs: 10 });
+  let lost = 0;
+  client.onDisconnect(() => lost++);
+  try {
+    await oldServer.listen();
+    assert.equal(await oldServer.announceParentReload(50), true, "nobody to ask yet");
+    await client.connect(); // hello_ack and parent_reloading arrive back to back
+    client.send(childMessage(1));
+    assert.equal(await oldServer.announceParentReload(500), true, "the late joiner acknowledged");
+    oldServer.freezeAdmission();
+    await oldServer.close();
+    newServer.restoreAgentConnection("a", "a-1", secret);
+    await newServer.listen();
+    await eventually(() => seen.length === 1);
+    assert.deepEqual(seen, ["m1"]);
+    assert.equal(lost, 0, "a reload, not a parent death");
+  } finally { client.close(); await oldServer.close(); await newServer.close(); }
+}));
+
+test("a frozen generation refuses a new connection retryably; the child reaches the next generation", async () => withDir(async (dir) => {
+  const path = join(dir, "b.sock");
+  const oldServer = new BridgeServer({ path });
+  const secret = oldServer.authorizeAgentConnection("a", "a-1");
+  await oldServer.listen();
+  oldServer.freezeAdmission();
+  const client = new BridgeClient(path, "a", secret, "a-1", { canReconnect: () => true, initialDelayMs: 10 });
+  const connecting = client.connect(500, { retry: true });
+  await sleep(80);
+  await oldServer.close();
+  const newServer = new BridgeServer({ path });
+  newServer.restoreAgentConnection("a", "a-1", secret);
+  await newServer.listen();
+  try {
+    await connecting;
+    assert.equal(newServer.isAgentConnected("a", "a-1"), true);
+  } finally { client.close(); await newServer.close(); }
 }));

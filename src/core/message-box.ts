@@ -49,6 +49,8 @@ export class MessageBox {
   private disposed = false;
   private paused = false;
   private waking = false;
+  /** Restored items wait for the session's link before anything is injected; see hold(). */
+  private held = false;
 
   constructor(private readonly inject: InjectFn, private readonly options: MessageBoxOptions = {}) {}
 
@@ -57,8 +59,9 @@ export class MessageBox {
   /** True after dispose, when a new arrival can no longer be accepted. */
   get sealed(): boolean { return this.disposed; }
 
+  /** Throws once sealed: an arrival nobody will deliver must be refused, never acknowledged and dropped. */
   enqueue(item: BoxedMessage): void {
-    if (this.disposed) return;
+    if (this.disposed) throw new Error("PI_SUBAGENT_MESSAGE_BOX_SEALED: this session generation no longer accepts messages");
     this.paused = false;
     if (this.pending.length && this.pending[0]!.deliverAs !== item.deliverAs) this.flush();
     this.pending.push(item);
@@ -72,7 +75,7 @@ export class MessageBox {
   /** Flush only while idle; a busy flush leaves all messages owned by this box. */
   flush(): void {
     this.clearTimer();
-    if (this.disposed || this.paused || this.waking || !(this.options.isIdle?.() ?? true)) return;
+    if (this.disposed || this.paused || this.held || this.waking || !(this.options.isIdle?.() ?? true)) return;
     const first = this.pending[0];
     if (!first) return;
     const end = this.pending.findIndex((item) => item.deliverAs !== first.deliverAs);
@@ -87,7 +90,7 @@ export class MessageBox {
 
   /** Append one delivery lane at its safe boundary; caller requests continuation. */
   deliverAtBoundary(deliverAs: BoxedMessage["deliverAs"]): boolean {
-    if (this.disposed || this.paused) return false;
+    if (this.disposed || this.paused || this.held) return false;
     const batch = this.pending.filter((item) => item.deliverAs === deliverAs);
     if (!batch.length) return false;
     this.pending = this.pending.filter((item) => item.deliverAs !== deliverAs);
@@ -158,12 +161,23 @@ export class MessageBox {
     return { items, paused };
   }
 
-  /** Take back a previous generation's items, keeping a paused inbox paused until a run or new arrival. */
+  /**
+   * Take back a previous generation's items. They are older than anything this generation received, so
+   * they go first. A paused inbox stays paused until a run or a new arrival, as it would have.
+   */
   restore(handoff: BoxHandoff): void {
     if (this.disposed || !handoff.items.length) return;
-    this.pending.push(...handoff.items);
-    if (handoff.paused) { this.paused = true; return; }
+    this.pending.unshift(...handoff.items);
+    if (handoff.paused && this.pending.length === handoff.items.length) { this.paused = true; return; }
     this.timer ??= setTimeout(() => { this.timer = undefined; this.flush(); }, 0);
+  }
+
+  /** Accept arrivals but inject nothing (for example until the session's link to its parent is back). */
+  hold(): void { this.held = true; }
+  release(): void {
+    if (!this.held) return;
+    this.held = false;
+    if (this.pending.length && !this.paused) this.timer ??= setTimeout(() => { this.timer = undefined; this.flush(); }, 0);
   }
 
   /** Drop pending and unconfirmed items and refuse new arrivals during shutdown. */

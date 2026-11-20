@@ -89,7 +89,7 @@ test("root reload keeps child processes, reattaches them and propagates the relo
     assert.equal(fifosBefore.length, 4);
 
     await reload();
-    assert.deepEqual(lines(join(cwd, "root-starts.log")), [`${root.pid} startup`, `${root.pid} reload`]);
+    assert.deepEqual(lines(join(cwd, "root-starts.log")), [`${root.pid} startup`, `${root.pid} reload`]); // timestamps stripped
     // Each child reloads through the reconnected bridge, in its own unchanged process.
     await eventually(() => lines(marker).filter((line) => line.endsWith(" reload")).length === 2 ? true : undefined);
     assert.deepEqual(lines(marker).filter((line) => line.endsWith(" reload")).sort(), [`${pidA} reload`, `${pidB} reload`].sort());
@@ -166,7 +166,7 @@ test("a child mid-turn keeps its turn across the root reload and reloads after i
 });
 
 test("back-to-back root reloads hand each child over once per generation and keep it controllable", { timeout: 120_000 }, async () => {
-  const { tmp, marker, root, tool, status, reload, track, stop } = await startRoot();
+  const { cwd, tmp, marker, root, tool, status, reload, track, stop } = await startRoot();
   try {
     const ids = [(await tool("agent_create", { name: "Twice A" })).agent.agentId as string, (await tool("agent_create", { name: "Twice B" })).agent.agentId as string];
     const pids = await Promise.all(ids.map(async (id) => track((await status(id)).lastObservation!.pid!)));
@@ -175,8 +175,13 @@ test("back-to-back root reloads hand each child over once per generation and kee
     await reload();
     await reload();
     await reload();
-    await eventually(() => pids.every((pid) => lines(marker).includes(`${pid} reload`)) ? true : undefined);
-    await sleep(500); // let any in-flight child reload settle
+    // Epoch check: a child may fold several requests into one reload, but it must reload after the last
+    // root generation took over; that generation is the one it ends up connected to.
+    const rootReloads = readFileSync(join(cwd, "root-starts.log"), "utf8").trim().split("\n").filter((line) => line.split(" ")[1] === "reload");
+    assert.equal(rootReloads.length, 3);
+    const lastRootReload = Number(rootReloads.at(-1)!.split(" ")[2]);
+    const lastChildReload = (pid: number) => Math.max(0, ...readFileSync(marker, "utf8").trim().split("\n").filter((line) => line.startsWith(`${pid} reload `)).map((line) => Number(line.split(" ")[2])));
+    await eventually(() => pids.every((pid) => lastChildReload(pid) > lastRootReload) ? true : undefined);
     for (const [index, id] of ids.entries()) {
       const current = await status(id);
       assert.equal(current.state, "open", id);

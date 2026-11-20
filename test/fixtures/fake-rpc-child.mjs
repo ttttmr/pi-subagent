@@ -31,6 +31,8 @@ function handle(command) {
     case "partial": process.stdout.write(`{"type":"split","text":"${command.head}`); break;
     case "rest": process.stdout.write(`${command.tail}"}\n`); respond(command); break;
     case "dialog": dialogs.set(command.dialogId, command); write({ type: "extension_ui_request", id: command.dialogId, method: "select", title: "pick", options: ["a"] }); break;
+    // Register a dialog without emitting its request (a test supplies the request bytes itself).
+    case "dialog_registered": dialogs.set(command.dialogId, command); break;
     case "extension_ui_response": { const origin = dialogs.get(command.id); if (origin) respond(origin, { cancelled: command.cancelled === true }); break; }
     case "exit": write({ type: "last_words" }); process.stdout.write("", () => process.exit(command.code ?? 0)); break;
     // Answers after a delay, so the response can outlive the generation that sent the request.

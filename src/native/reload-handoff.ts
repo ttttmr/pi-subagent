@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { AgentRuntimeHandoff } from "../core/types.ts";
 import type { BoxHandoff } from "../core/message-box.ts";
 import type { RpcHandoffRecord } from "../rpc/client.ts";
-import { getProcessIdentity } from "../lifecycle/process-identity.ts";
+import { getProcessIdentity, isProcessGone } from "../lifecycle/process-identity.ts";
 
 /**
  * Root reload carries live children across extension code generations. The old generation tears down
@@ -82,7 +82,8 @@ export async function terminateAndConfirm(record: Pick<RpcHandoffRecord, "pid" |
   signalByIdentity(record, "SIGTERM");
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (getProcessIdentity(record.pid) !== record.processIdentity) return true;
+    // A failed identity lookup is not an exit: only evidence confirms one.
+    if (isProcessGone(record.pid, record.processIdentity)) return true;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

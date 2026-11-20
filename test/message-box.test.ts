@@ -137,13 +137,13 @@ test("the window starts at the first item so a mid-window arrival joins the batc
   assert.deepEqual(calls, [AGENT_MESSAGE_BATCH_TYPE]);
 });
 
-test("a disposed box stays sealed so a shutdown-racing item drops instead of injecting", async () => {
+test("a disposed box stays sealed so a shutdown-racing item is refused instead of injecting", async () => {
   const calls: string[] = [];
   const box = new MessageBox((message) => calls.push(message.customType), { windowMs: 20 });
   box.enqueue(boxed("followUp", "pending"));
   box.dispose();
-  box.enqueue(boxed("followUp", "late"));
-  box.enqueue(boxed("steer", "urgent-late"));
+  assert.throws(() => box.enqueue(boxed("followUp", "late")), /MESSAGE_BOX_SEALED/);
+  assert.throws(() => box.enqueue(boxed("steer", "urgent-late")), /MESSAGE_BOX_SEALED/);
   await sleep(50);
   assert.equal(calls.length, 0);
 });

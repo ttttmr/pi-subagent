@@ -1,6 +1,6 @@
 # Reload：纯数据交接，保留子 Agent 并向整棵树传播
 
-状态：**已实施**，并按一轮独立 review 修订（见文末“Review 修订”）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
+状态：**已实施**，并按两轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
 
 ## 目标与结果
 
@@ -23,10 +23,11 @@
 
 - 启动时根以 `O_RDWR` 打开两个 FIFO 交给子进程作 stdin/stdout，随后关闭自己的这两份 fd。子进程同时持有两端：stdin 永不 EOF；无人读时 stdout 只阻塞（Pi 遵守背压）。stderr 写到 `<childSessionFile>.stderr.log`。
 - 根这一代的读端（`O_RDONLY|O_NONBLOCK`）和写端（`O_WRONLY|O_NONBLOCK`）都包成 `net.Socket`，写端因此有背压，可写超过管道缓冲区的大帧。
-- `detach()`：先等写端已排队的数据全部写进内核（超时或出错就**拒绝交接**，客户端保持原样继续负责这个进程——写了一半的命令会让下一代的第一帧变成坏帧）；然后**同步地**停止读 stdout，把尚未解码的全部字节（半行加上缓冲区里的）放进 `stdoutRemainder`，再关闭两端。之后旧代既不读也不写，期间不会有回调插进来，所以没有"旧代解码了、却没人处理"的事件。在途请求被拒绝，它们的响应留在 FIFO 里无人认领。返回 `{ pid, processIdentity, fifoIn, fifoOut, stdoutRemainder }`。
+- `detach()`：先等写端已排队的数据全部写进内核（轮询 `writableLength` 归零；`drain` 只在写入越过高水位线后才发，不能当作完成通知。超时就**拒绝交接**，客户端保持原样继续负责这个进程——写了一半的命令会让下一代的第一帧变成坏帧）；然后**同步地**停止读 stdout，把尚未解码的全部字节（半行加上缓冲区里的）放进 `stdoutRemainder`，再关闭两端。之后旧代既不读也不写，期间不会有回调插进来，所以没有"旧代解码了、却没人处理"的事件。在途请求被拒绝，它们的响应留在 FIFO 里无人认领。返回 `{ pid, processIdentity, fifoIn, fifoOut, stdoutRemainder }`。
 - 请求 ID 带每个客户端独有的命名空间（`rpc_<8 位随机>_<序号>`），响应还要核对 `command`：上一代请求的响应即使被新一代读到，也不会被当成新请求的结果。
-- `RpcClient.attach(record)` 校验启动身份后按路径重新打开，先拼回 remainder；第一个监听者订阅前产生的事件先暂存，订阅时按序送出。
-- 旧代交出后不留任何引用自身的东西：libuv 在进程退出前一直持有 `ChildProcess`，所以只在上面留一个模块级、无上下文的空 `error` 处理函数，并 `unref()`。有子进程测试用 WeakRef 验证旧客户端能被回收（去掉这一点会失败）。
+- `RpcClient.attach(record)` 校验启动身份后按路径重新打开，先接好写端再解码 remainder（其中若有 dialog 请求，自动取消要能写回 stdin）；第一个监听者订阅前产生的事件先暂存，订阅时按序送出。
+- 旧代交出后不留任何引用自身的东西：libuv 在进程退出前一直持有 `ChildProcess`，所以只在上面留内置的 `Function.prototype` 作为 `error` 处理函数（既不捕获客户端，也不属于本代模块），并 `unref()`。有子进程测试用 WeakRef 验证旧客户端能被回收（去掉这一点会失败）。
+- 退出只凭证据确认：PID 已不存在（ESRCH），或读到了不同的启动身份；查不到身份（例如 `ps` 不可用）一律不算退出。
 - 退出检测：启动它的那一代用 `ChildProcess` 的 `exit` 拿退出码；接入的一代用 signal-0 轮询（每 25 次再核对启动身份），退出码记为 `null`。macOS 上读 FIFO 拿不到 EOF，所以退出后等 stdout 静默 50 ms（上限 1 s）再发 `rpc_exit`，保证退出前的输出先送达。
 - 父进程死亡不再让子进程收到 EOF，改由 `ParentWatchdog` 与 bridge 断开检测（实测父进程被 SIGKILL 后约 200 ms 退出）。
 - 关闭：`close_request` 不变；原 stdin EOF 兜底改为等待 `min(2s, timeout/2)` 后核对身份发 `SIGTERM`，仍未退出则返回未确认（沿用 `PI_SUBAGENT_CLOSE_TIMEOUT`），不发 `SIGKILL`。
@@ -39,7 +40,9 @@
 - hello 携带 `protocol`（`BRIDGE_PROTOCOL_VERSION`），不一致时 `BRIDGE_PROTOCOL_MISMATCH` 拒绝；该子 Agent 随后退出，下次唤醒用新代码启动。新增帧类型时必须提升版本。
 - 两种握手帧由传输层自己处理，不进入消息处理函数：
   - **根 reload**：根广播 `parent_reloading`，子 Agent 回 `parent_reloading_ack` 后把出站帧排队；ack 之前发出的帧照常到达旧根。之后 socket 关闭时，只要父进程身份仍在，子 Agent 退避重连（50→500 ms，宽限 30 s），成功后按序补发；否则按原逻辑判定父进程丢失。
-  - **子 Agent reload**：子 Agent 发 `reloading`，根回 `reloading_ack` 并开始为它排队（ack 之前根发的帧子 Agent 都已读到）；子 Agent 断开、重连后根补发。子 Agent 等 ack 超时就立即发 `reload_cancelled`，根把队列发回原 socket。根这边的排队从 ack 起就有时限：到期时子 Agent 还连着就把队列发回这条连接，已断开才报告断开——一次卡住且没发取消的 reload 不会让消息永远进不去。
+  - **子 Agent reload**：子 Agent 发 `reloading`，根回 `reloading_ack` 并开始为它排队（ack 之前根发的帧子 Agent 都已读到）；子 Agent 断开、重连后根补发。子 Agent 等 ack 超时就立即发 `reload_cancelled`，根把队列发回原 socket。根这边的排队从 ack 起计时：子 Agent 一旦交出收件箱，这条连接上来的帧只会落进已封存的收件箱，所以排队只由它的取消或重连释放；到期时连接还在就继续排队（队列有上限，满了发送报失败），连接关闭后才报告断开。已封存的 MessageBox 收到消息会抛错，子 Agent 因而回拒收，不会回“已接收”再丢掉。
+  - 根一旦开始宣布 reload，之后新认证的每条连接都在 `hello_ack` 后立刻收到 `parent_reloading`；静默后根冻结接入，迟到的 hello 收到可重试的 `BRIDGE_PARENT_RELOADING`，转去连下一代。客户端在 `hello_ack` 的处理里同步进入已连接状态，所以同一次读到的 `parent_reloading` 也能让它进入 reload 状态，只为真正进入的状态回 ack。
+  - 子 Agent 自己 reload 时，BridgeClient 里还没发出的帧（例如父 Agent 也在 reload 时排队的 `delivered`）随交接带给新一代，新一代连上后先发。
   - 子 Agent 的新一代首次连接用 `retry`：父进程也可能正在 reload，所以在宽限期内、父进程身份仍在时重试；任何最终失败（含协议版本不符、凭证被拒）都触发 `parentLost`，不会留下没有父连接却继续运行的子进程。
 - 排队上限 1000 帧；排队期间 `isAgentConnected` 视为可达，`sendToAgent` 入队。
 
@@ -49,7 +52,7 @@
 
 1. 只读 fork、无 session 文件、manager 不健康时走普通 shutdown。
 2. 停止接收 peer，然后**静默**：反复 `announceParentReload()`（只问还没 ack 的连接，返回是否全部 ack）并等在飞桥接请求结束，直到"所有活动连接都已 ack 且没有在飞请求"同时成立。一次请求可能以启动一个新子 Agent 结束，它连上来之后会在下一轮被问到。上限 `READ_CONFIRM_TIMEOUT_MS + 3s`；到时仍未静默（例如有个 interrupt 还在等）就不交接，退回停止子树。
-3. `manager.handoff(root)`：任何后代在 starting/closing、有未完成的启停或接管操作、或是带 runtime 的 unknown，或 runtime 现在不能 detach（`canDetach`，例如匿名管道），就整体拒绝、什么都不改，退回普通 shutdown（停止子树）。否则逐个 `runtime.detach()`，得到 `{ agentId, connectionId, secret, rpc, pendingTurnError?, queuedFrames? }`。`pendingTurnError` 是 `agent_end` 已到、`agent_settled` 未到时缓冲的模型错误；`queuedFrames` 是根正为一个自身 reload 中的子 Agent 排着的帧，原样交给下一代、排在新帧之前。runtime 在 RPC 客户端排空期间保持订阅（这段时间解码的事件仍归旧代处理），detach 成功后才退订。中途失败则按身份 SIGTERM 已交出的子进程，再走普通 shutdown。
+3. 冻结 bridge 接入，然后 `manager.handoff(root)`：任何后代在 starting/closing、有未完成的启停或接管操作、或是带 runtime 的 unknown，或 runtime 现在不能 detach（`canDetach`，例如匿名管道），就整体拒绝、什么都不改，退回普通 shutdown（停止子树）。否则按后代先于祖先的顺序逐个 `runtime.detach()`（父 Agent 交出后，本代不再有还在运行的后代能产生需要它转交的通知），得到 `{ agentId, connectionId, secret, rpc, pendingTurnError?, queuedFrames? }`。`pendingTurnError` 是 `agent_end` 已到、`agent_settled` 未到时缓冲的模型错误；`queuedFrames` 是根正为一个自身 reload 中的子 Agent 排着的帧，原样交给下一代、排在新帧之前。runtime 在 RPC 客户端排空期间保持订阅（这段时间解码的事件仍归旧代处理），detach 成功后才退订。中途失败则按身份 SIGTERM 已交出的子进程，再走普通 shutdown。
 4. 根自己的收件箱：先按活动分支对账，再把未证实已提交的条目（待发、暂停、已注入未确认）连同"是否暂停"作为纯数据带走，然后关闭 RootRuntime（含其 MessageBox 计时器）。
 5. 记录按 root session ID 存入 `globalThis[Symbol.for("pi-subagents.reload-handoff")]`，只在内存里（含 bridge 密钥，不能进 session）。兜底定时器 10 秒：无人取走就按身份 SIGTERM 并删除 FIFO；定时器以原始数字 id 保存，新代无需旧对象即可取消。
 6. 走 `shutdown({ suspend: false })`：释放 UI、bridge、owner 锁、manager 等，不停止子进程、不删 FIFO 目录。
@@ -57,14 +60,14 @@
 **`session_start(reason: "reload")`（新代）**
 
 1. 立即取走并删除与当前 root session ID 匹配的记录。整个启动包在 try/finally 里：没被接管的子进程——任何提前返回（子会话被直接打开、只读 fork、无 session 文件、FIFO 目录不安全、bridge 路径不符）或异常，包括读取 session 条目就抛的 `STATE_CORRUPT`——都在 finally 里按身份结束。
-2. 获取 owner 锁；新建 bridge 并先登记凭证（排队等重连）；清理 FIFO 目录中不属于交接的文件。
+2. 获取 owner 锁；共享目录不安全就拒绝启动（子 Agent 会把可复用凭证发到这里的 socket）；新建 bridge 并先登记凭证（排队等重连）；清理 FIFO 目录中不属于交接的文件。FIFO 目录不安全时不接管子进程，但根自己的收件箱照样恢复。
 3. `new AgentManager(..., { live: { agentIds, messageIds } })`：`StateCore.restore` 让这些 Agent 保持 open、活动状态与 `lastObservation`，发往它们的 accepted 消息、以及根收件箱里带过来的消息都不降级为 unknown；随后根收件箱条目放回新的 MessageBox（原来暂停的保持暂停），它们被读到时照常升级为 delivered。
-4. 注册桥接处理函数后，`manager.adopt()` 对每个 Agent 新建 runtime 并 `attach()`。adopt 作为该 Agent 的一个 operation 运行：期间再来一次 reload 会因"正在变化"拒绝交接、退回停止子树，close 会排队等它——同一个进程永远不会同时归两代管。同步部分（订阅 bridge、`RpcClient.attach`、订阅 RPC）在同一轮微任务内、`bridge.listen()` 真正接受连接之前完成，所以子 Agent 一连上来补发的帧不会漏；`awaitingRead` 是发往它的 accepted 消息，交接后到达的已读确认照常生效。随后 `get_state` 校验 pid、会话与名称。`session_start` 最多等 10 秒让接管完成。attach 失败：runtime 关闭进程（未能重新接上但进程还活着时按身份 SIGTERM 并等待），确认退出才标记 stopped（下次唤醒用新代码启动），未确认则标记 unknown，不允许重复启动；连 runtime 都建不出来时按身份结束。
+4. 注册桥接处理函数后，`manager.adopt()` 对每个 Agent 新建 runtime 并 `attach()`。adopt 作为该 Agent 的一个 operation 运行：期间再来一次 reload 会因"正在变化"拒绝交接、退回停止子树，close 会排队等它——同一个进程永远不会同时归两代管。同步部分（订阅 bridge、`RpcClient.attach`、订阅 RPC）在同一轮微任务内、`bridge.listen()` 真正接受连接之前完成，所以子 Agent 一连上来补发的帧不会漏；`awaitingRead` 是发往它的 accepted 消息，交接后到达的已读确认照常生效。随后 `get_state` 校验 pid、会话与名称。`session_start` 最多等 10 秒让接管完成。attach 失败：runtime 关闭进程（未能重新接上但进程还活着时按身份 SIGTERM 并等待）。只有确认退出才释放 runtime 并标记 stopped（下次唤醒用新代码启动）；未确认就保留 runtime、标记 unknown，后续 close 可以再试，不会因为“没有 runtime”就当作已退出。接管期间排队的 close 自己根据证据收尾。连 runtime 都建不出来时，先吊销本代登记的凭证，再按身份结束并确认。
 5. 传播：接管完成后（不阻塞启动）对每个 attach 成功的 Agent 调 `requestReload()`——先 `get_commands` 确认有 `/pi-subagent-reload`（否则 prompt 会作为普通文本发给模型），再经 RPC `prompt` 发送；扩展命令即使在运行中也立即执行，返回 `handled`。
 
 ### 4. 子 Agent reload（`src/child-extension.ts`）
 
-`/pi-subagent-reload` 的处理函数立即返回，后台执行：等空闲 → 等 bridge 重连完成（请求紧跟在根 reload 之后；若根此时又在 reload，握手失败就等重连后重试，最多 5 次）→ `reloading` 握手 → 再次等空闲（ack 之前到达的帧可能开启了一轮）→ 按活动分支对账后把 MessageBox 里未证实提交的条目（含 200 ms 合并窗口里已 ack 但未注入的、以及被中断暂停的）连同暂停状态存入进程内存 → `ctx.reload()`（遇到 `Wait for…` 最多重试 5 次；失败时把条目放回本代的新 MessageBox）。新一代连上 bridge 后取回这些条目。根的 reload 请求若在下一次根 reload 交接时还在途，被拒绝不算故障，新一代会再发。失败时 `reload_cancelled` 并用前缀为 `PI_SUBAGENT_RELOAD_FAILED:` 的 notify 上报，根把它记为 runtime fault，该 Agent 继续以旧扩展运行。旧实例在 `session_shutdown` 中照常关闭 bridge；新实例从环境变量读同一凭证重连，根补发排队帧。RPC stdio 不受影响，因为进程没变。孙子 Agent 也由根持有，传播不需要逐层转发。
+`/pi-subagent-reload` 的处理函数立即返回，后台执行：等空闲 → 等 bridge 重连完成（请求紧跟在根 reload 之后；若根此时又在 reload，握手失败就等重连后重试，最多 5 次）→ `reloading` 握手 → 再次等空闲（ack 之前到达的帧可能开启了一轮）→ 按活动分支对账后把 MessageBox 里未证实提交的条目（含 200 ms 合并窗口里已 ack 但未注入的、以及被中断暂停的）连同暂停状态存入进程内存 → `ctx.reload()`（遇到 `Wait for…` 最多重试 5 次；失败时把条目放回本代的新 MessageBox）。新一代在连接**之前**取回这些条目（排在重连后补发的帧前面），但在连上之前不注入任何东西（注入后的已读确认要经 bridge 发出）。根的 reload 请求若在下一次根 reload 交接时还在途，被拒绝不算故障，新一代会再发。失败时 `reload_cancelled` 并用前缀为 `PI_SUBAGENT_RELOAD_FAILED:` 的 notify 上报，根把它记为 runtime fault，该 Agent 继续以旧扩展运行。旧实例在 `session_shutdown` 中照常关闭 bridge；新实例从环境变量读同一凭证重连，根补发排队帧。RPC stdio 不受影响，因为进程没变。孙子 Agent 也由根持有，传播不需要逐层转发。
 
 ## reload 之后哪些是新代码
 
@@ -108,3 +111,24 @@
 | 13 | 全新 TMPDIR 上第一个根的 peer 被禁用 | peer 检查前创建并校验目录 | `reload-root`: fresh temp directory（反向验证） |
 
 e2e 改为每个测试独占 TMPDIR（FIFO 统计不受其他会话影响），清理前核对子进程启动身份；新增连续三次根 reload、不等子 Agent reload 完成的用例。全量 527 个测试，526 通过；唯一失败的 `read-only fork lists compatible profiles…` 是改动前就有的本机环境问题。
+
+## 第二轮 review 修订（2026-11-20）
+
+reviewer 对 `f158d78..562d648` 复审，单项场景都已改善，但报告了 10 项组合交错（3 blocker、7 major），多数有真实传输上的复现。全部修复；每项的回归测试都做了反向验证（撤掉修复后失败；#7 用 562d648 的原逻辑，3 次中 2 次失败，取决于时序）：
+
+| # | 问题 | 修复 | 回归测试 |
+|---|---|---|---|
+| 1 | 接管失败与并发 close 把活进程标成 closed | 未确认退出时保留 runtime；closing 交给排队的 close 按证据收尾 | `reload-handoff`: close queued behind a failed adoption |
+| 2 | 自身 reload 的排队到期后发回旧连接，落进已封存的收件箱 | 连接仍在时不释放；已封存的 MessageBox 抛错，子 Agent 回拒收 | `reload-child`: refused；`bridge-reload`: hold outlives grace |
+| 3 | 两边同时 reload，子 Agent 待发的 `delivered` 在关闭时被清空 | 待发帧随子 Agent 交接，新一代先发 | `reload-child`: both sides reload |
+| 4 | 根的静默只是一次观察；hello_ack 与通知同一次读到时客户端不进入 reload 状态 | 宣布后新连接立即收到通知，静默后冻结接入（可重试拒绝）；客户端在 hello_ack 处理中同步切换状态 | `bridge-reload`: joining after the announcement / frozen generation |
+| 5 | 恢复的收件箱排在重连回放之后，顺序颠倒 | 连接前恢复并暂不注入，`restore` 插到队首（两者各自足够） | `reload-child`: stay ahead |
+| 6 | 查不到进程身份被当作已退出；建不出 runtime 时只同步 TERM 且不撤销凭证 | `isProcessGone` 只认证据；abandon 先吊销凭证再确认退出，未确认则 unknown | `reload-handoff`: only on evidence / cannot be built |
+| 7 | 写入未越过高水位线时不发 `drain`，排空误报失败 | 轮询 `writableLength` | `rpc-fifo`: below the high-water mark |
+| 8 | remainder 先于写端解码，其中的 dialog 无法自动取消 | 先接写端再解码 | `rpc-fifo`: auto-cancelled |
+| 9 | FIFO 目录不安全时根收件箱也丢；共享目录不安全时仍在其中 bind | 收件箱与子进程接管解耦；共享目录不安全则拒绝启动 | `reload-root`: unsafe FIFO directory / unsafe shared directory |
+| 10 | 先交出父 Agent，仍在运行的后代的通知无处投递 | 后代先于祖先交出 | `reload-handoff`: descendants before their parents |
+
+另外：连续 reload 的 e2e 改为按代断言（每个子 Agent 的最后一次 reload 晚于最后一次根 reload，允许合并多个请求），去掉固定等待；libuv 句柄上改挂内置 `Function.prototype`。已知边界：启动时未接管、又忽略 SIGTERM 的子进程，记录会被恢复为 stopped，进程最多再活一个重连宽限期（30 秒）后自行退出，期间若被唤醒可能短暂与新进程并存；ParentWatchdog 在 `ps` 失败时仍按父进程丢失处理（改动前的行为，方向是让子进程退出）。
+
+全量测试 541 个，540 通过（同一个改动前就失败的 profile 测试）；reload 相关 58 个测试连跑三遍全部通过，没有残留 FIFO。

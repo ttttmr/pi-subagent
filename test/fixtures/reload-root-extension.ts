@@ -17,7 +17,7 @@ export default function reloadRootFixture(pi: ExtensionAPI): void {
       return (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => { tools.set(tool.name, tool as unknown as Tool); target.registerTool(tool); };
     },
   }));
-  pi.on("session_start", (event, ctx) => appendFileSync(join(ctx.cwd, "root-starts.log"), `${process.pid} ${event.reason}\n`));
+  pi.on("session_start", (event, ctx) => appendFileSync(join(ctx.cwd, "root-starts.log"), `${process.pid} ${event.reason} ${Date.now()}\n`));
   pi.registerCommand("fx_tool", {
     description: "Test-only: run one agent tool with JSON arguments",
     handler: async (args, ctx) => {

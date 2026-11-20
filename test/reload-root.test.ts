@@ -109,3 +109,40 @@ test("startup paths that do not adopt handed-over children end them by identity"
     await root.stop().catch(() => {});
   }
 }));
+
+test("an unsafe FIFO directory ends handed children but still restores the root's own inbox", async () => withTmp(async (dir) => {
+  const { mkdirSync } = await import("node:fs");
+  const sessionId = `fifo-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  mkdirSync(join(dir, "pi-subagent"), { mode: 0o700 });
+  mkdirSync(join(dir, "pi-subagent", `${sessionId}.fifo`), { mode: 0o755 }); // group/other may enter
+  const { chmodSync } = await import("node:fs");
+  chmodSync(join(dir, "pi-subagent", `${sessionId}.fifo`), 0o755);
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise<NodeJS.Signals | null>((resolve) => sleeper.once("exit", (_code, signal) => resolve(signal)));
+  depositReloadHandoff({
+    rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`),
+    agents: [{ agentId: "x", connectionId: "c", secret: "s", rpc: { pid: sleeper.pid!, processIdentity: getProcessIdentity(sleeper.pid!)!, fifoIn: join(dir, "x.in"), fifoOut: join(dir, "x.out"), stdoutRemainder: "" } }],
+    rootInbox: { items: [{ message: { customType: "pi-subagent-message", content: "inbox survives", display: true, details: {} }, deliverAs: "followUp" }], paused: false },
+  }, 60_000);
+  const root = generation(dir, sessionId, new FakeNativeStatePort({ rootSessionId: sessionId }));
+  try {
+    await root.start("reload");
+    assert.equal(await Promise.race([exited, sleep(2_000).then(() => "still running")]), "SIGTERM");
+    for (let attempt = 0; attempt < 100 && !root.sent.length; attempt++) await sleep(10);
+    assert.match(root.sent[0]?.content ?? "", /inbox survives/);
+  } finally { await root.stop().catch(() => {}); if (sleeper.exitCode === null) sleeper.kill("SIGKILL"); }
+}));
+
+test("an unsafe shared bridge directory fails closed instead of binding there", async () => withTmp(async (dir) => {
+  const { chmodSync, mkdirSync } = await import("node:fs");
+  const sessionId = `unsafe-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  mkdirSync(join(dir, "pi-subagent"));
+  chmodSync(join(dir, "pi-subagent"), 0o777);
+  const root = generation(dir, sessionId, new FakeNativeStatePort({ rootSessionId: sessionId }));
+  await assert.rejects(root.start(), /PI_SUBAGENT_BRIDGE_DIRECTORY_UNSAFE/);
+  const { existsSync } = await import("node:fs");
+  assert.equal(existsSync(join(dir, "pi-subagent", `${sessionId}.sock`)), false);
+  await root.stop().catch(() => {});
+}));

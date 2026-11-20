@@ -67,7 +67,8 @@ test("dispose drops pending messages and refuses new ones", () => {
   const box = new MessageBox(send, { windowMs: 10000 });
   box.enqueue({ message: { customType: "pi-subagent-message", content: "A", display: true, details: { messageId: "a" } }, deliverAs: "followUp" });
   box.dispose();
-  box.enqueue({ message: { customType: "pi-subagent-message", content: "B", display: true, details: { messageId: "b" } }, deliverAs: "followUp" });
+  // Refused loudly: the caller must not acknowledge an arrival nobody will deliver.
+  assert.throws(() => box.enqueue({ message: { customType: "pi-subagent-message", content: "B", display: true, details: { messageId: "b" } }, deliverAs: "followUp" }), /MESSAGE_BOX_SEALED/);
   assert.equal(injections.length, 0);
 });
 

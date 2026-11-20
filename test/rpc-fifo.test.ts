@@ -221,3 +221,41 @@ test("a detached client is garbage-collectable while its process keeps running",
   const output = execFileSync(process.execPath, ["--expose-gc", "--experimental-transform-types", "--no-warnings", join(process.cwd(), "test/fixtures/detach-gc-probe.ts")], { encoding: "utf8", timeout: 30_000 });
   assert.deepEqual(JSON.parse(output.trim().split("\n").at(-1)!), { collected: true, childAlive: true }, "nothing in the process keeps the old generation's client alive");
 });
+
+test("a write below the high-water mark that completes late still lets detach succeed", async () => withDir(async (dir) => {
+  const { constants, openSync, writeSync, closeSync } = await import("node:fs");
+  const client = spawnFake(dir);
+  try {
+    await client.request({ type: "stall_stdin", ms: 300 });
+    // Fill the child's stdin pipe from outside while it does not read, so the next small command stays
+    // queued in this client without ever crossing the high-water mark: no drain event will follow it.
+    const filler = openSync(join(dir, "child.rpc-in"), constants.O_WRONLY | constants.O_NONBLOCK);
+    try { for (let n = 0; ; n++) writeSync(filler, `${JSON.stringify({ type: "echo", id: `fill-${n}` })}\n`); }
+    catch (error) { assert.equal((error as NodeJS.ErrnoException).code, "EAGAIN"); }
+    finally { closeSync(filler); }
+    const small = client.request({ type: "echo", text: "s".repeat(1024) });
+    await sleep(10);
+    const record = await client.detach(3_000);
+    // Answered before reading stopped, or rejected by the detach: both are correct; it is never lost silently.
+    const outcome = await small.then(() => "answered", (error: Error) => error.message);
+    assert.ok(outcome === "answered" || /detached/.test(outcome), outcome);
+    const next = RpcClient.attach(record, { timeoutMs: 5_000 });
+    assert.equal((await next.request({ type: "echo", text: "after" })).success, true, "the queued command arrived whole");
+    await next.close(2_000);
+  } finally { if (client.detachable) await client.close(2_000); }
+}));
+
+test("a dialog request among the replayed bytes is auto-cancelled by the attaching generation", async () => withDir(async (dir) => {
+  const first = spawnFake(dir);
+  let second: RpcClient | undefined;
+  try {
+    // The child awaits an answer for d9; the request line itself sits in the bytes handed over undecoded.
+    await first.request({ type: "dialog_registered", dialogId: "d9", id: "origin-d9" }, 300).catch(() => {});
+    const record = await first.detach();
+    record.stdoutRemainder = Buffer.from(`${JSON.stringify({ type: "extension_ui_request", id: "d9", method: "select", title: "pick", options: ["a"] })}\n`).toString("base64");
+    second = RpcClient.attach(record, { timeoutMs: 5_000 });
+    const events = collect(second);
+    const answered = await waitFor(events, (event) => event.type === "response" && event.id === "origin-d9");
+    assert.deepEqual(answered.data, { cancelled: true });
+  } finally { await second?.close(2_000); }
+}));

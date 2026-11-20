@@ -445,11 +445,11 @@ export class NativeProcessRuntime implements AgentRuntime {
     if (this.detached) return { exited: true, observedAt: new Date().toISOString() };
     if (!this.rpc && this.unattached) {
       const record = this.unattached;
-      this.unattached = undefined;
       this.cancelPendingConnection(agent);
       this.unsubscribeBridge?.(); this.unsubscribeBridge = undefined;
       const exited = await terminateAndConfirm(record, this.options.controlTimeoutMs ?? 5_000);
-      if (exited) for (const path of [record.fifoIn, record.fifoOut]) rmSync(path, { force: true });
+      // Keep the record until the exit is confirmed, so a later close can try again.
+      if (exited) { this.unattached = undefined; for (const path of [record.fifoIn, record.fifoOut]) rmSync(path, { force: true }); }
       return { exited, observedAt: new Date().toISOString() };
     }
     if (!this.rpc) {

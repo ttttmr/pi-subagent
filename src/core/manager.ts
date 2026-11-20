@@ -784,6 +784,9 @@ export class AgentManager {
       open.push({ agent, runtime });
     }
     const handoffs: AgentRuntimeHandoff[] = [];
+    // Deepest first: once a parent is released, no descendant still owned by this generation can emit an
+    // event (turn error, fault, receipt) that would need that parent's runtime to be delivered.
+    open.reverse();
     try {
       for (const { agent, runtime } of open) {
         handoffs.push(await runtime.detach!(agent));
@@ -801,10 +804,12 @@ export class AgentManager {
    * agent operation, so a reload or close that starts meanwhile sees the Agent as changing state (handoff
    * refuses, close waits) and two generations never own the process at once. `attach` must subscribe
    * synchronously; it runs within the same microtask turn as this call. When attaching fails the runtime
-   * closes the process: a confirmed exit stops the Agent (it restarts with new code on its next wake), an
-   * unconfirmed one leaves it unknown. `abandon` ends the process when no runtime could even be created.
+   * closes the process. Only a confirmed exit releases the runtime: the Agent is stopped (it restarts with
+   * new code on its next wake), or a close queued meanwhile finds it gone. Otherwise the runtime stays, so
+   * the Agent is unknown with an owner a later close can retry, never "exited" for lack of a runtime.
+   * `abandon` ends the process when no runtime could even be created and resolves whether it confirmed that.
    */
-  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>, abandon: () => void): Promise<AgentRuntime> {
+  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>, abandon: () => Promise<boolean>): Promise<AgentRuntime> {
     return this.withAgentOperation(agentId, async () => {
       let runtime: AgentRuntime;
       try {
@@ -813,22 +818,29 @@ export class AgentManager {
         runtime = this.runtimeFactory.create(agent);
         this.setRuntime(agentId, runtime);
       } catch (error) {
-        abandon();
-        if (this.state.getAgent(agentId)?.state === "open") this.stop(agentId, "unknown");
+        const exited = await abandon().catch(() => false);
+        this.recordAdoptFailure(agentId, exited);
         throw error;
       }
       try { await attach(runtime, this.requireAgent(agentId)); return runtime; }
       catch (error) {
         let exited = false;
         try { exited = (await runtime.close(this.requireAgent(agentId))).exited; } catch { /* unconfirmed */ }
-        if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
-        if (this.requireAgent(agentId).state === "open") {
-          if (exited) this.stop(agentId, "unknown");
-          else this.state.markCloseUnconfirmed(agentId);
-        }
+        if (exited && this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
+        this.recordAdoptFailure(agentId, exited);
         throw error;
       }
     });
+  }
+
+  private recordAdoptFailure(agentId: string, exited: boolean): void {
+    const state = this.state.getAgent(agentId)?.state;
+    if (!state || state === "closed" || state === "unknown") return;
+    // A close queued behind this adoption (state closing) completes from the evidence: after a confirmed
+    // exit it finds no runtime, otherwise it finds the runtime still registered and tries again itself.
+    if (state === "closing") return;
+    if (exited) this.stop(agentId, "unknown");
+    else this.state.markCloseUnconfirmed(agentId);
   }
 
   private descendantsOf(agentId: string): AgentRecord[] {

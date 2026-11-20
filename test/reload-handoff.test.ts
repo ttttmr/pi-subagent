@@ -99,8 +99,8 @@ test("adopt registers an attached runtime, and a failed attach stops the Agent",
   await manager.handoff("r");
   const adoptedRuntimes = new Map<string, HandoffRuntime>();
   const next = new AgentManager(port, { create(agent) { const runtime = new HandoffRuntime(); adoptedRuntimes.set(agent.agentId, runtime); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
-  await next.adopt("a", async () => observation(), () => assert.fail("abandon is only for a runtime that could not be created"));
-  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }, () => {}), /CHILD_DISCONNECTED/);
+  await next.adopt("a", async () => observation(), async () => assert.fail("abandon is only for a runtime that could not be created"));
+  await assert.rejects(next.adopt("b", async () => { throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED"); }, async () => true), /CHILD_DISCONNECTED/);
   assert.equal(next.state.getAgent("a")!.state, "open");
   assert.equal(next.state.getAgent("b")!.state, "stopped");
   assert.equal(adoptedRuntimes.get("b")!.closes, 1);
@@ -240,16 +240,16 @@ test("a child mid-adoption is not handed over again, and an unconfirmed close af
   } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
   let release!: () => void;
   const attached = new Promise<void>((resolve) => { release = resolve; });
-  const adopting = next.adopt("a", async () => { await attached; return observation(); }, () => {});
+  const adopting = next.adopt("a", async () => { await attached; return observation(); }, async () => true);
   await sleep(10);
   await assert.rejects(next.handoff("r"), /HANDOFF_UNAVAILABLE: a is changing state/);
   release();
   await adopting;
   // First failed attach: close confirmed -> stopped. Second: close unconfirmed -> unknown, never restartable.
-  await assert.rejects(next.adopt("b", async () => { throw new Error("attach failed"); }, () => {}));
+  await assert.rejects(next.adopt("b", async () => { throw new Error("attach failed"); }, async () => true));
   assert.equal(next.state.getAgent("b")!.state, "stopped");
   const third = new AgentManager(port, { create() { const runtime = new HandoffRuntime(); runtime.close = async () => ({ exited: false, observedAt: "t" }); return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
-  await assert.rejects(third.adopt("a", async () => { throw new Error("attach failed"); }, () => {}));
+  await assert.rejects(third.adopt("a", async () => { throw new Error("attach failed"); }, async () => true));
   assert.equal(third.state.getAgent("a")!.state, "unknown");
 });
 
@@ -352,4 +352,77 @@ test("a child's self-reload carries an accepted-but-unflushed inbound message to
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await server.close(); await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a close queued behind a failed adoption never reports a live process closed", async () => {
+  const { manager, port, create } = tree();
+  await create("a");
+  await manager.handoff("r");
+  let closes = 0;
+  const next = new AgentManager(port, { create() { const runtime = new HandoffRuntime(); runtime.close = async () => { closes++; return { exited: false, observedAt: "t" }; }; return runtime; } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a"]) } });
+  let fail!: () => void;
+  const gate = new Promise<void>((resolve) => { fail = resolve; });
+  const adopting = next.adopt("a", async () => { await gate; throw new Error("attach failed"); }, async () => true);
+  await sleep(5);
+  const closing = next.close("a");
+  fail();
+  await assert.rejects(adopting, /attach failed/);
+  await assert.rejects(closing, /CLOSE_NOT_CONFIRMED/);
+  assert.equal(next.state.getAgent("a")!.state, "unknown");
+  assert.equal(closes, 2, "the queued close retried through the retained runtime");
+  await assert.rejects(next.resume("a"), /STOP_NOT_CONFIRMED|CLOSE_NOT_CONFIRMED|unknown/i);
+});
+
+test("a runtime that cannot be built ends the handed process; an unconfirmed end leaves the Agent unknown", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  await manager.handoff("r");
+  const next = new AgentManager(port, { create() { throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE"); } }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
+  await assert.rejects(next.adopt("a", async () => observation(), async () => true), /PARENT_UNAVAILABLE/);
+  await assert.rejects(next.adopt("b", async () => observation(), async () => false), /PARENT_UNAVAILABLE/);
+  assert.equal(next.state.getAgent("a")!.state, "stopped");
+  assert.equal(next.state.getAgent("b")!.state, "unknown");
+});
+
+test("handoff releases descendants before their parents, so a late child event still reaches its parent", async () => {
+  const { manager, runtimes, create } = tree();
+  await create("a"); await create("b", "a");
+  const order: string[] = [];
+  const delivered: string[] = [];
+  const a = runtimes.get("a")!, b = runtimes.get("b")!;
+  Object.assign(a, { deliverTurnError: (receipt: { childAgentId: string }) => delivered.push(receipt.childAgentId) });
+  let emitB: ((event: RuntimeLifecycleEvent) => void) | undefined;
+  b.onLifecycleEvent = (listener) => { emitB = listener; return () => {}; };
+  manager.setRuntime("b", b); // re-register so the manager listens through the captured emitter
+  for (const [id, runtime] of [["a", a], ["b", b]] as const) {
+    Object.defineProperty(runtime, "detach", { get: () => async (agent: AgentRecord) => {
+      order.push(id);
+      // b's RPC client decodes one more event while it flushes.
+      if (id === "b") emitB?.({ type: "turn_error", error: "late model error", observation: observation() });
+      return { agentId: agent.agentId, connectionId: `${id}-c`, secret: "s", rpc: rpcRecord() };
+    } });
+  }
+  await manager.handoff("r");
+  assert.deepEqual(order, ["b", "a"]);
+  assert.deepEqual(delivered, ["b"], "the parent still owned by this generation was notified");
+});
+
+test("process exit is confirmed only on evidence, never by a failed identity lookup", { skip: process.platform === "linux" ? "identity comes from /proc on Linux" : false }, async () => {
+  const { isProcessGone, getProcessIdentity: identityOf } = await import("../src/lifecycle/process-identity.ts");
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  try {
+    const identity = identityOf(sleeper.pid!)!;
+    assert.equal(isProcessGone(sleeper.pid!, "some other start time"), true, "a readable, different identity is evidence");
+    const path = process.env.PATH;
+    process.env.PATH = "/nonexistent"; // ps cannot run: identity is unknown, not different
+    try {
+      assert.equal(identityOf(sleeper.pid!), undefined);
+      assert.equal(isProcessGone(sleeper.pid!, identity), false);
+      const { terminateAndConfirm } = await import("../src/native/reload-handoff.ts");
+      assert.equal(await terminateAndConfirm({ pid: sleeper.pid!, processIdentity: identity }, 200), false);
+    } finally { process.env.PATH = path; }
+    sleeper.kill("SIGKILL");
+    await new Promise((resolve) => sleeper.once("exit", resolve));
+    assert.equal(isProcessGone(sleeper.pid!, identity), true, "a missing PID is evidence");
+  } finally { if (sleeper.exitCode === null) sleeper.kill("SIGKILL"); }
 });

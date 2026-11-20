@@ -4,7 +4,7 @@ import { closeSync, constants as fsConstants, mkdirSync, openSync, rmSync } from
 import { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { getProcessIdentity } from "../lifecycle/process-identity.ts";
+import { getProcessIdentity, isProcessGone } from "../lifecycle/process-identity.ts";
 import { ensurePrivateDirectory } from "../lifecycle/private-dir.ts";
 import { MAX_RPC_LINE_BYTES, StrictJsonlDecoder, encodeJsonl } from "./line-codec.ts";
 
@@ -91,10 +91,10 @@ const ATTACHED_IDENTITY_EVERY_POLLS = 25;
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
 /**
- * Module-level and context-free: a detached ChildProcess stays referenced by libuv until the process
- * exits, so any listener left on it must not capture the client (or this generation's module state).
+ * A detached ChildProcess stays referenced by libuv until the process exits, so the listener left on it
+ * must not belong to this generation at all: a built-in no-op captures neither the client nor this module.
  */
-function ignoreDetachedChildError(): void { /* the next generation owns this process */ }
+const ignoreDetachedChildError = Function.prototype as () => void;
 
 function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
@@ -147,7 +147,9 @@ export class RpcClient {
    * start identity no longer matches, so a dead or reused PID is never adopted.
    */
   static attach(record: RpcHandoffRecord, options: RpcAttachOptions = {}): RpcClient {
-    if (getProcessIdentity(record.pid) !== record.processIdentity) throw new Error(`RPC_ATTACH_PROCESS_GONE: pid ${record.pid}`);
+    const identity = getProcessIdentity(record.pid);
+    if (identity === undefined && !isProcessGone(record.pid, record.processIdentity)) throw new Error(`RPC_ATTACH_IDENTITY_UNAVAILABLE: pid ${record.pid}`);
+    if (identity !== record.processIdentity) throw new Error(`RPC_ATTACH_PROCESS_GONE: pid ${record.pid}`);
     const client = new RpcClient(options.timeoutMs ?? 30_000);
     client.fifo = { in: record.fifoIn, out: record.fifoOut, pid: record.pid, identity: record.processIdentity };
     const remainder = Buffer.from(record.stdoutRemainder, "base64");
@@ -157,13 +159,16 @@ export class RpcClient {
     try { reader = openSync(record.fifoOut, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK); }
     catch (error) { closeSync(writer); throw error; }
     client.heldEvents = [];
-    if (remainder.length) client.pushStdout(remainder);
+    // The writer first: replayed bytes may hold a dialog request that must be auto-cancelled on stdin.
+    // New stdout only arrives on a later tick, so the remainder is still decoded before it.
     client.attachFifoStreams(reader, writer);
+    if (remainder.length) client.pushStdout(remainder);
     const pollMs = options.exitPollMs ?? 200;
     let polls = 0;
     client.exitPoll = setInterval(() => {
       polls++;
-      if (!isAlive(record.pid) || (polls % ATTACHED_IDENTITY_EVERY_POLLS === 0 && getProcessIdentity(record.pid) !== record.processIdentity)) client.onProcessExit(null, null);
+      // Only evidence of exit counts; a failed identity lookup leaves the child attached.
+      if (!isAlive(record.pid) || (polls % ATTACHED_IDENTITY_EVERY_POLLS === 0 && isProcessGone(record.pid, record.processIdentity))) client.onProcessExit(null, null);
     }, pollMs);
     client.exitPoll.unref?.();
     return client;
@@ -248,16 +253,12 @@ export class RpcClient {
     const stdin = this.stdin;
     this.detaching = true;
     try {
+      // `drain` only follows a write that exceeded the high-water mark, so watch the queue itself:
+      // writableLength reaches 0 once libuv has handed every byte to the kernel.
       if (stdin && !stdin.destroyed && stdin.writableLength > 0) {
-        const flushed = await new Promise<boolean>((resolve) => {
-          const done = (ok: boolean) => { clearTimeout(timer); stdin.off("drain", onDrain); stdin.off("error", onError); resolve(ok); };
-          const onDrain = () => done(true);
-          const onError = () => done(false);
-          const timer = setTimeout(() => done(false), flushTimeoutMs);
-          stdin.once("drain", onDrain);
-          stdin.once("error", onError);
-        });
-        if (!flushed || stdin.writableLength > 0) throw new Error("RPC_DETACH_FLUSH_FAILED: queued commands did not reach the child in time");
+        const deadline = Date.now() + flushTimeoutMs;
+        while (stdin.writableLength > 0 && !stdin.destroyed && !this.exited && Date.now() < deadline) await sleep(5);
+        if (stdin.writableLength > 0 || stdin.destroyed) throw new Error("RPC_DETACH_FLUSH_FAILED: queued commands did not reach the child in time");
       }
       if (this.exited) throw new Error("RPC_DETACH_UNAVAILABLE: process exited");
     } finally { this.detaching = false; }

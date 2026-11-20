@@ -14,6 +14,20 @@ import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS, CHILD_RELOAD_CO
 import type { AgentActivity, AgentState } from "./core/types.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
+/** Frames a child generation queued for its parent, carried to its next generation (plain data). */
+const OUTBOUND_HANDOFF_KEY = Symbol.for("pi-subagents.child-outbound-handoff");
+function depositOutboundHandoff(agentId: string, frames: readonly BridgeMessage[]): void {
+  if (!frames.length) return;
+  const holder = globalThis as unknown as Record<symbol, Record<string, BridgeMessage[]> | undefined>;
+  (holder[OUTBOUND_HANDOFF_KEY] ??= {})[agentId] = JSON.parse(JSON.stringify(frames)) as BridgeMessage[];
+}
+function takeOutboundHandoff(agentId: string): BridgeMessage[] {
+  const store = (globalThis as unknown as Record<symbol, Record<string, BridgeMessage[]> | undefined>)[OUTBOUND_HANDOFF_KEY];
+  const frames = store?.[agentId] ?? [];
+  if (store) delete store[agentId];
+  return frames;
+}
+
 async function waitForBridgeResult<T>(result: Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   if (!signal) return result;
@@ -147,6 +161,10 @@ export default function childExtension(pi: ExtensionAPI): void {
     box = createBox(ctx);
     // After this session's own reload: the previous generation's uncommitted inbox, as plain data.
     const inbox = event.reason === "reload" ? takeMessageBoxHandoff(agentId) : undefined;
+    // Restore before connecting, so the previous generation's items stay ahead of anything the parent
+    // replays on reconnect; inject nothing until the link is back (delivered frames need it).
+    box.hold();
+    if (inbox) box.restore(inbox);
     watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
     watchdog.start();
     // An announced parent reload keeps this process: reconnect while the parent process is still alive.
@@ -226,8 +244,9 @@ export default function childExtension(pi: ExtensionAPI): void {
     });
     // After a self-reload the parent may be reloading as well, so a missing socket is retried while it
     // lives; a final failure fires parentLost, never a child left running without its parent link.
+    if (event.reason === "reload") bridge.preloadOutbound(takeOutboundHandoff(agentId));
     await bridge.connect(undefined, { retry: event.reason === "reload" });
-    if (inbox) box.restore(inbox);
+    box.release();
   });
 
   pi.registerTool({
@@ -294,11 +313,14 @@ export default function childExtension(pi: ExtensionAPI): void {
     prepareArguments: prepareAgentArgs("agent_list"),
     execute: async (_id, params, signal) => request({ type: "child_action", requestId: randomUUID(), action: "list", ...normalizeAgentArgs("agent_list", params as Record<string, unknown>) }, signal) });
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event) => {
     shuttingDown = true;
     box?.dispose();
     box = undefined;
     watchdog?.stop();
+    // A self-reload keeps frames still queued for the parent (it may be reloading too): the next
+    // generation sends them first. Taken before close, which would drop them.
+    if (event?.reason === "reload") depositOutboundHandoff(agentId, bridge?.takeOutbound() ?? []);
     bridge?.close();
   });
 }

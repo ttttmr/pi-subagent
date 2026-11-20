@@ -22,7 +22,7 @@ import { createChildSessionFile } from "./native/child-session.ts";
 import { createForkedChildSession, resolveAgentForkSession } from "./native/fork-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
-import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
+import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff, terminateAndConfirm, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
 import { ensurePrivateDirectory } from "./lifecycle/private-dir.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
@@ -393,14 +393,19 @@ export default function rootExtension(pi: ExtensionAPI): void {
       owner.acquire();
       const treeDir = join(tmpdir(), "pi-subagent");
       // Create and verify the shared directory before peers check it and before any FIFO work.
+      // Fail closed: children send their reusable bridge credentials to a socket in this directory.
       const treeDirCheck = ensurePrivateDirectory(treeDir);
+      if (!treeDirCheck.safe) throw new Error(`PI_SUBAGENT_BRIDGE_DIRECTORY_UNSAFE: ${treeDir}: ${treeDirCheck.reason}`);
       bridge = new BridgeServer({ path: join(treeDir, `${ctx.sessionManager.getSessionId()}.sock`) });
       // FIFOs live in a directory only the owner-lock holder uses, so anything there that is not being handed
-      // over belongs to children of an earlier run that ended without cleanup. An unsafe location disables
-      // FIFOs (and with them reload handoff); children then use anonymous pipes.
+      // over belongs to children of an earlier run that ended without cleanup. An unsafe FIFO directory
+      // disables FIFOs (and with them handing children over); children then use anonymous pipes.
       const candidateFifoDir = join(treeDir, `${ctx.sessionManager.getSessionId()}.fifo`);
-      const fifoDir = treeDirCheck.safe && ensurePrivateDirectory(candidateFifoDir).safe ? candidateFifoDir : null;
-      const handoff = fifoDir && handed.value?.bridgePath === bridge.path ? handed.value : undefined;
+      const fifoDir = ensurePrivateDirectory(candidateFifoDir).safe ? candidateFifoDir : null;
+      const sameTree = handed.value?.bridgePath === bridge.path ? handed.value : undefined;
+      // Children need the FIFOs; the root's own inbox is plain memory and is restored either way.
+      const handoff = fifoDir ? sameTree : undefined;
+      const rootInbox = sameTree?.rootInbox;
       if (fifoDir) removeStaleFifos(fifoDir, handoff?.agents ?? []);
       treeFifoDir = fifoDir ?? undefined;
       // Credentials first, so a child reconnecting the moment the socket listens is admitted and its frames queue.
@@ -408,7 +413,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       const statePort = new ExtensionStatePort(pi, sessionView);
       const childExtensionPath = fileURLToPath(new URL("./child-extension.ts", import.meta.url));
       if (!getProcessIdentity(process.pid)) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
-      const inboxMessageIds = new Set((handoff?.rootInbox?.items ?? []).flatMap((item) => agentDeliveryMessageIds(item.message)));
+      const inboxMessageIds = new Set((rootInbox?.items ?? []).flatMap((item) => agentDeliveryMessageIds(item.message)));
       manager = new AgentManager(statePort, { create: (agent) => {
         if (agent.agentId === rootAgentId) {
           rootRuntime = new RootRuntime(pi, { pid: process.pid, sessionFile: rootSessionFile, model: agent.model, thinkingLevel: agent.thinkingLevel, connectionId: rootAgentId, observedAt: new Date().toISOString() }, (id) => manager?.state.getAgent(id)?.name); return rootRuntime;
@@ -421,7 +426,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       } }, undefined, undefined, undefined, { live: { agentIds: new Set(handoff?.agents.map((agent) => agent.agentId)), messageIds: inboxMessageIds } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
-      if (handoff?.rootInbox?.items.length) rootRuntime?.restoreInbound(handoff.rootInbox);
+      if (rootInbox?.items.length) rootRuntime?.restoreInbound(rootInbox);
       attachAgentUi(ctx, manager.state, rootAgentId, false);
       startPeers(bridge, manager, ctx);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
@@ -433,7 +438,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
       // Adoption subscribes each child's bridge frames and FIFO synchronously (within this microtask turn),
       // before the socket accepts connections, so frames a reconnecting child replays cannot go unobserved.
       let adoption: Promise<void> | undefined;
-      if (handoff) { handed.value = undefined; adoption = adoptHandedOffChildren(handoff, activeManager); }
+      if (handoff) { handed.value = undefined; adoption = adoptHandedOffChildren(handoff, activeManager, activeBridge); }
       await bridge.listen();
       // Reattached and verified before startup ends, so the next reload finds every adopted child settled.
       // A child that cannot answer in time stays mid-adoption: a reload meanwhile falls back to stopping
@@ -446,14 +451,20 @@ export default function rootExtension(pi: ExtensionAPI): void {
     } catch (error) { startupError = error; await shutdown().catch(() => {}); throw error; }
   };
   /** Reattach each handed-off child, then ask it to reload its own extensions once its turn ends. */
-  const adoptHandedOffChildren = async (handed: RootReloadHandoff, current: AgentManager): Promise<void> => {
+  const adoptHandedOffChildren = async (handed: RootReloadHandoff, current: AgentManager, activeBridge: BridgeServer): Promise<void> => {
     const reloads: Array<() => Promise<void>> = [];
     await Promise.allSettled(handed.agents.map(async (item) => {
       const awaitingRead = current.state.getMessages().filter((message) => message.toAgentId === item.agentId && message.status === "accepted").map((message) => message.messageId);
       const runtime = await current.adopt(item.agentId, async (created, agent) => {
         if (!(created instanceof NativeProcessRuntime)) throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: runtime cannot attach");
         return created.attach(agent, item, awaitingRead);
-      }, () => terminateHandedOffChildren([item]));
+      }, async () => {
+        // No runtime could be built: revoke what this generation registered for it, then end it by identity.
+        activeBridge.cancelAgentConnection(item.agentId, item.connectionId);
+        const exited = await terminateAndConfirm(item.rpc, 5_000);
+        if (exited) terminateHandedOffChildren([item]); // removes its FIFOs; the process is already gone
+        return exited;
+      });
       reloads.push(async () => {
         const agent = current.state.getAgent(item.agentId);
         if (runtime.requestReload && agent?.state === "open") await runtime.requestReload(agent);
@@ -558,6 +569,8 @@ export default function rootExtension(pi: ExtensionAPI): void {
         if (acknowledged) { quiet = true; break; }
       }
       if (!quiet) throw new Error("PI_SUBAGENT_RELOAD_NOT_QUIET: children or bridge requests did not settle");
+      // From here this generation admits no new connection: a late one is sent on to the next generation.
+      activeBridge.freezeAdmission();
       handoffs = await current.handoff(rootAgentId);
     } catch (error) {
       const detached = (error as { detached?: AgentRuntimeHandoff[] }).detached;
