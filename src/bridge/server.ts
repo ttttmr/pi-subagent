@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { createServer, connect, type Server, type Socket } from "node:net";
-import { createBridgeDecoder, encodeBridgeMessage, isBridgeMessage, MAX_BRIDGE_LINE_BYTES } from "./protocol.ts";
+import { BRIDGE_PROTOCOL_VERSION, createBridgeDecoder, encodeBridgeMessage, isBridgeMessage, MAX_BRIDGE_LINE_BYTES } from "./protocol.ts";
 import type { BridgeMessage } from "./protocol.ts";
 import { StrictJsonlDecoder } from "../rpc/line-codec.ts";
 import { encodePeerFrame, isPeerFrame, isPeerRequestType, PEER_REQUEST_TIMEOUT_MS } from "../peer/protocol.ts";
@@ -12,6 +12,12 @@ import type { PeerRequestFrame, PeerResponseFrame } from "../peer/protocol.ts";
 export const BRIDGE_DEFAULT_MAX_CONNECTIONS = 500;
 /** An unauthenticated socket is destroyed after this long so a stalled peer cannot hold a slot. */
 export const BRIDGE_HELLO_TIMEOUT_MS = 10_000;
+/** How long a reloading peer may stay away before its connection counts as lost. */
+export const BRIDGE_RECONNECT_GRACE_MS = 30_000;
+/** Frames held for one reconnecting peer; beyond this a send reports failure instead of growing memory. */
+export const BRIDGE_RECONNECT_QUEUE_MAX = 1_000;
+/** Handshake frames the transport consumes itself; message handlers never see them. */
+const RELOAD_FRAMES = new Set(["parent_reloading", "parent_reloading_ack", "reloading", "reloading_ack", "reload_cancelled"]);
 
 export interface BridgeServerOptions {
   path: string;
@@ -20,6 +26,8 @@ export interface BridgeServerOptions {
   maxConnections?: number;
   /** Time in ms before an unauthenticated socket is destroyed; defaults to 10s. */
   helloTimeoutMs?: number;
+  /** How long a reloading child may stay away before it counts as disconnected; defaults to 30s. */
+  reconnectGraceMs?: number;
 }
 
 /** Authenticates one expected Agent connection generation per socket. */
@@ -34,6 +42,12 @@ export class BridgeServer {
   private readonly socketGenerations = new WeakMap<Socket, string>();
   private readonly handlers = new Set<(message: BridgeMessage, socket: Socket) => void>();
   private readonly disconnectHandlers = new Set<(agentId: string, connectionId: string) => void>();
+  /**
+   * Agents whose frames are queued because they are reloading (announced with `reloading`) or, after a root
+   * reload, have not reconnected yet. The grace timer starts once no socket remains.
+   */
+  private readonly reconnecting = new Map<string, { queue: BridgeMessage[]; timer?: ReturnType<typeof setTimeout> }>();
+  private readonly parentReloadAcks = new Map<Socket, () => void>();
   /** Answers one peer request; absent when peers are disabled, in which case peer connections are dropped silently. */
   private peerHandler?: (frame: PeerRequestFrame) => Promise<PeerResponseFrame | undefined>;
   private listening = false;
@@ -51,7 +65,10 @@ export class BridgeServer {
 
   get path(): string { return this.options.path; }
 
-  /** Reserves a launch-bound connection generation before a child is spawned. */
+  /**
+   * Reserves a connection generation before a child is spawned. The credentials stay valid for the life of
+   * the child process, so it can reconnect after either side reloads; one live connection at a time.
+   */
   authorizeAgentConnection(agentId: string, connectionId: string): string {
     const active = this.activeConnections.get(agentId);
     if (active && !active.destroyed) throw new Error(`BRIDGE_AGENT_ALREADY_CONNECTED: ${agentId}`);
@@ -60,10 +77,74 @@ export class BridgeServer {
     return secret;
   }
 
-  /** Release a launch reservation for a child that never authenticated (spawn failure or close before connect). */
+  /** Revoke a child's credentials (spawn failure, close, exit) and drop anything queued for it. */
   cancelAgentConnection(agentId: string, connectionId: string): void {
     const expected = this.expectedConnections.get(agentId);
-    if (expected?.connectionId === connectionId) this.expectedConnections.delete(agentId);
+    if (expected?.connectionId !== connectionId) return;
+    this.expectedConnections.delete(agentId);
+    const pending = this.reconnecting.get(agentId);
+    if (pending) { clearTimeout(pending.timer); this.reconnecting.delete(agentId); }
+  }
+
+  /** Plain-data credentials for a reload handoff. */
+  getAgentCredentials(agentId: string): { connectionId: string; secret: string } | undefined {
+    const expected = this.expectedConnections.get(agentId);
+    return expected ? { ...expected } : undefined;
+  }
+
+  /**
+   * Accept a child that outlived the previous root generation. Frames for it queue until it reconnects;
+   * without a reconnect inside the grace period its connection counts as lost.
+   */
+  restoreAgentConnection(agentId: string, connectionId: string, secret: string): void {
+    this.expectedConnections.set(agentId, { connectionId, secret });
+    this.holdForReconnect(agentId);
+    this.armReconnectGrace(agentId);
+  }
+
+  /**
+   * Root reload: tell every connected child to queue its outbound frames and resolve once each has
+   * acknowledged (or gone). Frames a child sent before its ack still reach the handlers, in order.
+   */
+  async announceParentReload(timeoutMs = 2_000): Promise<void> {
+    const waits: Promise<void>[] = [];
+    for (const socket of this.activeConnections.values()) {
+      if (socket.destroyed || !socket.writable) continue;
+      waits.push(new Promise<void>((resolve) => {
+        const done = () => { this.parentReloadAcks.delete(socket); resolve(); };
+        this.parentReloadAcks.set(socket, done);
+        socket.once("close", done);
+        socket.write(encodeBridgeMessage({ type: "parent_reloading" }));
+      }));
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(waits), new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
+    clearTimeout(timer);
+  }
+
+  private holdForReconnect(agentId: string): void {
+    if (!this.reconnecting.has(agentId)) this.reconnecting.set(agentId, { queue: [] });
+  }
+
+  private armReconnectGrace(agentId: string, graceMs = this.options.reconnectGraceMs ?? BRIDGE_RECONNECT_GRACE_MS): void {
+    const pending = this.reconnecting.get(agentId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      if (this.reconnecting.get(agentId) !== pending) return;
+      this.reconnecting.delete(agentId);
+      const connectionId = this.expectedConnections.get(agentId)?.connectionId;
+      if (connectionId && !this.activeConnections.has(agentId)) for (const handler of this.disconnectHandlers) handler(agentId, connectionId);
+    }, graceMs);
+    pending.timer.unref?.();
+  }
+
+  private flushReconnectQueue(agentId: string, socket: Socket): void {
+    const pending = this.reconnecting.get(agentId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.reconnecting.delete(agentId);
+    for (const message of pending.queue) socket.write(encodeBridgeMessage(message));
   }
 
   getAgentId(socket: Socket): string | undefined { return this.socketAgents.get(socket); }
@@ -75,7 +156,9 @@ export class BridgeServer {
    */
   setPeerHandler(handler: ((frame: PeerRequestFrame) => Promise<PeerResponseFrame | undefined>) | undefined): void { this.peerHandler = handler; }
 
+  /** Connected, or reloading with frames queued for its reconnect. */
   isAgentConnected(agentId: string, connectionId: string): boolean {
+    if (this.reconnecting.has(agentId)) return this.expectedConnections.get(agentId)?.connectionId === connectionId;
     const socket = this.activeConnections.get(agentId);
     return !!socket && !socket.destroyed && this.socketGenerations.get(socket) === connectionId;
   }
@@ -105,6 +188,12 @@ export class BridgeServer {
 
   /** Targeted send to one authenticated agent connection; false when absent/gone. */
   sendToAgent(agentId: string, message: BridgeMessage): boolean {
+    const pending = this.reconnecting.get(agentId);
+    if (pending) {
+      if (pending.queue.length >= BRIDGE_RECONNECT_QUEUE_MAX) return false;
+      pending.queue.push(message);
+      return true;
+    }
     const socket = this.activeConnections.get(agentId);
     return socket ? this.send(socket, message) : false;
   }
@@ -138,6 +227,8 @@ export class BridgeServer {
     this.sockets.clear();
     this.activeConnections.clear();
     this.disconnectHandlers.clear();
+    for (const pending of this.reconnecting.values()) clearTimeout(pending.timer);
+    this.reconnecting.clear();
     if (!this.listening) return;
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     this.listening = false;
@@ -166,18 +257,27 @@ export class BridgeServer {
       if (socket.destroyed || socket.writableEnded) return;
       if (!authenticated) {
         const expected = message.type === "hello" ? this.expectedConnections.get(message.agentId) : undefined;
-        if (message.type !== "hello" || !expected || expected.connectionId !== message.connectionId || expected.secret !== message.token || this.activeConnections.has(message.agentId)) {
+        if (message.type === "hello" && message.protocol !== undefined && message.protocol !== BRIDGE_PROTOCOL_VERSION) {
+          socket.end(encodeBridgeMessage({ type: "error", code: "BRIDGE_PROTOCOL_MISMATCH", message: `bridge protocol ${message.protocol} is not ${BRIDGE_PROTOCOL_VERSION}` }));
+          return;
+        }
+        // A reloading child may reconnect before this side has processed its old socket's close.
+        const previous = message.type === "hello" ? this.activeConnections.get(message.agentId) : undefined;
+        const replacesReloading = !!previous && this.reconnecting.has((message as { agentId: string }).agentId);
+        if (message.type !== "hello" || !expected || expected.connectionId !== message.connectionId || expected.secret !== message.token || (previous && !previous.destroyed && !replacesReloading)) {
           socket.end(encodeBridgeMessage({ type: "error", code: "BRIDGE_AUTH_FAILED", message: "invalid agent connection generation" }));
           return;
         }
+        if (previous && replacesReloading) { this.activeConnections.delete(message.agentId); previous.destroy(); }
         authenticated = true;
         clearHelloTimeout();
-        this.expectedConnections.delete(message.agentId);
         this.activeConnections.set(message.agentId, socket);
         this.socketAgents.set(socket, message.agentId);
         this.socketGenerations.set(socket, message.connectionId);
         socket.write(encodeBridgeMessage({ type: "hello_ack", connectionId: message.connectionId }));
+        this.flushReconnectQueue(message.agentId, socket);
       }
+      if (RELOAD_FRAMES.has(message.type)) { this.handleReloadFrame(message, socket); return; }
       for (const handler of this.handlers) handler(message, socket);
     };
     const handlePeer = (frame: PeerRequestFrame) => {
@@ -217,25 +317,57 @@ export class BridgeServer {
     socket.on("error", () => { clearHelloTimeout(); this.removeSocket(socket); });
   }
 
+  private handleReloadFrame(message: BridgeMessage, socket: Socket): void {
+    const agentId = this.socketAgents.get(socket);
+    if (!agentId || this.activeConnections.get(agentId) !== socket) return;
+    if (message.type === "parent_reloading_ack") { this.parentReloadAcks.get(socket)?.(); return; }
+    if (message.type === "reloading") {
+      // Frames written before this ack were already read by the child; later ones wait for its reconnect.
+      this.holdForReconnect(agentId);
+      socket.write(encodeBridgeMessage({ type: "reloading_ack" }));
+      return;
+    }
+    if (message.type === "reload_cancelled") this.flushReconnectQueue(agentId, socket);
+  }
+
   private removeSocket(socket: Socket): void {
     this.sockets.delete(socket);
+    this.parentReloadAcks.get(socket)?.();
     const agentId = this.socketAgents.get(socket);
     const connectionId = this.socketGenerations.get(socket);
     if (agentId && this.activeConnections.get(agentId) === socket) {
       this.activeConnections.delete(agentId);
+      // A reloading child is expected back; its loss is reported only when the grace period ends.
+      if (this.reconnecting.has(agentId)) { this.armReconnectGrace(agentId); return; }
       if (connectionId) for (const handler of this.disconnectHandlers) handler(agentId, connectionId);
     }
   }
 }
 
-/** Connects one child Agent to its launch-authorized bridge generation. */
+export interface BridgeClientReconnectOptions {
+  /** Checked when the parent announced a reload and the socket then closed; false means the parent is gone. */
+  canReconnect: () => boolean;
+  graceMs?: number;
+  /** First retry delay; doubles up to 500 ms. */
+  initialDelayMs?: number;
+}
+
+/**
+ * Connects one child Agent to its launch-authorized bridge generation. Disconnect handlers fire only once
+ * the connection is finally lost: an announced parent reload is bridged by reconnecting with the same
+ * credentials, with outbound frames queued meanwhile.
+ */
 export class BridgeClient {
   private socket?: Socket;
   private readonly handlers = new Set<(message: BridgeMessage) => void>();
   private readonly pendingHello = new Map<string, (error?: Error) => void>();
   private readonly disconnectHandlers = new Set<() => void>();
+  /** connected: write through. parentReloading/reconnecting: queue. closed: refuse. */
+  private state: "idle" | "connected" | "parentReloading" | "reconnecting" | "closed" = "idle";
+  private outbound: BridgeMessage[] = [];
+  private reloadAck?: () => void;
 
-  constructor(private readonly path: string, private readonly agentId: string, private readonly token: string, private readonly connectionId: string = randomUUID()) {}
+  constructor(private readonly path: string, private readonly agentId: string, private readonly token: string, private readonly connectionId: string = randomUUID(), private readonly reconnect?: BridgeClientReconnectOptions) {}
 
   onMessage(handler: (message: BridgeMessage) => void): () => void {
     this.handlers.add(handler);
@@ -248,7 +380,12 @@ export class BridgeClient {
   }
 
   async connect(timeoutMs = 5_000): Promise<void> {
-    if (this.socket) return;
+    if (this.socket || this.state === "closed") return;
+    await this.open(timeoutMs);
+    this.state = "connected";
+  }
+
+  private async open(timeoutMs: number): Promise<void> {
     const socket = connect(this.path);
     this.socket = socket;
     const decoder = createBridgeDecoder((message) => {
@@ -258,6 +395,12 @@ export class BridgeClient {
         const finish = this.pendingHello.get("hello");
         if (finish) { this.pendingHello.delete("hello"); finish(); }
       }
+      if (message.type === "parent_reloading") {
+        if (this.state === "connected") this.state = "parentReloading";
+        socket.write(encodeBridgeMessage({ type: "parent_reloading_ack" }));
+        return;
+      }
+      if (message.type === "reloading_ack") { this.reloadAck?.(); return; }
       for (const handler of this.handlers) handler(message);
     }, (_line, error) => { this.failHello(error); socket.destroy(); });
     socket.on("data", (chunk) => decoder.push(chunk));
@@ -265,27 +408,105 @@ export class BridgeClient {
     socket.on("error", (error) => this.failHello(error));
     socket.on("close", () => {
       this.failHello(new Error("BRIDGE_CLOSED: connection closed before handshake"));
-      if (this.socket === socket) this.socket = undefined;
-      for (const handler of this.disconnectHandlers) handler();
+      if (this.socket !== socket) return;
+      this.socket = undefined;
+      this.onSocketClosed();
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => this.failHello(new Error("BRIDGE_HELLO_TIMEOUT: bridge hello timeout")), timeoutMs);
       this.pendingHello.set("hello", (error) => {
         clearTimeout(timer);
-        if (error) { socket.destroy(); this.socket = undefined; reject(error); } else resolve();
+        if (error) { if (this.socket === socket) this.socket = undefined; socket.destroy(); reject(error); } else resolve();
       });
-      socket.write(encodeBridgeMessage({ type: "hello", agentId: this.agentId, token: this.token, connectionId: this.connectionId }));
+      socket.write(encodeBridgeMessage({ type: "hello", agentId: this.agentId, token: this.token, connectionId: this.connectionId, protocol: BRIDGE_PROTOCOL_VERSION }));
     });
   }
 
+  private onSocketClosed(): void {
+    if (this.state === "parentReloading" && this.reconnect?.canReconnect()) {
+      this.state = "reconnecting";
+      void this.reconnectLoop();
+      return;
+    }
+    if (this.state === "reconnecting") return; // a failed attempt inside the loop
+    this.finalDisconnect();
+  }
+
+  private async reconnectLoop(): Promise<void> {
+    const options = this.reconnect!;
+    const deadline = Date.now() + (options.graceMs ?? BRIDGE_RECONNECT_GRACE_MS);
+    let delay = options.initialDelayMs ?? 50;
+    while (this.state === "reconnecting" && Date.now() < deadline && options.canReconnect()) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (this.state !== "reconnecting") return;
+      try {
+        await this.open(Math.max(100, Math.min(5_000, deadline - Date.now())));
+      } catch (error) {
+        // Refused credentials or protocol will not get better by retrying.
+        if (error instanceof Error && /BRIDGE_(AUTH_FAILED|PROTOCOL_MISMATCH|GENERATION_MISMATCH)/.test(error.message)) break;
+        delay = Math.min(500, delay * 2);
+        continue;
+      }
+      this.state = "connected";
+      const queued = this.outbound;
+      this.outbound = [];
+      for (const message of queued) this.socket?.write(encodeBridgeMessage(message));
+      return;
+    }
+    if (this.state === "reconnecting") this.finalDisconnect();
+  }
+
+  private finalDisconnect(): void {
+    if (this.state === "closed") return;
+    this.state = "closed";
+    this.outbound = [];
+    for (const handler of this.disconnectHandlers) handler();
+  }
+
   send(message: BridgeMessage): void {
+    if (this.state === "parentReloading" || this.state === "reconnecting") {
+      if (this.outbound.length >= BRIDGE_RECONNECT_QUEUE_MAX) throw new Error("BRIDGE_RECONNECT_QUEUE_FULL: parent is reloading");
+      this.outbound.push(message);
+      return;
+    }
     if (!this.socket || this.socket.destroyed) throw new Error("BRIDGE_DISCONNECTED: bridge is not connected");
     this.socket.write(encodeBridgeMessage(message));
   }
 
+  /**
+   * Child reload: ask the parent to hold frames for this Agent. Resolves true once every frame the parent
+   * sent earlier has been read, so closing the socket afterwards loses nothing.
+   */
+  async beginSelfReload(timeoutMs = 2_000): Promise<boolean> {
+    if (this.state !== "connected" || !this.socket) return false;
+    const acked = new Promise<boolean>((resolve) => { this.reloadAck = () => resolve(true); });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      this.socket.write(encodeBridgeMessage({ type: "reloading" }));
+      return await Promise.race([acked, new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
+    } finally { clearTimeout(timer); this.reloadAck = undefined; }
+  }
+
+  /** Resolves true once connected (for example after a parent reload); false when closed or out of time. */
+  async waitUntilConnected(timeoutMs = BRIDGE_RECONNECT_GRACE_MS): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.state !== "connected") {
+      if (this.state === "closed" || Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return true;
+  }
+
+  /** The reload did not happen; release the frames the parent held. */
+  cancelSelfReload(): void {
+    if (this.state === "connected") this.socket?.write(encodeBridgeMessage({ type: "reload_cancelled" }));
+  }
+
   close(): void {
-    this.socket?.end();
+    const socket = this.socket;
     this.socket = undefined;
+    socket?.end();
+    this.finalDisconnect();
   }
 
   private failHello(error: Error): void {

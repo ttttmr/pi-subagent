@@ -222,11 +222,15 @@ export class StateCore {
   private readonly messages = new Map<string, MessageRecord>();
   private diagnostics: RestoreDiagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
 
-  constructor(private readonly port: NativeStatePort, private readonly ids: IdFactory = randomIds, private readonly clock: Clock = systemClock) { this.restore(); }
+  /**
+   * `liveAgentIds` names children whose processes were handed over by a reload of this same root: they
+   * keep their open state and activity, and messages awaiting their read stay accepted.
+   */
+  constructor(private readonly port: NativeStatePort, private readonly ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, liveAgentIds?: ReadonlySet<string>) { this.restore(liveAgentIds); }
 
   nativeEntries() { return this.port.readEntries(); }
 
-  restore(): RestoreDiagnostics {
+  restore(liveAgentIds?: ReadonlySet<string>): RestoreDiagnostics {
     this.agents.clear(); this.messages.clear(); this.publicText.clear(); this.sequence = 0;
     this.diagnostics = { malformed: 0, ignoredRoot: 0, duplicateSequence: 0 };
     const seenSequences = new Set<number>();
@@ -273,13 +277,15 @@ export class StateCore {
       const remoteId = peer.direction === "outbound" ? message.toAgentId : message.fromAgentId;
       if (rootId === undefined || localId !== rootId || remoteId !== peer.agentId || remoteId === rootId || this.agents.has(remoteId)) throw new StateError("STATE_CORRUPT", "invalid peer message endpoint");
     }
+    const kept = new Set<string>();
     for (const agent of this.agents.values()) {
+      if (liveAgentIds?.has(agent.agentId) && agent.state === "open" && agent.parentAgentId !== null) { kept.add(agent.agentId); continue; }
       if (["starting", "open", "closing"].includes(agent.state)) { agent.state = "stopped"; agent.stopReason = "unknown"; }
       agent.activity = agent.state === "unknown" ? "unknown" : "idle";
       agent.activitySince = undefined;
       agent.currentTool = undefined;
     }
-    for (const message of this.messages.values()) if (message.status === "accepted") message.status = "unknown";
+    for (const message of this.messages.values()) if (message.status === "accepted" && !kept.has(message.toAgentId)) message.status = "unknown";
     this.notifyObservers();
     return { ...this.diagnostics };
   }

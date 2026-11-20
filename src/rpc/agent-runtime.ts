@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeServer } from "../bridge/server.ts";
-import { ABORT_TIMEOUT_MS, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNTIME_FAULT_MESSAGE_MAX, boundedText } from "../core/types.ts";
+import { ABORT_TIMEOUT_MS, CHILD_RELOAD_COMMAND, CHILD_RELOAD_FAILED_PREFIX, READ_CONFIRM_TIMEOUT_MS, RUNTIME_FAULT_CODE_MAX, RUNTIME_FAULT_MESSAGE_MAX, boundedText } from "../core/types.ts";
 import { piRuntimeActivity } from "../core/runtime-activity.ts";
-import { RpcClient, type RpcCommand, type RpcEvent, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
+import { RpcClient, type RpcCommand, type RpcEvent, type RpcHandoffRecord, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
 import { ensureChildSessionFile } from "../native/child-session.ts";
-import type { AgentConfigureInput, AgentRecord, AgentRuntime, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeExitDiagnostics, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
+import type { AgentConfigureInput, AgentRecord, AgentRuntime, AgentRuntimeHandoff, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeExitDiagnostics, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
   piCommand: string;
@@ -29,8 +29,12 @@ export interface NativeProcessRuntimeOptions {
   /** Read-receipt hook: fired only for reads that arrive after the send settled
    * as queued-unread; in-window confirmations resolve the send directly. */
   readConfirmTimeoutMs?: number;
+  /** Private directory for this tree's child FIFOs; defaults to the bridge socket directory. */
+  fifoDir?: string;
   /** Test seam: replace the spawned RPC client; defaults to `RpcClient.spawn`. */
   spawnRpc?: (options: RpcSpawnOptions) => AgentRpc;
+  /** Test seam: replace the reattached RPC client; defaults to `RpcClient.attach`. */
+  attachRpc?: (record: RpcHandoffRecord) => AgentRpc;
 }
 
 /** Minimal RPC surface the runtime uses; `RpcClient` satisfies it and tests inject a fake. */
@@ -40,7 +44,12 @@ export interface AgentRpc {
   request(command: RpcCommand, timeoutMs?: number): Promise<RpcResponse>;
   onEvent(listener: (event: RpcEvent) => void): () => void;
   close(timeoutMs?: number): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  /** Present on FIFO-backed clients: release this generation's ends and return plain handoff data. */
+  detach?(): Promise<RpcHandoffRecord>;
+  /** False for pipe-backed or finished clients, which cannot be handed off. */
+  readonly detachable?: boolean;
 }
+
 
 /**
  * Children are driven by `sendMessage`, which does not fire `before_agent_start`,
@@ -75,6 +84,11 @@ interface InboundAck { accepted: boolean; disconnected?: boolean; timeout?: bool
 export class NativeProcessRuntime implements AgentRuntime {
   private rpc?: AgentRpc;
   private unsubscribeBridge?: () => void;
+  private unsubscribeRpc?: () => void;
+  /** Handed off to the next code generation; this object no longer owns the process. */
+  private detached = false;
+  /** The settled run's model error, held from agent_end until agent_settled (and across a handoff). */
+  private pendingTurnError?: { error: string };
   private connectionId?: string;
   private expectedClose = false;
   private configuration?: Pick<AgentRecord, "model" | "thinkingLevel">;
@@ -99,29 +113,7 @@ export class NativeProcessRuntime implements AgentRuntime {
       ensureChildSessionFile({ sessionFile: agent.childSessionFile, sessionId: agent.agentId, cwd: agent.cwd, ...(this.options.parentSessionFile ? { parentSession: this.options.parentSessionFile } : {}) });
       this.connectionId = randomUUID();
       const secret = this.options.bridge.authorizeAgentConnection(agent.agentId, this.connectionId);
-      this.unsubscribeBridge?.();
-      const unsubscribeMessages = this.options.bridge.onAgentMessage(agent.agentId, this.connectionId, (message) => {
-        if (message.type === "inbound_result") {
-          const waiter = this.inboundWaiting.get(message.messageId);
-          if (waiter) { this.inboundWaiting.delete(message.messageId); waiter({ accepted: message.accepted, error: message.error }); }
-          return;
-        }
-        if (message.type !== "delivered" || !this.submitted.delete(message.messageId)) return;
-        // An in-flight send consumes the confirmation directly; a settled send
-        // gets the delivered event plus an explicit read receipt.
-        const waiter = this.waiting.get(message.messageId);
-        if (waiter) { waiter(this.observation(agent, message.observedAt, message.sessionFile)); return; }
-        this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
-      });
-      const unsubscribeDisconnect = this.options.bridge.onAgentDisconnect(agent.agentId, this.connectionId, () => {
-        for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
-        this.inboundWaiting.clear();
-        for (const resolve of this.waiting.values()) resolve(undefined);
-        this.waiting.clear();
-        this.submitted.clear();
-        if (!this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "Agent bridge connection closed before the runtime confirmed shutdown", observedAt: new Date().toISOString() });
-      });
-      this.unsubscribeBridge = () => { unsubscribeMessages(); unsubscribeDisconnect(); };
+      this.bindBridge(agent);
       this.emittedUnexpectedExit = false;
       this.expectedClose = false;
       // Children run as full Pi sessions: user extensions (including custom
@@ -139,7 +131,6 @@ export class NativeProcessRuntime implements AgentRuntime {
       }
       const args = childRpcArgs(agent, { childExtensionPath: this.options.childExtensionPath, skillPath: fileURLToPath(new URL("../../skills/agent-coordination/SKILL.md", import.meta.url)), systemPromptFile });
       const spawnRpc = this.options.spawnRpc ?? ((options: RpcSpawnOptions) => RpcClient.spawn(options));
-      let turnError: { error: string } | undefined;
       this.rpc = spawnRpc({ command: this.options.piCommand, args, cwd: agent.cwd, env: {
         ...process.env, ...this.options.env,
         PI_SUBAGENT_AGENT_ID: agent.agentId, PI_SUBAGENT_PARENT_AGENT_ID: agent.parentAgentId ?? "",
@@ -150,61 +141,169 @@ export class NativeProcessRuntime implements AgentRuntime {
       }, timeoutMs: this.options.controlTimeoutMs ?? 30_000,
       // FIFO stdio lives beside the bridge socket (a private directory) and is reachable by path,
       // so the process does not depend on this generation's objects to keep running.
-      ...(process.platform === "win32" ? {} : { fifo: { dir: dirname(this.options.bridge.path), name: this.connectionId, stderrPath: `${agent.childSessionFile}.stderr.log` } }) });
-      this.rpc.onEvent((event) => {
-        if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
-        if (event.type === "rpc_parse_error" && !this.expectedClose) {
-          // The decoder already drops the offending line; keep only bounded
-          // diagnostics so a malformed giant frame is not retained in memory.
-          const head = typeof event.lineHead === "string" && event.lineHead.length > 0 ? ` · line head: ${event.lineHead}` : "";
-          const size = typeof event.lineObservedBytes === "number" ? ` · observed line bytes: ${event.lineObservedBytes}` : "";
-          this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: `${String(event.error ?? "RPC output could not be parsed")}${size}${head}`, observedAt: new Date().toISOString() });
-        }
-        if (event.type === "message_update") {
-          const update = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
-          if (update?.type === "text_delta" && typeof update.delta === "string") this.emit({ type: "public_text", delta: update.delta });
-        }
-        const activity = piRuntimeActivity(event);
-        if (activity) this.emit({ type: "activity", ...activity, observation: this.observation(agent) });
-        // Pi forwards the settled run's messages on agent_end; the last assistant
-        // carries stopReason/errorMessage. Buffer it so agent_settled can tell a
-        // silent model/provider death apart from an ordinary idle return.
-        if (event.type === "agent_end" && Array.isArray(event.messages)) {
-          const messages = event.messages as Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
-          for (let index = messages.length - 1; index >= 0; index--) {
-            const message = messages[index];
-            if (message?.role !== "assistant") continue;
-            turnError = message.stopReason === "error" ? { error: message.errorMessage ?? "model request failed without a reason" } : undefined;
-            break;
-          }
-        }
-        if (event.type === "agent_settled") {
-          this.emit({ type: "settled", observation: this.observation(agent) });
-          // Settled fires after auto-retries are exhausted, so a buffered error
-          // is terminal for that turn; wake the parent instead of leaving it silent-idle.
-          if (turnError) {
-            this.emit({ type: "turn_error", error: turnError.error, observation: this.observation(agent) });
-            turnError = undefined;
-          }
-        }
-        if (event.type === "rpc_exit") {
-          this.unsubscribeBridge?.();
-          this.submitted.clear();
-          for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
-          this.inboundWaiting.clear();
-          for (const resolve of this.waiting.values()) resolve(undefined);
-          this.waiting.clear();
-          const diagnostics: RuntimeExitDiagnostics = {
-            code: typeof event.code === "number" ? event.code : null,
-            signal: typeof event.signal === "string" ? event.signal as NodeJS.Signals : null,
-          };
-          this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", diagnostics, observation: this.observation(agent) });
-        }
-      });
+      ...(process.platform === "win32" ? {} : { fifo: { dir: this.options.fifoDir ?? dirname(this.options.bridge.path), name: this.connectionId, stderrPath: `${agent.childSessionFile}.stderr.log` } }) });
+      this.bindRpc(agent);
     }
     const observation = await this.readObservation(agent);
     this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
     return observation;
+  }
+
+  /**
+   * Hand this child to the next code generation as plain data and stop observing it. The process, its
+   * FIFOs and its bridge credentials stay valid; afterwards this runtime only reports itself closed.
+   */
+  /** Checked for every child before any is released, so a handoff is all or nothing. */
+  canDetach(agent: AgentRecord): boolean {
+    return !this.detached && !this.expectedClose && !!this.rpc && !this.rpc.exited && !!this.rpc.detach && this.rpc.detachable !== false
+      && !!this.connectionId && this.options.bridge.getAgentCredentials(agent.agentId)?.connectionId === this.connectionId;
+  }
+
+  async detach(agent: AgentRecord): Promise<AgentRuntimeHandoff> {
+    if (this.detached) throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: runtime already handed off");
+    if (!this.rpc || this.rpc.exited || !this.rpc.detach || !this.connectionId || this.expectedClose) throw new Error(`PI_SUBAGENT_HANDOFF_UNAVAILABLE: ${agent.agentId} has no detachable process`);
+    const credentials = this.options.bridge.getAgentCredentials(agent.agentId);
+    if (credentials?.connectionId !== this.connectionId) throw new Error(`PI_SUBAGENT_HANDOFF_UNAVAILABLE: ${agent.agentId} has no bridge credentials`);
+    this.detached = true;
+    this.unsubscribeBridge?.(); this.unsubscribeBridge = undefined;
+    this.unsubscribeRpc?.(); this.unsubscribeRpc = undefined;
+    const rpc = await this.rpc.detach();
+    for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+    this.inboundWaiting.clear();
+    for (const resolve of this.waiting.values()) resolve(undefined);
+    this.waiting.clear();
+    return { agentId: agent.agentId, connectionId: credentials.connectionId, secret: credentials.secret, rpc, ...(this.pendingTurnError ? { pendingTurnError: this.pendingTurnError.error } : {}) };
+  }
+
+  /**
+   * Adopt a child handed off by the previous code generation. The bridge must already hold its credentials
+   * (`restoreAgentConnection`); messages still awaiting a read confirmation are tracked again.
+   */
+  async attach(agent: AgentRecord, handoff: AgentRuntimeHandoff, awaitingRead: Iterable<string>): Promise<RuntimeObservation> {
+    const attachRpc = this.options.attachRpc ?? ((record: RpcHandoffRecord) => RpcClient.attach(record, { timeoutMs: this.options.controlTimeoutMs ?? 30_000 }));
+    this.connectionId = handoff.connectionId;
+    this.configuration = { model: agent.model, thinkingLevel: agent.thinkingLevel };
+    this.pendingTurnError = handoff.pendingTurnError === undefined ? undefined : { error: handoff.pendingTurnError };
+    for (const messageId of awaitingRead) this.submitted.add(messageId);
+    this.bindBridge(agent);
+    this.rpc = attachRpc(handoff.rpc);
+    this.bindRpc(agent);
+    try {
+      const observation = await this.readObservation(agent);
+      this.configuration = { model: observation.model, thinkingLevel: observation.thinkingLevel };
+      return observation;
+    } catch (error) {
+      this.reportControlFault(agent, error);
+      throw error;
+    }
+  }
+
+  /**
+   * Propagate a root reload: the child reloads its own extensions once its current turn ends. Only the
+   * request is confirmed here; a failed reload arrives later as a runtime fault.
+   */
+  async requestReload(agent: AgentRecord): Promise<void> {
+    if (!this.rpc || this.rpc.exited) throw new Error("PI_SUBAGENT_CHILD_DISCONNECTED: cannot reload a stopped child");
+    try {
+      const commands = await this.rpc.request({ type: "get_commands" });
+      const names = ((commands.data as { commands?: Array<{ name?: unknown }> } | undefined)?.commands ?? []).map((command) => command.name);
+      // Without the command a prompt would reach the model as plain text.
+      if (!commands.success || !names.includes(CHILD_RELOAD_COMMAND)) throw new Error(`PI_SUBAGENT_RELOAD_UNSUPPORTED: child has no /${CHILD_RELOAD_COMMAND}; restart it to load new code`);
+      const response = await this.rpc.request({ type: "prompt", message: `/${CHILD_RELOAD_COMMAND}` });
+      const disposition = (response.data as { disposition?: unknown } | undefined)?.disposition;
+      if (!response.success || disposition !== "handled") throw new Error(`PI_SUBAGENT_RELOAD_FAILED: reload command was not handled (${boundedText(response.error ?? disposition, 200, "no disposition")})`);
+    } catch (error) {
+      const message = boundedText(error instanceof Error ? error.message : error, RUNTIME_FAULT_MESSAGE_MAX, "reload request failed");
+      this.emitRuntimeFault(agent, { code: message.startsWith("PI_SUBAGENT_RELOAD_UNSUPPORTED") ? "PI_SUBAGENT_RELOAD_UNSUPPORTED" : "PI_SUBAGENT_RELOAD_FAILED", phase: "control", message, observedAt: new Date().toISOString() });
+      throw error;
+    }
+  }
+
+  private bindBridge(agent: AgentRecord): void {
+    const connectionId = this.connectionId!;
+    this.unsubscribeBridge?.();
+    const unsubscribeMessages = this.options.bridge.onAgentMessage(agent.agentId, connectionId, (message) => {
+      if (message.type === "inbound_result") {
+        const waiter = this.inboundWaiting.get(message.messageId);
+        if (waiter) { this.inboundWaiting.delete(message.messageId); waiter({ accepted: message.accepted, error: message.error }); }
+        return;
+      }
+      if (message.type !== "delivered" || !this.submitted.delete(message.messageId)) return;
+      // An in-flight send consumes the confirmation directly; a settled send
+      // gets the delivered event plus an explicit read receipt.
+      const waiter = this.waiting.get(message.messageId);
+      if (waiter) { waiter(this.observation(agent, message.observedAt, message.sessionFile)); return; }
+      this.emit({ type: "delivered", messageId: message.messageId, observation: this.observation(agent, message.observedAt, message.sessionFile) });
+    });
+    const unsubscribeDisconnect = this.options.bridge.onAgentDisconnect(agent.agentId, connectionId, () => {
+      for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+      this.inboundWaiting.clear();
+      for (const resolve of this.waiting.values()) resolve(undefined);
+      this.waiting.clear();
+      this.submitted.clear();
+      if (!this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_BRIDGE_DISCONNECTED", phase: "transport", message: "Agent bridge connection closed before the runtime confirmed shutdown", observedAt: new Date().toISOString() });
+    });
+    this.unsubscribeBridge = () => { unsubscribeMessages(); unsubscribeDisconnect(); };
+  }
+
+  private bindRpc(agent: AgentRecord): void {
+    this.unsubscribeRpc?.();
+    this.unsubscribeRpc = this.rpc!.onEvent((event) => {
+      if (event.type === "rpc_process_error" && !this.expectedClose) this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PROCESS_ERROR", phase: "process", message: String(event.error ?? "RPC process error"), observedAt: new Date().toISOString() });
+      if (event.type === "rpc_parse_error" && !this.expectedClose) {
+        // The decoder already drops the offending line; keep only bounded
+        // diagnostics so a malformed giant frame is not retained in memory.
+        const head = typeof event.lineHead === "string" && event.lineHead.length > 0 ? ` · line head: ${event.lineHead}` : "";
+        const size = typeof event.lineObservedBytes === "number" ? ` · observed line bytes: ${event.lineObservedBytes}` : "";
+        this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RPC_PARSE_ERROR", phase: "protocol", message: `${String(event.error ?? "RPC output could not be parsed")}${size}${head}`, observedAt: new Date().toISOString() });
+      }
+      // A child reports its own failed reload through a prefixed notify.
+      if (event.type === "extension_ui_request" && event.method === "notify" && typeof event.message === "string" && event.message.startsWith(CHILD_RELOAD_FAILED_PREFIX)) {
+        this.emitRuntimeFault(agent, { code: "PI_SUBAGENT_RELOAD_FAILED", phase: "control", message: event.message, observedAt: new Date().toISOString() });
+      }
+      if (event.type === "message_update") {
+        const update = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
+        if (update?.type === "text_delta" && typeof update.delta === "string") this.emit({ type: "public_text", delta: update.delta });
+      }
+      const activity = piRuntimeActivity(event);
+      if (activity) this.emit({ type: "activity", ...activity, observation: this.observation(agent) });
+      // Pi forwards the settled run's messages on agent_end; the last assistant
+      // carries stopReason/errorMessage. Buffer it so agent_settled can tell a
+      // silent model/provider death apart from an ordinary idle return.
+      if (event.type === "agent_end" && Array.isArray(event.messages)) {
+        const messages = event.messages as Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
+        for (let index = messages.length - 1; index >= 0; index--) {
+          const message = messages[index];
+          if (message?.role !== "assistant") continue;
+          this.pendingTurnError = message.stopReason === "error" ? { error: message.errorMessage ?? "model request failed without a reason" } : undefined;
+          break;
+        }
+      }
+      if (event.type === "agent_settled") {
+        this.emit({ type: "settled", observation: this.observation(agent) });
+        // Settled fires after auto-retries are exhausted, so a buffered error
+        // is terminal for that turn; wake the parent instead of leaving it silent-idle.
+        if (this.pendingTurnError) {
+          this.emit({ type: "turn_error", error: this.pendingTurnError.error, observation: this.observation(agent) });
+          this.pendingTurnError = undefined;
+        }
+      }
+      if (event.type === "rpc_exit") {
+        this.unsubscribeBridge?.();
+        // The process is gone; its credentials must not admit anything else.
+        if (this.connectionId) this.options.bridge.cancelAgentConnection(agent.agentId, this.connectionId);
+        this.submitted.clear();
+        for (const resolve of this.inboundWaiting.values()) resolve({ accepted: false, disconnected: true });
+        this.inboundWaiting.clear();
+        for (const resolve of this.waiting.values()) resolve(undefined);
+        this.waiting.clear();
+        const diagnostics: RuntimeExitDiagnostics = {
+          code: typeof event.code === "number" ? event.code : null,
+          signal: typeof event.signal === "string" ? event.signal as NodeJS.Signals : null,
+        };
+        this.emit({ type: "exit", reason: this.expectedClose ? "normal" : "unknown", diagnostics, observation: this.observation(agent) });
+      }
+    });
   }
   async configure(agent: AgentRecord, input: AgentConfigureInput): Promise<RuntimeObservation> {
     if (!this.rpc || this.rpc.exited || !this.connectionId || !this.options.bridge.isAgentConnected(agent.agentId, this.connectionId)) {
@@ -323,6 +422,8 @@ export class NativeProcessRuntime implements AgentRuntime {
     }
   }
   async close(agent: AgentRecord): Promise<{ exited: boolean; code?: number; signal?: string; observedAt: string }> {
+    // A handed-off process belongs to the next generation; this object must not touch it.
+    if (this.detached) return { exited: true, observedAt: new Date().toISOString() };
     // A runtime that failed before authenticating still holds a bridge launch reservation
     // and listener subscriptions; release them even when no RPC process was ever assigned.
     this.cancelPendingConnection(agent);

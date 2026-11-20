@@ -13,7 +13,7 @@ import type { PeerRequestFrame, PeerResponseFrame } from "./peer/protocol.ts";
 import type { BridgeAgentConfig, BridgeMessage } from "./bridge/protocol.ts";
 import { AgentManager } from "./core/manager.ts";
 import { StateError, agentActionView, type StateCore } from "./core/state.ts";
-import type { AgentRuntime, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, PeerResumedReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
+import type { AgentRuntime, AgentRuntimeHandoff, AgentRecord, AgentForkSource, MessageRecord, NativeEntry, OutcomeReceipt, PeerResumedReceipt, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "./core/types.ts";
 import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_MS } from "./core/types.ts";
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { listModels, modelPreferences, type ModelPreferences } from "./core/models.ts";
@@ -22,6 +22,7 @@ import { createChildSessionFile } from "./native/child-session.ts";
 import { createForkedChildSession, resolveAgentForkSession } from "./native/fork-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
+import { depositReloadHandoff, removeStaleFifos, takeReloadHandoff, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
@@ -34,6 +35,9 @@ import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
 import { piRuntimeActivity } from "./core/runtime-activity.ts";
 import { sendToolResult } from "./core/send-summary.ts";
 import { AgentCreateParameters, AgentPeersParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, textResult, agentMessageText, agentIdentityText } from "./tool-contract.ts";
+
+/** A reload waits this long for in-flight bridge requests (a send may wait for its read confirmation). */
+const RELOAD_DRAIN_TIMEOUT_MS = READ_CONFIRM_TIMEOUT_MS + 3_000;
 
 function modelConfig(model: ExtensionContext["model"]): { provider: string; id: string } | undefined { return model ? { provider: model.provider, id: model.id } : undefined; }
 /** Profile model values that are not `provider/id` (for example the alias `sonnet`) are ignored. */
@@ -187,7 +191,13 @@ export default function rootExtension(pi: ExtensionAPI): void {
   let readOnlyFork = false;
   // session_shutdown is skipped by kills and some quit paths; exit still runs
   // for every termination except SIGKILL, so markers stop outliving owners.
-  process.on("exit", () => owner?.release());
+  // Removed again on shutdown so a reloaded generation does not leave this closure registered.
+  const releaseOwnerOnExit = () => owner?.release();
+  process.on("exit", releaseOwnerOnExit);
+  /** This tree's private FIFO directory, removed when the tree shuts down without a reload handoff. */
+  let treeFifoDir: string | undefined;
+  /** Bridge requests still being handled; a reload lets them finish before the bridge closes. */
+  const inflightBridge = new Set<Promise<void>>();
   const requireRuntime = (readOnly = false) => {
     if (readOnlyFork && !readOnly) throw new Error("PI_SUBAGENT_FORK_READ_ONLY: fork is historical and cannot own a tree");
     if (!context || !manager) throw new Error(`PI_SUBAGENT_SESSION_NOT_STARTED${startupError ? `: ${startupError instanceof Error ? startupError.message : String(startupError)}` : ""}`);
@@ -216,13 +226,18 @@ export default function rootExtension(pi: ExtensionAPI): void {
     const known = current.state.getMessages().find((message) => message.peer?.agentId === agentId)?.peer;
     return known ? { agentId: known.agentId, rootSessionId: known.rootSessionId, ...(known.name ? { name: known.name } : {}), ...(known.cwd ? { cwd: known.cwd } : {}) } : undefined;
   }
-  const shutdown = async () => {
+  /** `suspend: false` only after a reload handed every live child to the next generation. */
+  const shutdown = async (options: { suspend: boolean } = { suspend: true }) => {
+    process.off("exit", releaseOwnerOnExit);
     agentTui.dispose();
     agentStatus.dispose();
     let cleanupError: unknown;
     // Refuse new peer messages first so nothing is accepted after the unread ones are dropped.
     peerAccepting = false;
-    if (!readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
+    if (options.suspend && !readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
+    // Exited children already removed their FIFOs; this drops the directory (and any a wedged child left).
+    if (options.suspend && treeFifoDir) rmSync(treeFifoDir, { recursive: true, force: true });
+    treeFifoDir = undefined;
     // Tell peers about messages that will never be read, within a short bound, before the socket closes.
     try { await manager?.flushPeerReceipts(1_000); } catch { /* best-effort */ }
     try { await bridge?.close(); }
@@ -336,6 +351,10 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (context || owner || bridge) await shutdown();
     startupError = undefined;
     context = ctx;
+    // Children handed over by this root's previous code generation. Taken at once: any path below that
+    // does not adopt them ends them.
+    let handoff = event.reason === "reload" ? takeReloadHandoff(ctx.sessionManager.getSessionId()) : undefined;
+    const abandonHandoff = () => { if (handoff) { terminateHandedOffChildren(handoff.agents); handoff = undefined; } };
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
     const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
     const treeRootSessionId = recordedRoot ?? sessionView.getSessionId();
@@ -346,19 +365,28 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
       startupError = new Error("PI_SUBAGENT_CHILD_SESSION_OPENED: this is a subagent session; resume the root session to coordinate agents");
       ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
-      attachAgentUi(ctx, undefined, "", false); return;
+      abandonHandoff(); attachAgentUi(ctx, undefined, "", false); return;
     }
     if (readOnlyFork) {
+      abandonHandoff();
       manager = new AgentManager(new ExtensionStatePort(pi, sessionView, treeRootSessionId), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       attachAgentUi(ctx, manager.state, rootAgentId, true); return;
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
-    if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
+    if (!rootSessionFile) { abandonHandoff(); startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
-      bridge = new BridgeServer({ path: join(tmpdir(), "pi-subagent", `${ctx.sessionManager.getSessionId()}.sock`) }); await bridge.listen();
+      bridge = new BridgeServer({ path: join(tmpdir(), "pi-subagent", `${ctx.sessionManager.getSessionId()}.sock`) });
+      if (handoff && handoff.bridgePath !== bridge.path) abandonHandoff();
+      // This tree's FIFOs live in a directory only the owner-lock holder uses, so anything there that was
+      // not just handed over belongs to children of an earlier run that ended without cleanup.
+      const fifoDir = join(tmpdir(), "pi-subagent", `${ctx.sessionManager.getSessionId()}.fifo`);
+      removeStaleFifos(fifoDir, handoff?.agents ?? []);
+      treeFifoDir = fifoDir;
+      // Credentials first, so a child reconnecting the moment the socket listens is admitted and its frames queue.
+      for (const agent of handoff?.agents ?? []) bridge.restoreAgentConnection(agent.agentId, agent.connectionId, agent.secret);
       const statePort = new ExtensionStatePort(pi, sessionView);
       const childExtensionPath = fileURLToPath(new URL("./child-extension.ts", import.meta.url));
       if (!getProcessIdentity(process.pid)) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
@@ -370,16 +398,37 @@ export default function rootExtension(pi: ExtensionAPI): void {
         const parentPid = parent?.agentId === rootAgentId ? process.pid : parent?.lastObservation?.pid;
         const parentIdentity = parentPid ? getProcessIdentity(parentPid) : undefined;
         if (!parentPid || !parentIdentity) throw new Error("PI_SUBAGENT_PARENT_UNAVAILABLE: direct parent must be alive before child startup");
-        return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, parentPid, parentIdentity, ...(parent?.childSessionFile ? { parentSessionFile: parent.childSessionFile } : {}) });
-      } });
+        return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, fifoDir, parentPid, parentIdentity, ...(parent?.childSessionFile ? { parentSessionFile: parent.childSessionFile } : {}) });
+      } }, undefined, undefined, undefined, { liveAgentIds: new Set(handoff?.agents.map((agent) => agent.agentId)) });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
       attachAgentUi(ctx, manager.state, rootAgentId, false);
       startPeers(bridge, manager, ctx);
       const activeBridge = bridge, activeManager = manager, activeRoot = rootAgentId, activeCatalog = profileCatalog;
-      bridge.onMessage((message, socket) => { void handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog, prefs).catch(() => { /* peer may exit during request */ }); });
-    } catch (error) { startupError = error; await shutdown().catch(() => {}); throw error; }
+      bridge.onMessage((message, socket) => {
+        const handling = handleBridgeMessage(message, socket, activeBridge, activeManager, ctx, activeRoot, activeCatalog, prefs).catch(() => { /* peer may exit during request */ });
+        inflightBridge.add(handling);
+        void handling.finally(() => inflightBridge.delete(handling));
+      });
+      // Adoption subscribes each child's bridge frames synchronously, before the socket listens, so frames
+      // a reconnecting child replays cannot arrive unobserved.
+      if (handoff) { const adopted = handoff; handoff = undefined; void adoptHandedOffChildren(adopted, activeManager); }
+      await bridge.listen();
+    } catch (error) { abandonHandoff(); startupError = error; await shutdown().catch(() => {}); throw error; }
   });
+  /** Reattach each handed-off child, then ask it to reload its own extensions once its turn ends. */
+  const adoptHandedOffChildren = async (handed: RootReloadHandoff, current: AgentManager): Promise<void> => {
+    await Promise.allSettled(handed.agents.map(async (item) => {
+      if (current.state.getAgent(item.agentId)?.state !== "open") { terminateHandedOffChildren([item]); return; }
+      const awaitingRead = current.state.getMessages().filter((message) => message.toAgentId === item.agentId && message.status === "accepted").map((message) => message.messageId);
+      const runtime = await current.adopt(item.agentId, async (created, agent) => {
+        if (!(created instanceof NativeProcessRuntime)) throw new Error("PI_SUBAGENT_HANDOFF_UNAVAILABLE: runtime cannot attach");
+        return created.attach(agent, item, awaitingRead);
+      }).catch(() => { terminateHandedOffChildren([item]); return undefined; });
+      const agent = current.state.getAgent(item.agentId);
+      if (runtime?.requestReload && agent?.state === "open") await runtime.requestReload(agent);
+    }));
+  };
   pi.on("before_agent_start", (event) => rootAgentId ? ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }) : undefined);
   pi.on("message_update", (event) => {
     if (event.assistantMessageEvent.type === "text_delta") rootRuntime?.recordPublicText(event.assistantMessageEvent.delta);
@@ -448,7 +497,41 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (action !== "status") ensureRoot(ctx, current);
     return textResult(await agentAction(current, ctx, prefs, rootAgentId, { type: "child_action", requestId: "root", action, ...normalizeAgentArgs(`agent_${action}`, params as Record<string, unknown>) }));
   } });
-  pi.on("session_shutdown", shutdown);
+  /**
+   * Reload keeps live children: they queue their frames, in-flight requests finish, and each process is
+   * released as plain data for the next generation, which reattaches and asks the children to reload too.
+   * Anything that cannot be handed off falls back to the ordinary shutdown that stops the subtree.
+   */
+  const reloadShutdown = async () => {
+    const current = manager, activeBridge = bridge, ctx = context;
+    if (readOnlyFork || !current || !activeBridge || !ctx || !ctx.sessionManager.getSessionFile() || !rootAgentId || !current.state.getAgent(rootAgentId)) return shutdown();
+    let handoffs: AgentRuntimeHandoff[];
+    try {
+      current.assertHealthy();
+      await activeBridge.announceParentReload();
+      peerAccepting = false;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.allSettled([...inflightBridge]), new Promise((resolve) => { drainTimer = setTimeout(resolve, RELOAD_DRAIN_TIMEOUT_MS); })]);
+      clearTimeout(drainTimer);
+      handoffs = await current.handoff(rootAgentId);
+    } catch (error) {
+      const detached = (error as { detached?: AgentRuntimeHandoff[] }).detached;
+      if (detached?.length) terminateHandedOffChildren(detached);
+      return shutdown();
+    }
+    if (!handoffs.length) return shutdown();
+    depositReloadHandoff({ rootSessionId: ctx.sessionManager.getSessionId(), bridgePath: activeBridge.path, agents: handoffs });
+    return shutdown({ suspend: false });
+  };
+  pi.on("session_shutdown", (event) => event.reason === "reload" ? reloadShutdown() : shutdown());
+  // Pi's RPC mode (T3 Code and other hosts) has no built-in /reload; extension commands run there.
+  pi.registerCommand("reload-runtime", {
+    description: "Reload extensions, skills, prompts, themes and context files; live subagents are kept and reload too",
+    handler: async (_args, ctx) => {
+      await ctx.waitForIdle();
+      await ctx.reload();
+    },
+  });
 }
 
 export async function createChild(current: AgentManager, ctx: ExtensionContext, parentAgentId: string, config: BridgeAgentConfig, messageText?: string, catalog?: AgentProfileCatalog, modelFallback?: { provider: string; id: string }, thinkingFallback?: string, expectsReply?: boolean, replyWithinMs?: number) {

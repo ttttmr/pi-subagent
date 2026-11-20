@@ -5,9 +5,23 @@ import type { AgentReadType, MessageDelivery, MessageStatus, ReadState, Recipien
 /** Maximum bridge frame size; business fields are validated separately before routing. */
 export const MAX_BRIDGE_LINE_BYTES = 1024 * 1024;
 
+/**
+ * Bumped when a frame changes incompatibly. A reload keeps child processes across a root code change;
+ * a child whose hello names another version is refused and restarts with the new code on its next wake.
+ */
+export const BRIDGE_PROTOCOL_VERSION = 1;
+
 export type BridgeAgentConfig = { name: string; forkId?: string; cwd?: string; model?: { provider: string; id: string }; thinkingLevel?: string; profile?: string };
 export type BridgeMessage =
-  | { type: "hello"; agentId: string; token: string; connectionId: string }
+  | { type: "hello"; agentId: string; token: string; connectionId: string; protocol?: number }
+  // Reload handshakes; the bridge transport consumes these and never routes them to message handlers.
+  // Root reload: the root announces, the child acks and queues outbound frames until it reconnects.
+  | { type: "parent_reloading" }
+  | { type: "parent_reloading_ack" }
+  // Child reload: the child asks, the root acks and queues frames for it until the child reconnects.
+  | { type: "reloading" }
+  | { type: "reloading_ack" }
+  | { type: "reload_cancelled" }
   | { type: "hello_ack"; connectionId: string }
   | { type: "message"; messageId: string; fromAgentId: string; toAgentId: string; text: string; delivery: MessageDelivery; expectsReply?: boolean; replyToMessageId?: string; replyWithinMs?: number }
   | { type: "message_result"; messageId: string; status: MessageStatus; readState?: ReadState; error?: string; recipient?: RecipientSnapshot }
@@ -60,7 +74,8 @@ export function isBridgeMessage(value: unknown): value is BridgeMessage {
   // `outcome` is a legacy business field everywhere except the delivery receipt.
   if (item.type !== "delivery_receipt" && "outcome" in item) return false;
   switch (item.type) {
-    case "hello": return id("agentId") && id("connectionId") && id("token");
+    case "hello": return id("agentId") && id("connectionId") && id("token") && boundedInt("protocol", 1, 1_000_000, true);
+    case "parent_reloading": case "parent_reloading_ack": case "reloading": case "reloading_ack": case "reload_cancelled": return true;
     case "hello_ack": return id("connectionId");
     case "message": return id("messageId") && id("fromAgentId") && id("toAgentId") && text("text") && oneOf("delivery", ["steer", "followUp"]) && bool("expectsReply", true) && id("replyToMessageId", true) && boundedInt("replyWithinMs", REPLY_WITHIN_MIN_MS, REPLY_WITHIN_MAX_MS, true);
     case "message_result": return id("messageId") && oneOf("status", ["accepted", "delivered", "dropped", "failed", "unknown"]) && oneOf("readState", ["read", "queued", "unconfirmed", "rejected", "dropped", "unknown"], true) && text("error", true) && recipient(item.recipient);

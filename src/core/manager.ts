@@ -6,7 +6,7 @@ import type {
   OutcomeReceipt, ReadState, RecipientSnapshot, RuntimeFactory, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, SendInput, SendResult, NativeStatePort, WatchdogAlertReceipt,
 } from "./types.ts";
 import { BUSY_ACTIVITIES, READ_CONFIRM_TIMEOUT_MS, boundedText, RUNTIME_FAULT_MESSAGE_MAX } from "./types.ts";
-import type { AgentActivity, MessagePeer } from "./types.ts";
+import type { AgentActivity, AgentRuntimeHandoff, MessagePeer } from "./types.ts";
 import { PeerTransportError } from "../peer/protocol.ts";
 import type { PeerAckFrame, PeerDeliveredFrame, PeerDroppedFrame, PeerMessageFrame, PeerRequestFrame, PeerResumedFrame } from "../peer/protocol.ts";
 import { PEER_RECEIPT_RETRY_MS, type PeerEndpoint } from "../peer/endpoint.ts";
@@ -44,8 +44,8 @@ export class AgentManager {
   private recordLifecycleFailure(error: unknown): void {
     this.lifecycleFailure ??= new StateError("LIFECYCLE_PERSISTENCE_FAILED", String(error));
   }
-  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler) {
-    this.state = new StateCore(port, ids, clock);
+  constructor(port: NativeStatePort, private readonly runtimeFactory: RuntimeFactory, ids: IdFactory = randomIds, private readonly clock: Clock = systemClock, scheduler: DeadlineScheduler = systemDeadlineScheduler, options: { liveAgentIds?: ReadonlySet<string> } = {}) {
+    this.state = new StateCore(port, ids, clock, options.liveAgentIds);
     this.deadlines = new MessageDeadlineWatchdog(scheduler, (messageId) => this.onReplyDue(messageId));
   }
   registerRoot(input: Omit<AgentCreateInput, "parentAgentId"> & { agentId: string }): AgentRecord { return this.state.registerRoot(input); }
@@ -765,6 +765,61 @@ export class AgentManager {
 
   /** Parent exit stops processes without deliberately closing persistent relationships. */
   async suspend(agentId: string): Promise<void> { await this.stopDescendants(agentId); }
+
+  /**
+   * Reload of the tree root: release every open descendant to the next code generation as plain data,
+   * leaving the processes and native state untouched. All or nothing — refuses (and changes nothing) when
+   * any descendant is mid-transition or not detachable; the caller then falls back to `suspend`.
+   */
+  async handoff(rootId: string): Promise<AgentRuntimeHandoff[]> {
+    this.assertHealthy();
+    const descendants = this.descendantsOf(rootId);
+    const open: Array<{ agent: AgentRecord; runtime: AgentRuntime }> = [];
+    for (const agent of descendants) {
+      if (["starting", "closing"].includes(agent.state) || this.starts.has(agent.agentId) || this.stops.has(agent.agentId) || this.agentOperations.has(agent.agentId)) throw new StateError("HANDOFF_UNAVAILABLE", `${agent.agentId} is changing state`);
+      if (agent.state === "unknown" && this.runtimes.has(agent.agentId)) throw new StateError("HANDOFF_UNAVAILABLE", `${agent.agentId} has an unconfirmed process`);
+      if (agent.state !== "open") continue;
+      const runtime = this.runtimes.get(agent.agentId);
+      if (!runtime?.detach || runtime.canDetach?.(agent) === false) throw new StateError("HANDOFF_UNAVAILABLE", `${agent.agentId} has no detachable runtime`);
+      open.push({ agent, runtime });
+    }
+    const handoffs: AgentRuntimeHandoff[] = [];
+    try {
+      for (const { agent, runtime } of open) {
+        handoffs.push(await runtime.detach!(agent));
+        this.runtimes.delete(agent.agentId);
+      }
+    } catch (error) {
+      // Detached children have no owner left in this generation; report them so the caller ends them.
+      throw Object.assign(new StateError("HANDOFF_FAILED", error instanceof Error ? error.message : String(error)), { detached: handoffs });
+    }
+    return handoffs;
+  }
+
+  /**
+   * Re-register a child adopted from the previous code generation; its record is already open. When
+   * attaching fails the process is closed and the Agent stopped, so it restarts with new code on its next wake.
+   */
+  async adopt(agentId: string, attach: (runtime: AgentRuntime, agent: AgentRecord) => Promise<RuntimeObservation>): Promise<AgentRuntime> {
+    const agent = this.requireAgent(agentId);
+    if (agent.state !== "open") throw new StateError("HANDOFF_UNAVAILABLE", `${agentId} is not open`);
+    const runtime = this.runtimeFactory.create(agent);
+    this.setRuntime(agentId, runtime);
+    try { await attach(runtime, agent); return runtime; }
+    catch (error) {
+      try { await runtime.close(this.requireAgent(agentId)); } catch { /* the stop below still records the loss */ }
+      if (this.runtimes.get(agentId) === runtime) this.runtimes.delete(agentId);
+      if (this.requireAgent(agentId).state === "open") this.stop(agentId, "unknown");
+      throw error;
+    }
+  }
+
+  private descendantsOf(agentId: string): AgentRecord[] {
+    const result: AgentRecord[] = [];
+    const visit = (id: string) => { for (const child of this.state.getAgents(id)) { result.push(child); visit(child.agentId); } };
+    visit(agentId);
+    return result;
+  }
   private stopDescendants(agentId: string): Promise<void> {
     const pending = this.stops.get(agentId);
     if (pending) return pending;

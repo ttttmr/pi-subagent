@@ -1,3 +1,4 @@
+import type { RpcHandoffRecord } from "../rpc/client.ts";
 export type AgentState = "starting" | "open" | "closing" | "stopped" | "closed" | "unknown";
 export type AgentActivity = "idle" | "generating" | "tool" | "compacting" | "retrying" | "unknown";
 export const AGENT_ACTIVITIES: readonly string[] = ["idle", "generating", "tool", "compacting", "retrying", "unknown"];
@@ -80,6 +81,10 @@ export const ABORT_TIMEOUT_MS = 120_000;
 
 /** A bridge request that waits on an interrupt must outlast the interrupt's own drain budget. */
 export const BRIDGE_REQUEST_TIMEOUT_MS = 30_000;
+/** Child-extension command the root sends over RPC to propagate its reload. */
+export const CHILD_RELOAD_COMMAND = "pi-subagent-reload";
+/** Notify text prefix a child uses to report a failed reload; the root records it as a runtime fault. */
+export const CHILD_RELOAD_FAILED_PREFIX = "PI_SUBAGENT_RELOAD_FAILED:";
 export const BRIDGE_INTERRUPT_TIMEOUT_MS = ABORT_TIMEOUT_MS + 30_000;
 
 /** Receiver-side coalescing: one flush window puts a burst into a single turn. */
@@ -343,8 +348,24 @@ export interface PeerInboundInput {
   replyToMessageId?: string;
 }
 
+/** Plain data that carries one live child across a root reload. */
+export interface AgentRuntimeHandoff {
+  agentId: string;
+  connectionId: string;
+  secret: string;
+  rpc: RpcHandoffRecord;
+  /** A model error seen on agent_end whose agent_settled had not arrived yet. */
+  pendingTurnError?: string;
+}
+
 export interface AgentRuntime {
   start(agent: AgentRecord): Promise<RuntimeObservation>;
+  /** Release a live process to the next code generation as plain data; absent when it cannot be handed off. */
+  detach?(agent: AgentRecord): Promise<AgentRuntimeHandoff>;
+  /** Whether `detach` can succeed now; checked for every child before any is released. */
+  canDetach?(agent: AgentRecord): boolean;
+  /** Ask a live child to reload its own extensions after the root reloaded. */
+  requestReload?(agent: AgentRecord): Promise<void>;
   /** Apply model/thinking changes to an already-open native runtime and read back actual values. */
   configure?(agent: AgentRecord, input: AgentConfigureInput): Promise<RuntimeObservation>;
   /** `delivered` means queued at the recipient; `readConfirmed: false` defers the

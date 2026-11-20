@@ -158,6 +158,11 @@ export class RpcClient {
     return this.exitResult !== undefined;
   }
 
+  /** Only a live FIFO-backed client can be handed to another generation. */
+  get detachable(): boolean {
+    return !!this.fifo && !this.exited && !this.detached;
+  }
+
   onEvent(listener: (event: RpcEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

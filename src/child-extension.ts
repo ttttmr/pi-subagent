@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sendToolResult } from "./core/send-summary.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { AgentCreateParameters, AgentSendParameters, AgentReadParameters, AgentListParameters, AgentProfilesParameters, AgentModelsParameters, AgentConfigParameters, AgentIdParameters, AgentStatusParameters, dropReplyWithinMsWithoutExpectsReply, normalizeAgentArgs, parseModel, prepareAgentArgs, agentMessageText, childSessionName } from "./tool-contract.ts";
 import { BridgeClient } from "./bridge/server.ts";
 import type { BridgeMessage } from "./bridge/protocol.ts";
@@ -8,8 +8,9 @@ import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox } from "./core/message-box.ts";
 import { registerMessageBoxLifecycle } from "./core/message-box-lifecycle.ts";
 import { ParentWatchdog } from "./lifecycle/watchdog.ts";
+import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { DELIVERY_RECEIPT_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
-import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS } from "./core/types.ts";
+import { BRIDGE_INTERRUPT_TIMEOUT_MS, BRIDGE_REQUEST_TIMEOUT_MS, CHILD_RELOAD_COMMAND, CHILD_RELOAD_FAILED_PREFIX } from "./core/types.ts";
 import type { AgentActivity, AgentState } from "./core/types.ts";
 import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
 
@@ -70,6 +71,40 @@ export default function childExtension(pi: ExtensionAPI): void {
   }
   const messageResults = new Map<string, (message: Extract<BridgeMessage, { type: "message_result" }>) => void>();
 
+  /**
+   * Reload requested by the root after its own reload. Waits for this session to go idle, asks the root
+   * to hold frames for this Agent, then reloads; the next generation reconnects with the same credentials.
+   * Failures surface to the root as a prefixed notify, which it records as a runtime fault.
+   */
+  let reloadInFlight = false;
+  const reloadSelf = async (ctx: ExtensionCommandContext): Promise<void> => {
+    if (reloadInFlight) return;
+    reloadInFlight = true;
+    const fail = (reason: unknown) => ctx.ui.notify(`${CHILD_RELOAD_FAILED_PREFIX} ${reason instanceof Error ? reason.message : String(reason)}`, "error");
+    try {
+      await ctx.waitForIdle();
+      if (shuttingDown) return;
+      // The request follows a root reload, which this child may not have reconnected from yet.
+      if (!(await bridge?.waitUntilConnected()) || !(await bridge?.beginSelfReload())) { fail("parent did not acknowledge the reload"); return; }
+      // Frames that arrived before the ack may have started a turn; nothing new arrives after it.
+      for (let attempt = 1; ; attempt++) {
+        await ctx.waitForIdle();
+        try { await ctx.reload(); return; }
+        catch (error) {
+          if (attempt < 5 && !shuttingDown && /Wait for/.test(String(error))) continue;
+          bridge?.cancelSelfReload();
+          fail(error);
+          return;
+        }
+      }
+    } finally { reloadInFlight = false; }
+  };
+  pi.registerCommand(CHILD_RELOAD_COMMAND, {
+    description: "Reload this subagent's extensions and resources (sent by the parent after it reloads)",
+    // The RPC prompt that carries this command returns at once; the reload waits for the turn to end.
+    handler: async (_args, ctx) => { void reloadSelf(ctx); },
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     if (pi.getSessionName() !== childSessionName(name)) pi.setSessionName(childSessionName(name));
     const parentLost = () => {
@@ -95,7 +130,10 @@ export default function childExtension(pi: ExtensionAPI): void {
     });
     watchdog = new ParentWatchdog({ parentPid, expectedIdentity: parentIdentity, onParentExit: parentLost });
     watchdog.start();
-    bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID);
+    // An announced parent reload keeps this process: reconnect while the parent process is still alive.
+    bridge = new BridgeClient(bridgePath, agentId, bridgeSecret, process.env.PI_SUBAGENT_CONNECTION_ID, {
+      canReconnect: () => !shuttingDown && getProcessIdentity(parentPid) === parentIdentity,
+    });
     bridge.onDisconnect(parentLost);
     bridge.onMessage((message) => {
       if (message.type === "message_result") messageResults.get(message.messageId)?.(message);
