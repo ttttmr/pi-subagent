@@ -359,6 +359,11 @@ export interface AgentRuntimeHandoff {
   pendingTurnError?: string;
   /** Root-to-child frames the bridge was holding because the child was mid-way through its own reload. */
   queuedFrames?: BridgeMessage[];
+  /**
+   * Message ids the runtime still tracked for a read confirmation, including ones whose queue ack timed out
+   * (recorded unknown): a late read still upgrades them.
+   */
+  awaitingRead?: string[];
 }
 
 export interface AgentRuntime {

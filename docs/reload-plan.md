@@ -1,6 +1,6 @@
 # Reload：纯数据交接，保留子 Agent 并向整棵树传播
 
-状态：**已实施**，并按三轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
+状态：**已实施**，并按四轮独立 review 修订（见文末）。基于 `1160336` 与 Pi 1.5.2；macOS 上验证，Linux 未实测。
 
 ## 目标与结果
 
@@ -152,6 +152,23 @@ reviewer 对 `562d648..92f985c` 复审：上一轮 10 个原始复现都已关�
 
 另：连续 reload 的 e2e 在全量负载下偶发失败，原因是测试用 `Promise.all` 并发调用共享同一个结果文件的 fixture 命令，读到了对方的 PID；改为顺序调用。
 
-剩余边界：会话不是可写的根（子会话被直接打开、只读 fork、没有 session 文件）时，交接来的子进程只能尽力 SIGTERM，没有可写的状态来记录未确认的退出；没人取走交接记录（reload 在 shutdown 之后失败）时同理。这些路径上忽略 SIGTERM 的子进程最多再活一个重连宽限期（约 30 秒，靠它自己的事件循环和 watchdog，不是操作系统保证的上限）。
+剩余边界（第四轮又收窄了一处，见下）：会话不是可写的根（子会话被直接打开、只读 fork、没有 session 文件）时，交接来的子进程只能尽力 SIGTERM，没有可写的状态来记录未确认的退出；没人取走交接记录（reload 在 shutdown 之后失败）时同理。这些路径上忽略 SIGTERM 的子进程最多再活一个重连宽限期（约 30 秒，靠它自己的事件循环和 watchdog，不是操作系统保证的上限）。
 
 全量测试 553 个，552 通过（同一个改动前就失败的 profile 测试），连跑三遍；reload 相关 70 个测试连跑三遍全部通过，没有残留 FIFO。
+
+## 第四轮 review 修订（2026-11-20）
+
+reviewer 对 `92f985c..a3a2a31` 复审：第三轮的原始复现全部关闭，新报 2 个 blocker、4 个 major 和 2 个较窄的边界，全部修复。每项回归测试都做了反向验证（单独撤掉该修复，测试失败）：
+
+| # | 问题 | 修复 | 回归测试 |
+|---|---|---|---|
+| 1 | 可写根拿到交接记录后启动失败（如 `ps` 暂不可用），记录被消费，下次启动把活进程恢复成 stopped | 自身身份查询短暂重试；可写根启动失败时把记录**保留**（`retainReloadHandoff`，无终止计时器），本会话下次启动无论原因都取走并重新接管：活着就接上，确认退出才 stopped，否则 unknown。没被取走时子进程连不上父 Agent，宽限期后自行退出 | `reload-root`: startup fails keeps |
+| 2 | 旧代 ack 超时后（记录为 unknown），晚到的已读确认在新代被丢掉 | 交接记录带上 runtime 仍在追踪的消息 ID（`awaitingRead`），新代据此接受迟到的 `delivered` | `reload-handoff`: after the queue ack timed out |
+| 3 | fallback 所有者接管非 open 记录时，确认状态与所有权分离（closed 但进程可能还在；unknown 但已确认退出却卡住） | 按本次退出证据收敛：未确认一律 unknown 并保留所有者；确认退出则 open/unknown 变 stopped，closed/stopped 不变；只有进行中的 close（closing）由它自己收尾 | `reload-handoff`: not open converges |
+| 4 | 普通 shutdown 用递归删除清 FIFO 目录，绕过 `removeOwnFifo` | 只删自有 FIFO，目录仍私有且为空时才 `rmdir` | `reload-root`: only its own FIFOs |
+| 5 | rollback 后或子 Agent reload 卡住时，close_request 被放进排队，随后吊销把它丢掉 | `sendControlToAgent`：close_request 直接写到该连接代的活动链路，不经排队；没有活动链路才走信号兜底 | `reload-handoff`: as a control frame |
+| 6 | 普通停树期间，父 Agent 新建的子 Agent 在遍历快照之外，停树结束后整条链又被唤醒（改动前就有） | 新增 `shutdownTree`：一开始就禁止再启动任何进程（`ROOT_SHUTTING_DOWN`），并反复扫描直到没有在运行的后代；`suspend` 的原有语义不变 | `reload-handoff`: starts no process |
+| 窄 1 | `adoptTree` 中途遇到缺失记录，只准备了一半 | 先无副作用地预检整批 | `reload-handoff`: completely or not at all |
+| 窄 2 | 没有记录的交接子进程也被恢复了凭证，可以重新连上 | 只为本树认识、要接管的子进程恢复凭证；其余连不上，宽限期后自行退出 | `reload-root`: only for handed children |
+
+全量测试 561 个，560 通过（同一个改动前就失败的 profile 测试），连跑三遍；reload 相关 78 个测试连跑三遍全部通过，没有残留 FIFO。

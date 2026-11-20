@@ -175,3 +175,68 @@ test("without a usable FIFO directory, handed children stay accountable until th
     assert.equal(state("stubborn"), "unknown", "never wakeable while the old process may still run");
   } finally { await root.stop().catch(() => {}); for (const child of [polite, stubborn]) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
 }));
+
+test("a writable root whose startup fails keeps the handed children for its next start; a live one is never stopped", { skip: process.platform === "linux" ? "identity comes from /proc on Linux" : false, timeout: 30_000 }, async () => withTmp(async (dir) => {
+  const sessionId = `retain-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  const port = new FakeNativeStatePort({ rootSessionId: sessionId });
+  const now = new Date().toISOString();
+  const record = (agentId: string, parentAgentId: string | null) => ({ agentId, name: agentId, parentAgentId, rootSessionId: sessionId, childSessionFile: join(dir, `${agentId}.jsonl`), cwd: dir, state: "open", activity: "idle", createdAt: now, updatedAt: now });
+  port.append("agent", record(sessionId, null), 1);
+  port.append("agent", record("kid", sessionId), 2);
+  const kid = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await sleep(150);
+  const identity = getProcessIdentity(kid.pid!)!;
+  depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [{ agentId: "kid", connectionId: "kid-c", secret: "s", rpc: { pid: kid.pid!, processIdentity: identity, fifoIn: join(dir, "kid.in"), fifoOut: join(dir, "kid.out"), stdoutRemainder: "" } }] }, 60_000);
+  const state = () => port.readEntries().flatMap((entry) => { const env = entry.data as { recordType?: string; data?: { agentId?: string; state?: string } }; return env?.recordType === "agent" && env.data?.agentId === "kid" ? [env.data.state] : []; }).at(-1);
+  const first = generation(dir, sessionId, port);
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = "/nonexistent"; // ps unavailable while this root starts
+    await assert.rejects(first.start("reload"), /PARENT_IDENTITY_UNAVAILABLE/);
+    process.env.PATH = path;
+    const second = generation(dir, sessionId, port);
+    await second.start("startup");
+    assert.equal(kid.exitCode === null && kid.signalCode === null, true, "still running");
+    assert.notEqual(state(), "stopped", "never recorded stopped while the process lives");
+    assert.equal(state(), "unknown");
+    await second.stop().catch(() => {});
+  } finally { process.env.PATH = path; if (kid.exitCode === null && kid.signalCode === null) kid.kill("SIGKILL"); }
+}));
+
+test("credentials are restored only for handed children the tree knows", async () => withTmp(async (dir) => {
+  const { BridgeClient } = await import("../src/bridge/server.ts");
+  const sessionId = `cred-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const bridgePath = join(dir, "pi-subagent", `${sessionId}.sock`);
+  depositReloadHandoff({ rootSessionId: sessionId, bridgePath, agents: [{ agentId: "stranger", connectionId: "st-c", secret: "st-secret", rpc: { pid: stranger.pid!, processIdentity: getProcessIdentity(stranger.pid!)!, fifoIn: join(dir, "st.in"), fifoOut: join(dir, "st.out"), stdoutRemainder: "" } }] }, 60_000);
+  const root = generation(dir, sessionId, new FakeNativeStatePort({ rootSessionId: sessionId }));
+  try {
+    await root.start("reload");
+    const client = new BridgeClient(bridgePath, "stranger", "st-secret", "st-c");
+    await assert.rejects(client.connect(1_000), /BRIDGE_AUTH_FAILED/);
+  } finally { await root.stop().catch(() => {}); if (stranger.exitCode === null && stranger.signalCode === null) stranger.kill("SIGKILL"); }
+}));
+
+test("a tree shutdown removes only its own FIFOs and leaves a directory it can no longer trust", async () => withTmp(async (dir) => {
+  const { chmodSync, existsSync } = await import("node:fs");
+  const sessionId = `clean-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${sessionId}.jsonl`), "");
+  const fifoDir = join(dir, "pi-subagent", `${sessionId}.fifo`);
+  const root = generation(dir, sessionId, new FakeNativeStatePort({ rootSessionId: sessionId }));
+  await root.start();
+  writeFileSync(join(fifoDir, "not-a-fifo.rpc-in"), "keep me");
+  chmodSync(fifoDir, 0o755);
+  await root.stop();
+  assert.equal(existsSync(join(fifoDir, "not-a-fifo.rpc-in")), true);
+  assert.equal(existsSync(fifoDir), true);
+  // A clean, private, empty directory is removed.
+  const other = `clean2-${Math.random().toString(36).slice(2, 10)}`;
+  writeFileSync(join(dir, `${other}.jsonl`), "");
+  const second = generation(dir, other, new FakeNativeStatePort({ rootSessionId: other }));
+  await second.start();
+  assert.equal(existsSync(join(dir, "pi-subagent", `${other}.fifo`)), true);
+  await second.stop();
+  assert.equal(existsSync(join(dir, "pi-subagent", `${other}.fifo`)), false);
+}));

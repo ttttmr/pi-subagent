@@ -529,3 +529,107 @@ test("a handoff that fails halfway takes the released children back, so the ordi
   assert.equal(kidCloses.count, 1, "the released child was closed by its owner, not signalled blind");
   assert.equal(manager.state.getAgent("kid")!.state, "unknown", "an unconfirmed exit is never recorded as stopped");
 });
+
+/** A NativeProcessRuntime started over a FakeRpc, its child linked by a real BridgeClient. */
+async function startedRuntime(dir: string, bridge: BridgeServer, options: { controlTimeoutMs?: number } = {}) {
+  const agent: AgentRecord = { agentId: "kid", name: "Kid", parentAgentId: "root", rootSessionId: "root", childSessionFile: join(dir, "kid.jsonl"), cwd: dir, model: { provider: "p", id: "m" }, thinkingLevel: "high", state: "open", activity: "idle", createdAt: "t", updatedAt: "t" };
+  const rpc = new FakeRpc(agent, 100);
+  let secret = "", connectionId = "";
+  const runtime = new NativeProcessRuntime({ piCommand: "pi", childExtensionPath: join(dir, "x.ts"), bridge, parentPid: process.pid, parentIdentity: "p", controlTimeoutMs: options.controlTimeoutMs ?? 2_000,
+    spawnRpc: (spawn) => { secret = spawn.env!.PI_SUBAGENT_BRIDGE_SECRET!; connectionId = spawn.env!.PI_SUBAGENT_CONNECTION_ID!; return rpc; } });
+  const starting = runtime.start({ ...agent, state: "starting" });
+  await sleep(20);
+  const client = new BridgeClient(bridge.path, agent.agentId, secret, connectionId);
+  await client.connect();
+  await starting;
+  return { agent, rpc, runtime, client, secret, connectionId };
+}
+
+test("a read that arrives after the queue ack timed out still upgrades the message in the next generation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-subagent-late-read-"));
+  const oldBridge = new BridgeServer({ path: join(dir, "old.sock") });
+  const newBridge = new BridgeServer({ path: join(dir, "new.sock") });
+  let fresh: BridgeClient | undefined;
+  try {
+    await oldBridge.listen();
+    const { agent, runtime, client, secret, connectionId } = await startedRuntime(dir, oldBridge, { controlTimeoutMs: 100 });
+    // The child never acknowledges (its own reload holds the frame): the send times out, kept as tracked.
+    const sent = await runtime.send(agent, { messageId: "m-late", fromAgentId: "root", toAgentId: agent.agentId, text: "late", delivery: "followUp", status: "accepted", createdAt: "t", updatedAt: "t", expectsReply: false } as never);
+    assert.match(sent.error ?? "", /INBOUND_ACK_TIMEOUT/);
+    const handoff = await runtime.detach(agent);
+    assert.deepEqual(handoff.awaitingRead, ["m-late"]);
+    client.close();
+    newBridge.restoreAgentConnection(agent.agentId, connectionId, secret);
+    const events: RuntimeLifecycleEvent[] = [];
+    const next = new NativeProcessRuntime({ piCommand: "pi", childExtensionPath: "unused", bridge: newBridge, parentPid: process.pid, parentIdentity: "p", attachRpc: () => new FakeRpc(agent) });
+    next.onLifecycleEvent((event) => events.push(event));
+    await next.attach(agent, handoff, []); // the message is unknown, not accepted, in the record
+    await newBridge.listen();
+    fresh = new BridgeClient(newBridge.path, agent.agentId, secret, connectionId);
+    await fresh.connect();
+    fresh.send({ type: "delivered", messageId: "m-late", agentId: agent.agentId, observedAt: new Date().toISOString() });
+    for (let attempt = 0; attempt < 100 && !events.some((event) => event.type === "delivered"); attempt++) await sleep(10);
+    assert.equal((events.find((event) => event.type === "delivered") as { messageId?: string } | undefined)?.messageId, "m-late");
+  } finally { fresh?.close(); await oldBridge.close(); await newBridge.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("close reaches a connected child whose frames are held, as a control frame", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-subagent-held-close-"));
+  const bridge = new BridgeServer({ path: join(dir, "b.sock") });
+  try {
+    await bridge.listen();
+    const { agent, runtime, client } = await startedRuntime(dir, bridge);
+    const received: string[] = [];
+    client.onMessage((message) => received.push(message.type));
+    assert.equal(await client.beginSelfReload(), true); // the parent now holds frames for this child
+    bridge.sendToAgent(agent.agentId, { type: "turn_error", toAgentId: agent.agentId, childAgentId: "x", error: "held", observedAt: "t" });
+    await runtime.close(agent);
+    for (let attempt = 0; attempt < 100 && !received.includes("close_request"); attempt++) await sleep(10);
+    assert.deepEqual(received, ["close_request"], "the close arrived; held business frames did not");
+    client.close();
+  } finally { await bridge.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("an adoption that fails on a record that is not open converges on the exit evidence", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  await manager.close("a");
+  manager.state.markCloseUnconfirmed("b");
+  const closes = { count: 0 };
+  const next = new AgentManager(port, { create: () => new HandoffRuntime() });
+  const results = await next.adoptTree([{ agentId: "a", fallback: () => owner(false, closes) }, { agentId: "b", fallback: () => owner(true) }]);
+  assert.ok(results.every((result) => result.error));
+  assert.equal(next.state.getAgent("a")!.state, "unknown", "a closed record whose process may live is not reopenable");
+  await assert.rejects(next.resume("a"));
+  await next.suspend("r").catch(() => {});
+  assert.equal(closes.count, 2, "its owner stayed registered and was closed again");
+  assert.equal(next.state.getAgent("b")!.state, "stopped", "a confirmed exit settles an unknown record");
+});
+
+test("adoptTree prepares a batch completely or not at all", async () => {
+  const { manager, port, create } = tree();
+  await create("a"); await create("b");
+  await manager.handoff("r");
+  const closes = { count: 0 };
+  const next = new AgentManager(port, { create: () => new HandoffRuntime() }, undefined, undefined, undefined, { live: { agentIds: new Set(["a", "b"]) } });
+  await assert.rejects(next.adoptTree([{ agentId: "a", fallback: () => owner(true, closes) }, { agentId: "missing", fallback: () => owner(true) }, { agentId: "b", fallback: () => owner(true) }]), /AGENT_NOT_FOUND/);
+  await next.suspend("r").catch(() => {});
+  assert.equal(closes.count, 0, "nothing was registered for a");
+});
+
+test("a tree shutdown starts no process any more, even one created while it stops another", async () => {
+  const { manager, runtimes, create } = tree();
+  await create("a"); await create("c", "a");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const c = runtimes.get("c")!;
+  c.close = async () => { await gate; return { exited: true, observedAt: "t" }; };
+  const stopping = manager.shutdownTree("r");
+  await sleep(5);
+  // The create waits for its parent's stop, which waits for c: collect its outcome, then let c finish.
+  const late = create("late", "a").then(() => "created", (error: Error) => error.message);
+  release();
+  await stopping;
+  assert.match(await late, /ROOT_SHUTTING_DOWN/);
+  for (const id of ["a", "c", "late"]) assert.notEqual(manager.state.getAgent(id)?.state, "open", id);
+});

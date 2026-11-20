@@ -25,6 +25,11 @@ export interface RootReloadHandoff {
   rootInbox?: BoxHandoff;
   /** Primitive timer id of the fallback, so a later generation can cancel it without old objects. */
   fallbackTimer?: number;
+  /**
+   * Kept after a writable root's startup failed with it in hand: no kill timer, taken by the next start of
+   * this session for any reason. Unreached children exit on their own once their reconnect grace runs out.
+   */
+  retained?: boolean;
 }
 
 const HANDOFF_KEY = Symbol.for("pi-subagents.reload-handoff");
@@ -49,11 +54,25 @@ export function depositReloadHandoff(record: Omit<RootReloadHandoff, "fallbackTi
   store[record.rootSessionId] = entry;
 }
 
-/** Take (and remove) the deposit for this root; a deposit from another format version is ended instead. */
-export function takeReloadHandoff(rootSessionId: string): RootReloadHandoff | undefined {
+/**
+ * A writable root's startup failed after taking the deposit: keep it for the next start of this session
+ * instead of ending children blind, so they stay accounted for (open, re-adopted or confirmed gone).
+ */
+export function retainReloadHandoff(entry: RootReloadHandoff): void {
+  const store = deposits();
+  const previous = store[entry.rootSessionId];
+  if (previous && previous !== entry) { clearTimeout(previous.fallbackTimer); terminateHandedOffChildren(previous.agents); }
+  store[entry.rootSessionId] = { ...entry, fallbackTimer: undefined, retained: true };
+}
+
+/**
+ * Take (and remove) the deposit for this root: a reload's deposit only on a reload start, a retained one on
+ * any start. A deposit from another format version is ended instead.
+ */
+export function takeReloadHandoff(rootSessionId: string, reason = "reload"): RootReloadHandoff | undefined {
   const store = deposits();
   const entry = store[rootSessionId];
-  if (!entry) return undefined;
+  if (!entry || (reason !== "reload" && !entry.retained)) return undefined;
   delete store[rootSessionId];
   clearTimeout(entry.fallbackTimer);
   if (entry.version !== RELOAD_HANDOFF_VERSION) { terminateHandedOffChildren(entry.agents); return undefined; }

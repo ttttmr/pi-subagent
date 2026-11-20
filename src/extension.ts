@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -22,8 +22,8 @@ import { createChildSessionFile } from "./native/child-session.ts";
 import { createForkedChildSession, resolveAgentForkSession } from "./native/fork-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
-import { depositReloadHandoff, HandedProcessOwner, removeStaleFifos, takeReloadHandoff, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
-import { ensurePrivateDirectory } from "./lifecycle/private-dir.ts";
+import { depositReloadHandoff, HandedProcessOwner, removeStaleFifos, retainReloadHandoff, takeReloadHandoff, terminateHandedOffChildren, type RootReloadHandoff } from "./native/reload-handoff.ts";
+import { checkPrivateDirectory, ensurePrivateDirectory } from "./lifecycle/private-dir.ts";
 import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
@@ -245,9 +245,13 @@ export default function rootExtension(pi: ExtensionAPI): void {
     let cleanupError: unknown;
     // Refuse new peer messages first so nothing is accepted after the unread ones are dropped.
     peerAccepting = false;
-    if (options.suspend && !readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.suspend(rootAgentId); } catch (error) { cleanupError = error; }
+    if (options.suspend && !readOnlyFork && manager?.state.getAgent(rootAgentId)) try { await manager.shutdownTree(rootAgentId); } catch (error) { cleanupError = error; }
     // Exited children already removed their FIFOs; this drops the directory (and any a wedged child left).
-    if (options.suspend && treeFifoDir) rmSync(treeFifoDir, { recursive: true, force: true });
+    // Only FIFOs this user owns in a directory that is still private; the directory itself only when empty.
+    if (options.suspend && treeFifoDir) {
+      removeStaleFifos(treeFifoDir, []);
+      if (checkPrivateDirectory(treeFifoDir).safe) { try { rmdirSync(treeFifoDir); } catch { /* not empty: leave it */ } }
+    }
     treeFifoDir = undefined;
     // Tell peers about messages that will never be read, within a short bound, before the socket closes.
     try { await manager?.flushPeerReceipts(1_000); } catch { /* best-effort */ }
@@ -362,11 +366,21 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (context || owner || bridge) await shutdown();
     // Children handed over by this root's previous code generation. Whatever is not adopted by the time
     // startup ends — any early return or exception — is ended here, by process identity.
-    const handed: { value?: RootReloadHandoff } = { value: event.reason === "reload" ? takeReloadHandoff(ctx.sessionManager.getSessionId()) : undefined };
+    // A writable root whose startup fails with them in hand keeps them (retained) for its next start, so a
+    // live child is never recorded stopped on the strength of one blind SIGTERM.
+    const handed: { value?: RootReloadHandoff; writableRoot?: boolean } = { value: takeReloadHandoff(ctx.sessionManager.getSessionId(), event.reason) };
+    let failed = false;
     try { await startSession(event, ctx, handed); }
-    finally { if (handed.value) { terminateHandedOffChildren(handed.value.agents); handed.value = undefined; } }
+    catch (error) { failed = true; throw error; }
+    finally {
+      if (handed.value) {
+        if (failed && handed.writableRoot) retainReloadHandoff(handed.value);
+        else terminateHandedOffChildren(handed.value.agents);
+        handed.value = undefined;
+      }
+    }
   });
-  const startSession = async (event: { reason: string }, ctx: ExtensionContext, handed: { value?: RootReloadHandoff }): Promise<void> => {
+  const startSession = async (event: { reason: string }, ctx: ExtensionContext, handed: { value?: RootReloadHandoff; writableRoot?: boolean }): Promise<void> => {
     startupError = undefined;
     context = ctx;
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
@@ -388,6 +402,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     }
     const rootSessionFile = ctx.sessionManager.getSessionFile();
     if (!rootSessionFile) { startupError = new Error("PI_SUBAGENT_SESSION_FILE_MISSING: session has no file to bind the tree to"); attachAgentUi(ctx, undefined, "", false); return; }
+    handed.writableRoot = true;
     owner = new RootOwnerLock(`${rootSessionFile}.pi-subagent-owner`, { pid: process.pid, rootSessionId: ctx.sessionManager.getSessionId(), connectionId: randomUUID() });
     try {
       owner.acquire();
@@ -412,10 +427,12 @@ export default function rootExtension(pi: ExtensionAPI): void {
       if (fifoDir) removeStaleFifos(fifoDir, children);
       treeFifoDir = fifoDir ?? undefined;
       // Credentials first, so a child reconnecting the moment the socket listens is admitted and its frames queue.
-      if (attachable) for (const agent of children) bridge.restoreAgentConnection(agent.agentId, agent.connectionId, agent.secret, agent.queuedFrames);
       const statePort = new ExtensionStatePort(pi, sessionView);
       const childExtensionPath = fileURLToPath(new URL("./child-extension.ts", import.meta.url));
-      if (!getProcessIdentity(process.pid)) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
+      // A failed lookup (ps briefly unavailable) is retried before giving up.
+      let selfIdentity = getProcessIdentity(process.pid);
+      for (let attempt = 0; !selfIdentity && attempt < 20; attempt++) { await new Promise((resolve) => setTimeout(resolve, 50)); selfIdentity = getProcessIdentity(process.pid); }
+      if (!selfIdentity) throw new Error("PI_SUBAGENT_PARENT_IDENTITY_UNAVAILABLE");
       const inboxMessageIds = new Set((rootInbox?.items ?? []).flatMap((item) => agentDeliveryMessageIds(item.message)));
       manager = new AgentManager(statePort, { create: (agent) => {
         if (agent.agentId === rootAgentId) {
@@ -428,6 +445,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
         return new NativeProcessRuntime({ piCommand: process.env.PI_SUBAGENT_PI_COMMAND ?? "pi", childExtensionPath, bridge: bridge!, fifoDir, parentPid, parentIdentity, ...(parent?.childSessionFile ? { parentSessionFile: parent.childSessionFile } : {}) });
       } }, undefined, undefined, undefined, { live: { agentIds: new Set(children.map((agent) => agent.agentId)), messageIds: inboxMessageIds } });
       rootAgentId = resolveRootAgentId(manager, treeRootSessionId);
+      // Credentials only for children this tree knows and will take over; any other handed child can never
+      // reconnect (it ends on its own) and is ended below.
+      if (attachable) for (const agent of children) if (manager.state.getAgent(agent.agentId)) bridge.restoreAgentConnection(agent.agentId, agent.connectionId, agent.secret, agent.queuedFrames);
       try { ensureRoot(ctx, manager); } catch (error) { if (!(error instanceof StateError) || error.code !== "PERSISTENCE_UNAVAILABLE") throw error; }
       if (rootInbox?.items.length) rootRuntime?.restoreInbound(rootInbox);
       attachAgentUi(ctx, manager.state, rootAgentId, false);

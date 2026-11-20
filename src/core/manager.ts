@@ -48,6 +48,8 @@ export class AgentManager {
    *  deadlines.restore re-arms an expired replyDueAt while the probe is still in flight. */
   private readonly replyDueInFlight = new Set<string>();
   private peerDisposed = false;
+  /** Set by shutdownTree: no process may start any more. */
+  private shuttingDown = false;
 
   assertHealthy(): void { if (this.lifecycleFailure) throw this.lifecycleFailure; }
   private recordLifecycleFailure(error: unknown): void {
@@ -773,7 +775,23 @@ export class AgentManager {
   }
 
   /** Parent exit stops processes without deliberately closing persistent relationships. */
+  /** Parent exit stops processes without deliberately closing persistent relationships. */
   async suspend(agentId: string): Promise<void> { await this.stopDescendants(agentId); }
+
+  /**
+   * Shutdown of the tree owner: like suspend, but final. From the first call no process starts any more (a
+   * create or wake in flight fails with ROOT_SHUTTING_DOWN), and the subtree is swept again until no
+   * descendant is left running, so a child created while the walk was under way is stopped too.
+   */
+  async shutdownTree(rootId: string): Promise<void> {
+    this.shuttingDown = true;
+    for (let pass = 0; pass < 5; pass++) {
+      await this.stopDescendants(rootId);
+      await Promise.allSettled([...this.starts.values()]);
+      const running = this.descendantsOf(rootId).some((agent) => ["open", "starting", "closing"].includes(agent.state) && this.runtimes.has(agent.agentId));
+      if (!running) return;
+    }
+  }
 
   /**
    * Reload of the tree root: release every open descendant to the next code generation as plain data,
@@ -827,6 +845,8 @@ export class AgentManager {
    * lack of a runtime. Entries for Agents without a record are the caller's to end.
    */
   async adoptTree(entries: readonly AdoptionEntry[]): Promise<Array<{ runtime?: AgentRuntime; error?: unknown }>> {
+    // Preflight without side effects: a batch is prepared completely or not at all.
+    for (const entry of entries) this.requireAgent(entry.agentId);
     const prepared = entries.map((entry) => {
       const agent = this.requireAgent(entry.agentId);
       let runtime: AgentRuntime | undefined;
@@ -858,14 +878,17 @@ export class AgentManager {
     return result!.runtime;
   }
 
+  /**
+   * Converge the record on this attempt's exit evidence, whatever state it was in. Unconfirmed: never
+   * wakeable (unknown), and the owner stays registered for a later close. Confirmed: an open or unknown
+   * Agent becomes stopped; stopped and closed stay. Only a close actually in progress (closing) is left to
+   * finish from the same evidence itself.
+   */
   private recordAdoptFailure(agentId: string, exited: boolean): void {
     const state = this.state.getAgent(agentId)?.state;
-    if (!state || state === "closed" || state === "unknown") return;
-    // A close queued behind this adoption (state closing) completes from the evidence: after a confirmed
-    // exit it finds no runtime, otherwise it finds the runtime still registered and tries again itself.
-    if (state === "closing") return;
-    if (exited) this.stop(agentId, "unknown");
-    else this.state.markCloseUnconfirmed(agentId);
+    if (!state || state === "closing") return;
+    if (exited) { if (state === "open" || state === "unknown" || state === "starting") this.stop(agentId, "unknown"); }
+    else if (state !== "unknown") this.state.markCloseUnconfirmed(agentId);
   }
 
   private descendantsOf(agentId: string): AgentRecord[] {
@@ -936,6 +959,10 @@ export class AgentManager {
       if (!["stopped", "starting"].includes(currentAgent.state)) {
         if (currentAgent.state === "open" && currentAgent.lastObservation) return currentAgent.lastObservation;
         throw new StateError("CREATE_STATE_CHANGED", agent.agentId);
+      }
+      if (this.shuttingDown) {
+        if (currentAgent.state === "starting") this.state.markStopped(agent.agentId, "parent_exit");
+        throw new StateError("ROOT_SHUTTING_DOWN", `${agent.agentId}: the tree is stopping`);
       }
       const runtime = this.runtimeFor(currentAgent);
       try {

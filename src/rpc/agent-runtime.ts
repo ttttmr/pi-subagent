@@ -185,7 +185,9 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.waiting.clear();
     // Frames held for a child that is mid-way through its own reload travel with it.
     const queuedFrames = this.options.bridge.takeQueuedFrames(agent.agentId);
-    return { agentId: agent.agentId, connectionId: credentials.connectionId, secret: credentials.secret, rpc, ...(this.pendingTurnError ? { pendingTurnError: this.pendingTurnError.error } : {}), ...(queuedFrames.length ? { queuedFrames } : {}) };
+    const awaitingRead = [...this.submitted];
+    this.submitted.clear();
+    return { agentId: agent.agentId, connectionId: credentials.connectionId, secret: credentials.secret, rpc, ...(this.pendingTurnError ? { pendingTurnError: this.pendingTurnError.error } : {}), ...(queuedFrames.length ? { queuedFrames } : {}), ...(awaitingRead.length ? { awaitingRead } : {}) };
   }
 
   /**
@@ -198,6 +200,7 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.configuration = { model: agent.model, thinkingLevel: agent.thinkingLevel };
     this.pendingTurnError = handoff.pendingTurnError === undefined ? undefined : { error: handoff.pendingTurnError };
     for (const messageId of awaitingRead) this.submitted.add(messageId);
+    for (const messageId of handoff.awaitingRead ?? []) this.submitted.add(messageId);
     this.bindBridge(agent);
     try { this.rpc = attachRpc(handoff.rpc); }
     catch (error) {
@@ -467,7 +470,9 @@ export class NativeProcessRuntime implements AgentRuntime {
     this.expectedClose = true;
     // The graceful shutdown request travels over the data plane; a wedged child
     // still falls through to the signal fallback inside rpc.close.
-    try { this.options.bridge.sendToAgent(agent.agentId, { type: "close_request" }); } catch { /* signal fallback handles it */ }
+    // Written straight to this generation's live link, even while frames for it are held (a reload in
+    // progress, a stalled one, or a rollback): a close is control, not business delivery.
+    try { this.options.bridge.sendControlToAgent(agent.agentId, this.connectionId, { type: "close_request" }); } catch { /* signal fallback handles it */ }
     // Then revoke: the connection keeps nothing but the close_request already written to it, so a child
     // that ignores it can no longer act through the bridge while the signal fallback runs.
     this.cancelPendingConnection(agent);

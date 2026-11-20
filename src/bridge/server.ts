@@ -247,6 +247,16 @@ export class BridgeServer {
     return true;
   }
 
+  /**
+   * Control frame to the live link of one connection generation, bypassing any hold (frames queued for a
+   * reload stay queued). False when that generation has no open link; the caller falls back to signals.
+   */
+  sendControlToAgent(agentId: string, connectionId: string | undefined, message: BridgeMessage): boolean {
+    const socket = this.activeConnections.get(agentId);
+    if (!socket || !connectionId || this.socketGenerations.get(socket) !== connectionId) return false;
+    return this.send(socket, message);
+  }
+
   /** Targeted send to one authenticated agent connection; false when absent/gone. */
   sendToAgent(agentId: string, message: BridgeMessage): boolean {
     const pending = this.reconnecting.get(agentId);
