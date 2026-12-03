@@ -7,6 +7,7 @@ import { recipientLooksStalled } from "../core/send-summary.ts";
 import { DEFAULT_REPLY_WITHIN_MS, type RecipientSnapshot } from "../core/types.ts";
 import { AGENT_MESSAGE_BATCH_TYPE, agentBatchMembers } from "../core/message-batch.ts";
 import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE } from "../core/receipt.ts";
+import { T3_KEEPALIVE_TYPE } from "../core/t3-keepalive.ts";
 
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function textParts(content: unknown): string {
@@ -284,6 +285,30 @@ export function registerPeerResumedRenderer(pi: Pick<ExtensionAPI, "registerMess
       fromAgentId: "System", toAgentId: String(details.toAgentId ?? "Self"), status: "delivered",
       text: `${String(details.peerName ?? peerAgentId)} resumed · ${pending} pending request${pending === 1 ? "" : "s"} still awaiting a reply`,
       error: observedAt ? `back online · ${observedAt}` : undefined,
+    });
+    const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
+    const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+    card.addChild(cachedLinesComponent((width) => agentMessageLines(view, labels, options.expanded, width, theme)));
+    return card;
+  });
+}
+
+/** T3 host keepalive pulse; routine liveness reminder rather than a timeout or fault. */
+export function registerT3KeepaliveRenderer(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {
+  pi.registerMessageRenderer(T3_KEEPALIVE_TYPE, (message, options, theme) => {
+    const details = record(message.details);
+    const observedAt = typeof details.observedAt === "string" && details.observedAt ? details.observedAt : undefined;
+    const agents = Array.isArray(details.agents) ? details.agents : [];
+    const summary = agents.length
+      ? `T3 keepalive · ${agents.length} active or reply-pending subagent${agents.length === 1 ? "" : "s"}${observedAt ? ` · ${observedAt}` : ""}`
+      : textParts(message.content);
+    const body = options.expanded ? (textParts(message.content) || summary) : summary;
+    const view = messageView({
+      fromAgentId: "System",
+      toAgentId: String(details.rootAgentId ?? "Self"),
+      status: "delivered",
+      text: body,
+      createdAt: observedAt,
     });
     const labels = agentLabels([{ agentId: view.toAgentId, name: "Self" }], view.toAgentId);
     const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));

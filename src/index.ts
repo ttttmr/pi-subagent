@@ -12,3 +12,4 @@ export * from "./rpc/agent-runtime.ts";
 export * from "./bridge/protocol.ts";
 export * from "./bridge/server.ts";
 export * from "./lifecycle/watchdog.ts";
+export * from "./core/t3-keepalive.ts";

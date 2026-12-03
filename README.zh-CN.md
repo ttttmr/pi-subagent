@@ -124,6 +124,8 @@ Pi · Agents: 3 total (2 active, 1 idle) | Replies: 1 pending
 
 状态由事件驱动，合并短时更新并去重，root 空闲时也会更新。没有可显示的后代、会话退出或切换时清除；历史 fork、print 和 JSON 模式不发布实时状态。TUI 和 RPC 视图共用只读的执行状态分类与待回复投影，root 扩展事件和 child RPC 事件共用活动映射；宿主适配器保持独立，原有 TUI 关系树不变。这是状态摘要，不是 T3 任务卡片、子线程或可展开关系树，不要求工具改名或修改 T3。
 
+在 T3 Code 宿主下（RPC 模式且存在 `T3CODE_THREAD_ID`），root 还会运行一套独立于 `replyWithinMs` Watchdog 的事件驱动 20 分钟闲置保活（`pi-subagent-t3-keepalive`），避免在后代仍在工作时因 root 闲置满 30 分钟被 T3 回收导致子代理 `parent_exit`。仅当树中至少有一个未关闭后代处于活跃态（`generating`、`tool`、`compacting`、`retrying`、`starting`、`closing`），或处于 `open` 且名下仍有未结清树内 `expectsReply` 待回复请求（例如 `open` + `idle` 正在等待后台 tmux 任务）时才会保活；无待回复义务的 `open` + `idle` 后代、`stopped`/`closed`/`unknown` 后代、由 root 欠子代理回复的上行请求、外部 peer 请求以及历史 fork 均不会触发保活。同进程 reload 会保留既有闲置计时起点。
+
 ## 跨会话 fork
 
 通过 `agent-history` skill 读取历史 session 时，可从 root registry 发现其子 Agent ID 和 session 路径。已有成果够用就直接阅读；需要继续推理时创建自己的 child：

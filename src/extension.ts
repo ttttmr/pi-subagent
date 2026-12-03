@@ -30,7 +30,8 @@ import { NativeProcessRuntime } from "./rpc/agent-runtime.ts";
 import { getProcessIdentity } from "./lifecycle/process-identity.ts";
 import { AgentTuiController } from "./ui/agent-tui.ts";
 import { AgentStatusController } from "./ui/agent-status.ts";
-import { agentToolRenderers, registerCoordinationMessageRenderers } from "./ui/agent-renderers.ts";
+import { T3KeepaliveController } from "./core/t3-keepalive.ts";
+import { agentToolRenderers, registerCoordinationMessageRenderers, registerT3KeepaliveRenderer } from "./ui/agent-renderers.ts";
 import { DELIVERY_RECEIPT_TYPE, PEER_RESUMED_TYPE, RUNTIME_FAULT_TYPE, TURN_ERROR_TYPE, WATCHDOG_ALERT_TYPE, outcomeReceiptMessage, peerResumedMessage, runtimeFaultMessage, turnErrorMessage, watchdogAlertMessage } from "./core/receipt.ts";
 import { agentDeliveryMessageIds } from "./core/message-batch.ts";
 import { MessageBox, type BoxHandoff, type MessageBoxOptions } from "./core/message-box.ts";
@@ -183,8 +184,10 @@ export default function rootExtension(pi: ExtensionAPI): void {
   // provide agent tools; the root runtime must not initialize inside a child.
   if (process.env.PI_SUBAGENT_AGENT_ID) return;
   registerCoordinationMessageRenderers(pi);
+  registerT3KeepaliveRenderer(pi);
   const agentTui = new AgentTuiController(pi);
   const agentStatus = new AgentStatusController();
+  const t3Keepalive = new T3KeepaliveController(pi);
   const attachAgentUi = (ctx: ExtensionContext, state: StateCore | undefined, selfId: string, historical: boolean) => {
     agentTui.attach(ctx, state, selfId, historical);
     agentStatus.attach(ctx, state, selfId, historical);
@@ -253,8 +256,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
    * `suspend: false` only after a reload handed every live child to the next generation, or when a startup
    * that failed with children in hand rolls back (then `keepOwner` leaves the marker for the retained deposit).
    */
-  const shutdown = async (options: { suspend: boolean; keepOwner?: boolean } = { suspend: true }) => {
+  const shutdown = async (options: { suspend: boolean; keepOwner?: boolean; preserveKeepalive?: boolean; sessionId?: string } = { suspend: true }) => {
     process.off("exit", releaseOwnerOnExit);
+    t3Keepalive.dispose({ preserveTurnState: options.preserveKeepalive, sessionId: options.sessionId ?? context?.sessionManager.getSessionId() });
     agentTui.dispose();
     agentStatus.dispose();
     let cleanupError: unknown;
@@ -383,7 +387,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     } catch { /* restart announcements are best-effort */ }
   };
   pi.on("session_start", async (event, ctx) => {
-    if (context || owner || bridge) await shutdown();
+    if (context || owner || bridge) await shutdown({ suspend: true, preserveKeepalive: event.reason === "reload" });
     // Children handed over by this root's previous code generation. Whatever is not adopted by the time
     // startup ends — any early return or exception — is ended here, by process identity.
     // A writable root whose startup fails with them in hand keeps them (retained) for its next start, so a
@@ -507,11 +511,12 @@ export default function rootExtension(pi: ExtensionAPI): void {
       }
       // The ledger keeps every entry until its process is proven gone.
       writePendingExits(treeLedgerPath, [...pending, ...activeManager.unresolvedExits(activeRoot)].filter((record) => !isProcessGone(record.pid, record.processIdentity) && activeManager.state.getAgent(record.agentId)?.state !== "open"));
+      t3Keepalive.attach(ctx, activeManager.state, activeRoot, false);
     } catch (error) {
       startupError = error;
       // Children still in hand were never adopted: roll back only what this startup built. No stop is
       // recorded for them, their FIFOs stay, and the owner marker stays so they are retained, not lost.
-      await shutdown(handed.value ? { suspend: false, keepOwner: true } : undefined).catch(() => {});
+      await shutdown(handed.value ? { suspend: false, keepOwner: true, preserveKeepalive: event.reason === "reload" } : { suspend: true, preserveKeepalive: event.reason === "reload" }).catch(() => {});
       throw error;
     }
   };
@@ -557,11 +562,11 @@ export default function rootExtension(pi: ExtensionAPI): void {
     if (activity) rootRuntime?.recordActivity(activity.activity, activity.toolName);
   };
   // Extension hooks expose fewer events than RPC; share mapping, not transport assumptions.
-  pi.on("agent_start", recordActivity);
+  pi.on("agent_start", (event, ctx) => { recordActivity(event); t3Keepalive.markTurnRunning(ctx); });
   pi.on("tool_execution_start", recordActivity);
   pi.on("tool_execution_end", recordActivity);
   // The settled lifecycle event marks the agent idle.
-  pi.on("agent_settled", () => rootRuntime?.recordSettled());
+  pi.on("agent_settled", (_event, ctx) => { rootRuntime?.recordSettled(); t3Keepalive.markTurnSettled(ctx); });
   pi.registerTool({ ...agentToolRenderers("agent_create", agentIdentity), name: "agent_create", label: "Create Agent", description: "Create a named persistent child. Optional forkId inherits a historical Agent/session's context under a new identity, including across sessions. An optional compatible profile supplies model, thinking and system prompt; name is always required. Model and thinking are optional: explicit values override profile values, otherwise inherit the caller's configuration at creation; an inherited thinking level applies only when the resolved model matches the caller's, otherwise the child starts at Pi's default for its model. Omit message to start idle. When the initial message hands over work, set expectsReply: its watchdog is the only signal that reaches you if the child silently stalls (hung tool, forgotten reply, lost process). replyWithinMs is the reply timeout (1min–24h, default 20min); size it to the expected duration — alerts renew and never stop the child. For multi-stage work the child sends interim reports and decision requests without replyToMessageId and the correlated reply only when the whole task ends. Omit it for an idle child or a pure notification. If your tool schema forces a value for an optional field, pass null, \"\", or a blank string to mean omitted — never fabricate an ID.", parameters: AgentCreateParameters, prepareArguments: prepareAgentArgs("agent_create"), execute: async (_id, params, _signal, _update, ctx) => {
     const { manager: current } = requireRuntime(); ensureRoot(ctx, current);
     const cleaned = dropReplyWithinMsWithoutExpectsReply(normalizeAgentArgs("agent_create", params as Record<string, unknown>));
@@ -621,9 +626,10 @@ export default function rootExtension(pi: ExtensionAPI): void {
    * released as plain data for the next generation, which reattaches and asks the children to reload too.
    * Anything that cannot be handed off falls back to the ordinary shutdown that stops the subtree.
    */
-  const reloadShutdown = async () => {
+  const reloadShutdown = async (sessionId?: string) => {
     const current = manager, activeBridge = bridge, ctx = context;
-    if (readOnlyFork || !current || !activeBridge || !ctx || !ctx.sessionManager.getSessionFile() || !rootAgentId || !current.state.getAgent(rootAgentId)) return shutdown();
+    t3Keepalive.dispose({ preserveTurnState: true, sessionId: sessionId ?? ctx?.sessionManager.getSessionId() });
+    if (readOnlyFork || !current || !activeBridge || !ctx || !ctx.sessionManager.getSessionFile() || !rootAgentId || !current.state.getAgent(rootAgentId)) return shutdown({ suspend: true, preserveKeepalive: true, sessionId: sessionId ?? ctx?.sessionManager.getSessionId() });
     let handoffs: AgentRuntimeHandoff[];
     try {
       current.assertHealthy();
@@ -651,7 +657,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
     } catch (error) {
       const detached = (error as { detached?: AgentRuntimeHandoff[] }).detached;
       if (detached?.length) terminateHandedOffChildren(detached);
-      return shutdown();
+      return shutdown({ suspend: true, preserveKeepalive: true, sessionId: sessionId ?? ctx?.sessionManager.getSessionId() });
     }
     // The root's own inbox: whatever the active branch does not prove committed goes with the handoff.
     reconcileMessageBox(rootRuntime?.box, ctx);
@@ -659,9 +665,9 @@ export default function rootExtension(pi: ExtensionAPI): void {
     await rootRuntime?.close();
     const inbox = rootInbox?.items.length ? JSON.parse(JSON.stringify(rootInbox)) as BoxHandoff : undefined;
     if (handoffs.length || inbox) depositReloadHandoff({ rootSessionId: ctx.sessionManager.getSessionId(), bridgePath: activeBridge.path, agents: handoffs, ...(inbox ? { rootInbox: inbox } : {}) });
-    return shutdown({ suspend: false });
+    return shutdown({ suspend: false, preserveKeepalive: true, sessionId: sessionId ?? ctx?.sessionManager.getSessionId() });
   };
-  pi.on("session_shutdown", (event) => event.reason === "reload" ? reloadShutdown() : shutdown());
+  pi.on("session_shutdown", (event, ctx) => event.reason === "reload" ? reloadShutdown(ctx?.sessionManager.getSessionId()) : shutdown({ suspend: true, sessionId: ctx?.sessionManager.getSessionId() }));
   // Pi's RPC mode (T3 Code and other hosts) has no built-in /reload; extension commands run there.
   pi.registerCommand("reload-runtime", {
     description: "Reload extensions, skills, prompts, themes and context files; live subagents are kept and reload too",
