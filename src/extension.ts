@@ -571,7 +571,14 @@ export default function rootExtension(pi: ExtensionAPI): void {
       if (result.runtime?.requestReload && agent?.state === "open") void result.runtime.requestReload(agent).catch(() => { /* reported as a runtime fault */ });
     }
   };
-  pi.on("before_agent_start", (event) => rootAgentId ? ({ systemPrompt: `${event.systemPrompt}\n\n${agentIdentityText(rootAgentId, null)}` }) : undefined);
+  pi.on("before_agent_start", (event) => {
+    if (!rootAgentId) return;
+    const identity = agentIdentityText(rootAgentId, null);
+    const { sections, forceSystemPrompt } = event.systemPromptOptions;
+    // An earlier full override bypasses section rendering, even for an empty prompt.
+    if (forceSystemPrompt !== undefined) return { systemPrompt: `${event.systemPrompt}\n\n${identity}` };
+    sections.pi_subagent_identity = identity;
+  });
   pi.on("message_update", (event) => {
     if (event.assistantMessageEvent.type === "text_delta") rootRuntime?.recordPublicText(event.assistantMessageEvent.delta);
   });

@@ -44,6 +44,18 @@ for (const appendFails of [false, true]) {
       } else {
         await handlers.get("session_start")!({ reason: "startup" }, ctx);
         assert.equal(statuses.at(-1), "Agents: 1 stopped", "root entry must attach RPC status to the restored tree");
+        const beforeStart = handlers.get("before_agent_start")!;
+        const identity = `Your Agent ID: ${rootId}\nParent Agent ID: null`;
+        const sections = { t3_code_orchestration: "existing guidance" };
+        const prompt = { systemPromptOptions: { sections }, get systemPrompt() { throw new Error("Unexpected full prompt render"); } };
+        assert.equal(await beforeStart(prompt, ctx), undefined);
+        assert.deepEqual(sections, { t3_code_orchestration: "existing guidance", pi_subagent_identity: identity });
+        for (const forced of ["earlier extension", ""]) {
+          const options = { sections: {}, forceSystemPrompt: forced };
+          assert.deepEqual(await beforeStart({ systemPromptOptions: options, systemPrompt: forced }, ctx),
+            { systemPrompt: `${forced}\n\n${identity}` });
+          assert.deepEqual(options.sections, {});
+        }
         for (const [event, activity, currentTool] of [
           [{ type: "agent_start" }, "generating", undefined],
           [{ type: "tool_execution_start", toolName: "bash", args: { command: "echo ready" } }, "tool", "bash: echo ready"],
