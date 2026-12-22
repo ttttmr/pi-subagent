@@ -1,16 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { appendFile, open, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildContextEntries, getAgentDir, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentForkSource, AgentRecord, NativeEntry } from "../core/types.ts";
 import { decodeAgentRecord, StateError } from "../core/state.ts";
 import { agentIdentityText } from "../tool-contract.ts";
-import { createChildSessionFile, type ChildSessionFile } from "./child-session.ts";
+import { AGENT_FORK_MESSAGE_TYPE, createChildSessionFile, readBoundedSessionLines, type ChildSessionFile } from "./child-session.ts";
 import { isStateEnvelope, STATE_CUSTOM_TYPE } from "./state-store.ts";
 
-/** Fork identity is appended after inherited history, never substituted into old messages. */
-export const AGENT_FORK_MESSAGE_TYPE = "pi-subagent-fork";
+export { AGENT_FORK_MESSAGE_TYPE };
 
 async function sessionFiles(roots: readonly string[]): Promise<string[]> {
   const files = new Set<string>();
@@ -52,35 +50,6 @@ async function sessionHeader(path: string): Promise<{ id: string; isRoot: boolea
       return { id: header.id, isRoot };
     } catch { return undefined; }
   } finally { await file.close(); }
-}
-
-const MAX_REGISTRY_LINE_BYTES = 1024 * 1024;
-
-/** Streams registry lines with a 1 MiB cap so large root transcripts aren't allocated whole. */
-async function* sessionLines(path: string): AsyncGenerator<string> {
-  const stream = createReadStream(path);
-  let chunks: Buffer[] = [];
-  let length = 0;
-  let skippingLongLine = false;
-  try {
-    for await (const chunk of stream) {
-      let start = 0;
-      while (start < chunk.length) {
-        const newline = chunk.indexOf(0x0a, start);
-        const end = newline === -1 ? chunk.length : newline;
-        const part = chunk.subarray(start, end);
-        if (!skippingLongLine) {
-          if (length + part.length > MAX_REGISTRY_LINE_BYTES) { chunks = []; length = 0; skippingLongLine = true; }
-          else { chunks.push(part); length += part.length; }
-        }
-        if (newline === -1) { start = chunk.length; continue; }
-        if (!skippingLongLine) yield Buffer.concat(chunks, length).toString("utf8");
-        chunks = []; length = 0; skippingLongLine = false;
-        start = newline + 1;
-      }
-    }
-    if (!skippingLongLine && length) yield Buffer.concat(chunks, length).toString("utf8");
-  } finally { stream.destroy(); }
 }
 
 function isPathWithin(root: string, path: string): boolean {
@@ -164,7 +133,7 @@ export async function resolveAgentForkSession(forkId: string, input: { sessionDi
   if (mayBeLegacyAgentId || !candidates.size) for (const file of registryFiles) {
     const records = new Map<string, { sequence: number; agent: AgentRecord }>();
     try {
-      for await (const line of sessionLines(file)) {
+      for await (const line of readBoundedSessionLines(file)) {
         if (!line.includes(forkId) || !line.includes(STATE_CUSTOM_TYPE)) continue;
         let entry: NativeEntry;
         try { entry = JSON.parse(line); } catch { continue; }
@@ -223,7 +192,7 @@ function forkSnapshot(text: string, sourcePath: string): { body: string; leafId?
 /** Copy a persisted snapshot verbatim under a new header, then append the new Agent identity. */
 export async function createForkedChildSession(input: { forkId: string; sourceFile: string; cwd: string; sessionDir: string; parentSession: string; parentAgentId: string }): Promise<ChildSessionFile & { fork: AgentForkSource }> {
   const snapshot = forkSnapshot(await readFile(input.sourceFile, "utf8"), input.sourceFile);
-  const session = createChildSessionFile(input);
+  const session = createChildSessionFile({ ...input, markChild: false });
   const fork: AgentForkSource = { agentId: input.forkId, sessionFile: resolve(input.sourceFile), ...(snapshot.leafId ? { entryId: snapshot.leafId } : {}) };
   const transition = {
     type: "custom_message", id: randomUUID(), parentId: snapshot.leafId ?? null, timestamp: new Date().toISOString(),

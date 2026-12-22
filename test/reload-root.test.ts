@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import rootExtension from "../src/extension.ts";
 import { FakeNativeStatePort } from "../src/native/fake-state.ts";
+import { childMarkerEntry } from "../src/native/child-session.ts";
 import { STATE_CUSTOM_TYPE } from "../src/native/state-store.ts";
 import { depositReloadHandoff } from "../src/native/reload-handoff.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
@@ -103,6 +104,7 @@ test("startup paths established not to be a writable root end handed children; a
     const port = new FakeNativeStatePort({ rootSessionId: sessionId });
     if (variant === "session start throws") port.readEntries = () => { throw new Error("STATE_CORRUPT: injected"); };
     depositReloadHandoff({ rootSessionId: sessionId, bridgePath: join(dir, "pi-subagent", `${sessionId}.sock`), agents: [{ agentId: "x", connectionId: "c", secret: "s", rpc: { pid: sleeper.pid!, processIdentity: getProcessIdentity(sleeper.pid!)!, fifoIn: join(dir, "x.in"), fifoOut: join(dir, "x.out"), stdoutRemainder: "" } }] }, 60_000);
+    if (variant === "child session opened directly") port.readEntries = () => [childMarkerEntry(sessionId)];
     const root = generation(dir, sessionId, port, variant === "child session opened directly" ? { parentSession: "/elsewhere.jsonl" } : null);
     await root.start("reload").catch(() => {});
     if (variant === "child session opened directly") {

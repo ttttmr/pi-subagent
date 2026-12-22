@@ -275,6 +275,7 @@ export interface NativeEntry {
   type: string;
   customType?: string;
   data?: unknown;
+  details?: unknown;
   message?: unknown;
   id?: string;
   parentId?: string | null;

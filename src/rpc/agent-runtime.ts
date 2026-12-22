@@ -9,7 +9,7 @@ import { ABORT_TIMEOUT_MS, CHILD_RELOAD_COMMAND, CHILD_RELOAD_FAILED_PREFIX, REA
 import { piRuntimeActivity } from "../core/runtime-activity.ts";
 import { RpcClient, type RpcCommand, type RpcEvent, type RpcHandoffRecord, type RpcResponse, type RpcSpawnOptions } from "./client.ts";
 import { agentIdentityText, childSessionName } from "../tool-contract.ts";
-import { ensureChildSessionFile } from "../native/child-session.ts";
+import { childSystemPromptFile, ensureChildSessionFile } from "../native/child-session.ts";
 import type { AgentConfigureInput, AgentRecord, AgentRuntime, AgentRuntimeHandoff, MessageRecord, OutcomeReceipt, RuntimeAbortResult, RuntimeExitDiagnostics, RuntimeFault, RuntimeFaultReceipt, RuntimeLifecycleEvent, RuntimeObservation, TurnErrorReceipt, WatchdogAlertReceipt } from "../core/types.ts";
 
 export interface NativeProcessRuntimeOptions {
@@ -70,7 +70,7 @@ export function childSystemPromptAdditions(agent: Pick<AgentRecord, "agentId" | 
   ].filter((value): value is string => !!value);
 }
 
-export function childSystemPromptFile(childSessionFile: string): string { return `${childSessionFile}.system.md`; }
+export { childSystemPromptFile };
 
 export function childRpcArgs(agent: Pick<AgentRecord, "childSessionFile" | "model" | "thinkingLevel">, options: { childExtensionPath: string; skillPath: string; systemPromptFile?: string }): string[] {
   const args = ["--mode", "rpc", "--session", agent.childSessionFile, "--extension", options.childExtensionPath, "--skill", options.skillPath];

@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { RpcClient } from "../src/rpc/client.ts";
-import { ensureChildSessionFile } from "../src/native/child-session.ts";
 import { getProcessIdentity } from "../src/lifecycle/process-identity.ts";
 
 const PI = process.env.PI_SUBAGENT_PI_COMMAND ?? "pi";
@@ -41,8 +40,8 @@ async function startRoot(extraEnv: Record<string, string> = {}) {
   writeFileSync(wrapper, `#!/bin/sh\nexec ${JSON.stringify(PI)} "$@" --extension ${JSON.stringify(new URL("./fixtures/reload-child-marker.ts", import.meta.url).pathname)}\n`);
   chmodSync(wrapper, 0o755);
   const sessionFile = join(cwd, "root.jsonl");
-  // An existing session file satisfies the native persistence gate without a model turn.
-  ensureChildSessionFile({ sessionFile, sessionId: randomUUID(), cwd });
+  // An existing root session file satisfies the native persistence gate without a model turn.
+  writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: randomUUID(), timestamp: new Date().toISOString(), cwd })}\n`);
   const root = RpcClient.spawn({
     command: PI, cwd, timeoutMs: 60_000,
     args: ["--mode", "rpc", "--model", MODEL, "--thinking", "high", "--session", sessionFile, "--no-extensions", "--extension", new URL("./fixtures/reload-root-extension.ts", import.meta.url).pathname],

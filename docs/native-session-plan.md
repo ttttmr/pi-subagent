@@ -87,7 +87,7 @@ export function childSessionName(agentName: string): string { return `subagent: 
 
 子会话现在可被 `/resume` 或 `pi -c` 直接打开。此时没有 `PI_SUBAGENT_*` 环境变量，root 入口会把它当成新 root 并尝试接管，可能与真正的 root 同时写同一 session 文件。
 
-保护：root 入口在 `session_start` 读 `ctx.sessionManager.getHeader()?.parentSession`；若存在（说明这是一个子会话），跳过 owner/bridge/manager 初始化，只 attach 只读视图；工具调用因无 runtime 抛 `PI_SUBAGENT_SESSION_NOT_STARTED`。
+保护：root 入口在 `session_start` 读 `ctx.sessionManager.getHeader()?.parentSession`；若存在（说明这是一个子会话），跳过 owner/bridge/manager 初始化，只 attach 只读视图；工具调用因无 runtime 抛 `PI_SUBAGENT_SESSION_NOT_STARTED`。（注：后续已由 [design.md](design.md) 中的显式子会话标记与兼容检查方案取代，不再仅凭 `parentSession` 拦截普通 fork / worktree 迁移。）
 
 ## 步骤 → 验证
 
@@ -116,7 +116,7 @@ export function childSessionName(agentName: string): string { return `subagent: 
 - MEDIUM：真实 pi guard 测试从 pi-subagent 子会话里运行时继承 `PI_SUBAGENT_*`，被 spawn 的 root 入口会提前 return，断言变成空跑；且它在全量并发下偶发卡到超时。已改为在 extension harness 上直接驱动 `session_start` 的确定性测试（不 spawn 真 pi），断言不 notify 之外的副作用：不取 owner、不建 bridge、不写注册表，且工具报 `PI_SUBAGENT_SESSION_NOT_STARTED`。
 - LOW：guard/no-file 分支下 `rootAgentId` 为空，`before_agent_start` 会注入空白身份块；已改为仅在 `rootAgentId` 非空时追加。
 - advisory：`createChild` 失败清理的 `rmSync` 包一层 try/catch，避免掩盖原始错误。
-- LOW（保留）：`parentSession` guard 也会命中原生 fork/clone 血统的 session。不缩小 guard：误判为 subagent 只读是可接受的降级，而误判为 root 会导致与原 root 双写。已在文档中说明。
+- LOW（已由 [design.md](design.md) 取代）：原 `parentSession` guard 会误杀原生 fork/clone 及 worktree 迁移 session；现已改为显式子会话标记 + 旧子会话兼容检查。
 
 ## 授权边界
 

@@ -18,7 +18,7 @@ import { AGENT_PROFILE_PROMPT_MAX, AGENT_THINKING_LEVELS, READ_CONFIRM_TIMEOUT_M
 import { createAgentProfileCatalog, type AgentProfileCatalog } from "./core/profiles.ts";
 import { listModels, modelPreferences, type ModelPreferences } from "./core/models.ts";
 import { ExtensionStatePort, getRecordedRootSessionId } from "./native/state-store.ts";
-import { createChildSessionFile } from "./native/child-session.ts";
+import { createChildSessionFile, isSubagentChildSession } from "./native/child-session.ts";
 import { createForkedChildSession, resolveAgentForkSession } from "./native/fork-session.ts";
 import { readAgentHistory } from "./native/agent-history.ts";
 import { RootOwnerLock } from "./native/root-owner.ts";
@@ -213,6 +213,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
   /** Lazy prefs: scopedModels/settings snapshots can change between calls, so resolve per use. */
   const prefs = () => modelPreferences(context?.scopedModels ?? [], pi.getSettings());
   let readOnlyFork = false;
+  let startupSeq = 0;
   // session_shutdown is skipped by kills and some quit paths; exit still runs
   // for every termination except SIGKILL, so markers stop outliving owners.
   // Removed again on shutdown so a reloaded generation does not leave this closure registered.
@@ -257,6 +258,7 @@ export default function rootExtension(pi: ExtensionAPI): void {
    * that failed with children in hand rolls back (then `keepOwner` leaves the marker for the retained deposit).
    */
   const shutdown = async (options: { suspend: boolean; keepOwner?: boolean; preserveKeepalive?: boolean; sessionId?: string } = { suspend: true }) => {
+    startupSeq++;
     process.off("exit", releaseOwnerOnExit);
     t3Keepalive.dispose({ preserveTurnState: options.preserveKeepalive, sessionId: options.sessionId ?? context?.sessionManager.getSessionId() });
     agentTui.dispose();
@@ -409,20 +411,36 @@ export default function rootExtension(pi: ExtensionAPI): void {
     }
   });
   const startSession = async (event: { reason: string }, ctx: ExtensionContext, handed: StartupHandoff): Promise<void> => {
+    const generation = ++startupSeq;
     startupError = undefined;
     context = ctx;
     const sessionView = ctx.sessionManager as unknown as { getSessionId(): string; getSessionFile(): string | undefined; getEntries(): NativeEntry[] };
-    const recordedRoot = getRecordedRootSessionId(sessionView.getEntries());
-    const treeRootSessionId = recordedRoot ?? sessionView.getSessionId();
-    readOnlyFork = event.reason === "fork" || (recordedRoot !== undefined && recordedRoot !== sessionView.getSessionId());
+    const entries = sessionView.getEntries();
+    const sessionId = sessionView.getSessionId();
+    readOnlyFork = false;
     profileCatalog = createAgentProfileCatalog(ctx.cwd);
     // A child session opened directly (pi -c / --resume) has no child env and no registry.
     // Taking it over would put a second writer on the same native session file.
-    if (!readOnlyFork && ctx.sessionManager.getHeader()?.parentSession) {
+    const isChild = await isSubagentChildSession({
+      sessionId,
+      entries,
+      parentSession: ctx.sessionManager.getHeader?.()?.parentSession,
+      getSessionFile: () => ctx.sessionManager.getSessionFile(),
+      onAncestorReadError: (ancestorPath, error) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.ui?.notify?.(`Could not inspect parent session ${ancestorPath} during subagent check (${detail}); continuing as root.`, "warning");
+      },
+    });
+    // A concurrent shutdown or superseding startSession invalidates this startup before it acquires ownership.
+    if (generation !== startupSeq || context !== ctx) return;
+    if (isChild) {
       startupError = new Error("PI_SUBAGENT_CHILD_SESSION_OPENED: this is a subagent session; resume the root session to coordinate agents");
       ctx.ui.notify("This is a subagent session; resume its root session to coordinate agents.", "warning");
       handed.notWritable = true; attachAgentUi(ctx, undefined, "", false); return;
     }
+    const recordedRoot = getRecordedRootSessionId(entries);
+    const treeRootSessionId = recordedRoot ?? sessionId;
+    readOnlyFork = recordedRoot !== undefined && recordedRoot !== sessionId;
     if (readOnlyFork) {
       handed.notWritable = true;
       manager = new AgentManager(new ExtensionStatePort(pi, sessionView, treeRootSessionId), { create: () => { throw new Error("PI_SUBAGENT_FORK_READ_ONLY"); } });
