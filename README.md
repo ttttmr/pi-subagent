@@ -1,14 +1,24 @@
-# pi-subagent
+# @ttttmr/pi-subagent
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README-zh-CN.md)
 
 Persistent child agents for Pi, with two-way messaging, independent context, and nested coordination. The core concepts are **Agent and Message**. There is no task state machine, result-submission API, workflow/approval framework, or permission policy. Optional **agent profiles** only supply a model, thinking level, and system prompt; they are configuration, not a role or permission boundary.
 
-The Agent-only implementation and read-only TUI are complete. Type checking and the deterministic/native no-model test suite pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
+The Agent-only implementation and read-only TUI are complete. Type checking and the deterministic/native no-model test suite pass. Real-model validation covers direct messaging, recovery, legacy compatibility, lifecycle controls, and agent profiles; see the [validation records](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/agent-only.md). Linux and the four-process sibling configuration have not been tested.
 
-## Usage
+## Install
 
-Requires Node.js ≥ 22.19, Pi ≥ 1.5.2 (1.x), and working model authentication. The deterministic/native no-model validation baseline is Pi 1.5.2 on macOS; linked real-model records retain the versions used for those runs. This package has not been published to npm. Run these commands from the repository root:
+Requires Node.js ≥ 22.19, Pi ≥ 1.5.2 (1.x), and working model authentication. The deterministic/native no-model validation baseline is Pi 1.5.2 on macOS; linked real-model records retain the versions used for those runs.
+
+```bash
+pi install npm:@ttttmr/pi-subagent
+```
+
+Start a new Pi session or run `/reload`. The package includes the extension and the `agent-coordination` skill.
+
+### From source
+
+If you prefer a checkout, run these commands from the repository root:
 
 ```bash
 npm ci
@@ -22,6 +32,8 @@ Install the current source with `pi install .`, then start or reload a Pi sessio
 pi --extension . \
   --skill ./skills/agent-coordination/SKILL.md
 ```
+
+## First use
 
 Do not load `src/child-extension.ts` on its own; it is only for managed child processes. In a new root session, **complete one normal conversation turn before creating an agent**. Pi may buffer session entries until the first assistant response. During that window, the extension returns `PERSISTENCE_UNAVAILABLE` without starting a child. Do not bypass this gate with a fabricated assistant response, hand-written session entries, or `--no-session`.
 
@@ -122,7 +134,7 @@ Filtering prunes the tree and nothing else. A non-matching node stays as dim con
 
 Navigation follows Pi's keybindings, and the panels show the actual bindings. Selecting a child only changes what you view. It does not switch sessions, wake the agent, or change model context. Tool output retains its call-time snapshot; use the overview and viewer for live state. Idle is not success, and a read receipt is not completed work. Forks are marked as read-only history.
 
-History is paginated on demand; only a working agent is polled, and polling is gated by file mtime/size and registry growth. Native reads still read whole files and retain their content truncation limits. See the [TUI validation record](docs/validation/tui.md) for implementation and terminal checks.
+History is paginated on demand; only a working agent is polled, and polling is gated by file mtime/size and registry growth. Native reads still read whole files and retain their content truncation limits. See the [TUI validation record](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/tui.md) for implementation and terminal checks.
 
 ## RPC host status (T3 Code)
 
@@ -164,8 +176,12 @@ Local validation evidence, native sessions, and logs live in the Git-ignored `.l
 
 The detailed documents below are currently in Chinese:
 
-- [Requirements](docs/requirements.md) · [Design](docs/design.md) · [Implementation plan](docs/remove-task-plan.md) · [Validation roadmap](docs/roadmap.md)
-- [Implementation index](docs/implementation-plan.md) · [TUI design and implementation](docs/tui-plan.md) · [Pi API research](docs/pi-research.md) · [External approaches](docs/research/comparison.md)
-- [Agent-only validation and review](docs/validation/agent-only.md) · [Agent profile validation](docs/validation/profiles.md) · [Legacy validation record (historical)](docs/validation/implementation.md)
+- [Requirements](https://github.com/ttttmr/pi-subagent/blob/main/docs/requirements.md) · [Design](https://github.com/ttttmr/pi-subagent/blob/main/docs/design.md) · [Implementation plan](https://github.com/ttttmr/pi-subagent/blob/main/docs/remove-task-plan.md) · [Validation roadmap](https://github.com/ttttmr/pi-subagent/blob/main/docs/roadmap.md)
+- [Implementation index](https://github.com/ttttmr/pi-subagent/blob/main/docs/implementation-plan.md) · [TUI design and implementation](https://github.com/ttttmr/pi-subagent/blob/main/docs/tui-plan.md) · [Pi API research](https://github.com/ttttmr/pi-subagent/blob/main/docs/pi-research.md) · [External approaches](https://github.com/ttttmr/pi-subagent/blob/main/docs/research/comparison.md)
+- [Agent-only validation and review](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/agent-only.md) · [Agent profile validation](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/profiles.md) · [Legacy validation record (historical)](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/implementation.md)
 
 Real-model tests in this project must use **`openai-codex/gpt-5.6-luna` / `high`**, verified against actual native metadata, with at most three concurrent participants (R/A/C) and no fallback model. This is a project validation constraint, not a hardcoded model default for end users.
+
+## License
+
+[MIT](LICENSE)

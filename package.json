@@ -1,9 +1,35 @@
 {
-  "name": "pi-subagent",
+  "name": "@ttttmr/pi-subagent",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Bounded Pi Agent lifecycle and message coordination extension",
+  "description": "Persistent subagents for Pi with independent sessions, two-way messaging, and a terminal viewer.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-skill",
+    "subagents",
+    "multi-agent"
+  ],
+  "author": "ttttmr",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ttttmr/pi-subagent.git"
+  },
+  "homepage": "https://github.com/ttttmr/pi-subagent#readme",
+  "bugs": {
+    "url": "https://github.com/ttttmr/pi-subagent/issues"
+  },
+  "files": [
+    "src/**/*.ts",
+    "skills/agent-coordination/SKILL.md",
+    "README.md",
+    "README-zh-CN.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.19.0"
   },

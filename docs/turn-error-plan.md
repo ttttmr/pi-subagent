@@ -29,7 +29,7 @@
 | `src/extension.ts` / `src/child-extension.ts` | 注入 `pi-subagent-turn-error` 唤醒消息 |
 | `src/ui/agent-renderers.ts` | turn-error 卡片（复用来信卡片框架，`status: failed`） |
 | `src/ui/agent-viewer.ts` | 详情页显示 `Last turn error` |
-| `skills/agent-coordination/SKILL.md`、README.md、README.zh-CN.md | 语义说明与建议动作 |
+| `skills/agent-coordination/SKILL.md`、README.md、README-zh-CN.md | 语义说明与建议动作 |
 
 ## 确定性 oracle
 

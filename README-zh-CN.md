@@ -1,14 +1,24 @@
-# pi-subagent
+# @ttttmr/pi-subagent
 
 [English](README.md) | 简体中文
 
 为 Pi 提供持续存在的子 Agent、双向消息、独立上下文和嵌套协作。只有 **Agent 与 Message**，没有任务状态机、结果提交接口、工作流/审批框架或权限策略。可选的 **agent profile** 只提供模型、思考强度和系统提示，是配置，不是角色或权限边界。
 
-Agent-only 与只读 TUI 已实现：类型检查及确定性/原生无模型测试套件通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容、生命周期控制和 agent profile，详见[验证记录](docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
+Agent-only 与只读 TUI 已实现：类型检查及确定性/原生无模型测试套件通过；新版真实模型验证覆盖直连通信、恢复、旧格式兼容、生命周期控制和 agent profile，详见[验证记录](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/agent-only.md)。Linux 与四进程兄弟组合尚未实测。
 
-## 使用
+## 安装
 
-要求 Node.js ≥ 22.19、Pi ≥ 1.5.2（1.x）和可用模型认证。确定性/原生无模型验证基线为 Pi 1.5.2、macOS；链接中的真实模型记录保留各次运行使用的版本。尚未发布到 npm。以下命令从仓库根目录执行：
+要求 Node.js ≥ 22.19、Pi ≥ 1.5.2（1.x）和可用模型认证。确定性/原生无模型验证基线为 Pi 1.5.2、macOS；链接中的真实模型记录保留各次运行使用的版本。
+
+```bash
+pi install npm:@ttttmr/pi-subagent
+```
+
+安装包包含扩展和 `agent-coordination` Skill。新开 Pi 会话或执行 `/reload` 即可加载。
+
+### 从源码安装
+
+如果使用本地源码，在仓库根目录执行：
 
 ```bash
 npm ci
@@ -22,6 +32,8 @@ npm test
 pi --extension . \
   --skill ./skills/agent-coordination/SKILL.md
 ```
+
+## 首次使用
 
 不要单独加载 `src/child-extension.ts`，它只供受控子进程启动。新 root session **先完成一轮正常对话**，再创建 Agent：Pi 首个 assistant 前可能只缓冲会话记录，此时插件返回 `PERSISTENCE_UNAVAILABLE`，不会启动子进程。不通过伪造 assistant、手写 session 或 `--no-session` 绕过此门槛。
 
@@ -110,7 +122,7 @@ Pi fullscreen 模式（`pi --tui-mode fullscreen`）下，鼠标放在卡片上�
 
 对话按需分页读取；只有正在工作的 Agent 才轮询，且用文件 mtime/size 与注册表条数门控。原生读取仍会读整个文件，内容截断限制不变。
 
-对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](docs/validation/tui.md)。
+对话按需分页读取，不自动轮询历史文件；原生读取仍有整文件读取成本和内容截断边界。实现及实机验收见 [TUI 验证记录](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/tui.md)。
 
 ## RPC 宿主状态（T3 Code）
 
@@ -161,8 +173,12 @@ fork 快照已持久化的历史，不唤醒或修改来源。遇到未写完整
 
 本地验证证据、原生会话和运行日志保留在 Git 忽略的 `.local/` 下，不随仓库分发。文档中的路径使用仓库相对路径或明确的占位符，不记录个人主目录、设备挂载路径、凭证或其它项目的本机配置。
 
-- [需求](docs/requirements.md) · [设计](docs/design.md) · [实施计划](docs/remove-task-plan.md) · [验证路线](docs/roadmap.md)
-- [当前实施索引](docs/implementation-plan.md) · [TUI 设计与实施记录](docs/tui-plan.md) · [Pi 接口调研](docs/pi-research.md) · [外部方案研究](docs/research/comparison.md)
-- [新版验证与自审](docs/validation/agent-only.md) · [Agent profile 验证](docs/validation/profiles.md) · [旧版验证记录（历史）](docs/validation/implementation.md)
+- [需求](https://github.com/ttttmr/pi-subagent/blob/main/docs/requirements.md) · [设计](https://github.com/ttttmr/pi-subagent/blob/main/docs/design.md) · [实施计划](https://github.com/ttttmr/pi-subagent/blob/main/docs/remove-task-plan.md) · [验证路线](https://github.com/ttttmr/pi-subagent/blob/main/docs/roadmap.md)
+- [当前实施索引](https://github.com/ttttmr/pi-subagent/blob/main/docs/implementation-plan.md) · [TUI 设计与实施记录](https://github.com/ttttmr/pi-subagent/blob/main/docs/tui-plan.md) · [Pi 接口调研](https://github.com/ttttmr/pi-subagent/blob/main/docs/pi-research.md) · [外部方案研究](https://github.com/ttttmr/pi-subagent/blob/main/docs/research/comparison.md)
+- [新版验证与自审](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/agent-only.md) · [Agent profile 验证](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/profiles.md) · [旧版验证记录（历史）](https://github.com/ttttmr/pi-subagent/blob/main/docs/validation/implementation.md)
 
 本项目真实模型测试只允许 **`openai-codex/gpt-5.6-luna` / `high`**，核对原生实际元数据，最多同时 R/A/C 三个主体，不回退其它模型。该约束仅用于项目验证，不硬编码最终用户模型默认。
+
+## 许可证
+
+[MIT](LICENSE)
